@@ -1,0 +1,1629 @@
+//! Key providers and the life of a workspace's data key (design 0008, 8.3 and 8.5;
+//! ): which key the configuration names, wrapping and
+//! unwrapping data keys with it, failing closed when the database's key table does not match,
+//! and the `oxid state encryption` commands.
+//!
+//! The configuration, first match wins: `OXID_STATE_ENCRYPTION` (an `encryption` block, HCL or
+//! JSON), the root configuration's `encryption` block merged with `TF_ENCRYPTION` (its `state`
+//! target: `pbkdf2`, `aws_kms` or `gcp_kms` through `aes_gcm`), then `OXID_STATE_PASSPHRASE`.
+//! The mode is `OXID_STATE_ENCRYPTION_MODE` (`sensitive`, the default, or `full`). Every runner
+//! names them itself: the key table is never trusted for which key or mode to use.
+
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+
+use super::backend::StateBackend;
+use super::crypto::{self, Dek, KeyRow, KeyState, Mode, Reseal, ResealReport, WorkspaceKeys};
+use super::error::Refused;
+use crate::config::types::{EncryptionConfig, Expression, Value};
+
+/// OpenTofu's `pbkdf2` minimum, also oxid's.
+pub const MIN_PASSPHRASE_LEN: usize = 16;
+
+/// PBKDF2-HMAC-SHA512 rounds, fixed in the client (never read from the database).
+const PBKDF2_ROUNDS: u32 = 600_000;
+
+pub const PASSPHRASE_ENV: &str = "OXID_STATE_PASSPHRASE";
+pub const OLD_PASSPHRASE_ENV: &str = "OXID_STATE_OLD_PASSPHRASE";
+pub const ENCRYPTION_ENV: &str = "OXID_STATE_ENCRYPTION";
+pub const OLD_ENCRYPTION_ENV: &str = "OXID_STATE_OLD_ENCRYPTION";
+pub const MODE_ENV: &str = "OXID_STATE_ENCRYPTION_MODE";
+
+/// The KMS encryption context of a workspace's data key : the workspace,
+/// and the key row, so a wrapped key moved to another row does not unwrap.
+pub const CONTEXT_KEY: &str = "oxid_workspace";
+const KID_CONTEXT_KEY: &str = "oxid_kid";
+
+/// A key provider, as the configuration names it.
+#[derive(Clone)]
+pub enum Provider {
+    Passphrase(String),
+    AwsKms {
+        key_id: String,
+        region: Option<String>,
+        profile: Option<String>,
+    },
+    GcpKms {
+        key: String,
+        settings: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.describe())
+    }
+}
+
+impl Provider {
+    /// The `key_provider` column's value.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Provider::Passphrase(_) => "passphrase",
+            Provider::AwsKms { .. } => "aws_kms",
+            Provider::GcpKms { .. } => "gcp_kms",
+        }
+    }
+
+    /// The provider and key, for messages (never the passphrase).
+    pub fn describe(&self) -> String {
+        match self {
+            Provider::Passphrase(_) => "passphrase".to_string(),
+            Provider::AwsKms { key_id, .. } => format!("aws_kms {key_id}"),
+            Provider::GcpKms { key, .. } => format!("gcp_kms {key}"),
+        }
+    }
+
+    /// The KMS key it names, as `provider_meta` records it.
+    fn key_ref(&self) -> Option<&str> {
+        match self {
+            Provider::Passphrase(_) => None,
+            Provider::AwsKms { key_id, .. } => Some(key_id),
+            Provider::GcpKms { key, .. } => Some(key),
+        }
+    }
+
+    /// Whether `other` is the same key (a rekey must change it).
+    fn same_key(&self, other: &Provider) -> bool {
+        match (self, other) {
+            (Provider::Passphrase(a), Provider::Passphrase(b)) => a == b,
+            _ => self.name() == other.name() && self.key_ref() == other.key_ref(),
+        }
+    }
+}
+
+/// What this runner's configuration names.
+#[derive(Clone, Debug)]
+pub struct KeyConfig {
+    pub provider: Provider,
+    pub mode: Mode,
+    /// `enforced = true` on the `state` target: never write state unencrypted.
+    pub enforced: bool,
+}
+
+static CONFIG_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// The root configuration whose `encryption` block names the key (set once, by the CLI).
+pub fn set_config_dir(dir: &std::path::Path) {
+    let _ = CONFIG_DIR.set(dir.to_path_buf());
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// The key this process is configured with, read once.
+pub fn configured() -> Result<Option<KeyConfig>> {
+    static ONCE: OnceLock<std::result::Result<Option<KeyConfig>, String>> = OnceLock::new();
+    ONCE.get_or_init(|| resolve(false).map_err(|e| format!("{e:#}")))
+        .clone()
+        .map_err(|e| anyhow!("{e}"))
+}
+
+/// The old key of `rotate-key` and `rekey`: `OXID_STATE_OLD_ENCRYPTION` or
+/// `OXID_STATE_OLD_PASSPHRASE`.
+pub fn configured_old() -> Result<Option<KeyConfig>> {
+    resolve(true)
+}
+
+fn mode() -> Result<Mode> {
+    env(MODE_ENV).map_or(Ok(Mode::Sensitive), |m| {
+        Mode::parse(&m.to_ascii_lowercase()).context(MODE_ENV)
+    })
+}
+
+/// Whether this runner names its key or mode in oxid's own variables: then a key that cannot be
+/// read is always an error, never "not encrypted".
+fn explicit_env() -> bool {
+    [PASSPHRASE_ENV, ENCRYPTION_ENV, MODE_ENV]
+        .iter()
+        .any(|v| env(v).is_some())
+}
+
+fn resolve(old: bool) -> Result<Option<KeyConfig>> {
+    let mode = mode()?;
+    let (block_env, pass_env) = match old {
+        true => (OLD_ENCRYPTION_ENV, OLD_PASSPHRASE_ENV),
+        false => (ENCRYPTION_ENV, PASSPHRASE_ENV),
+    };
+    let passphrase = |p: String| -> Result<KeyConfig> {
+        if env("OXID_STATE_ENCRYPTION_KEY").is_some_and(|k| k == p) {
+            bail!(
+                "{pass_env} equals OXID_STATE_ENCRYPTION_KEY, the key 0.10 sends to the database \
+                 server: choose another passphrase"
+            );
+        }
+        Ok(KeyConfig {
+            provider: Provider::Passphrase(p),
+            mode,
+            enforced: false,
+        })
+    };
+    // `enforced` of the configuration's block counts whichever source names the key.
+    let enforced = !old && block_enforced();
+    if let Some(text) = env(block_env) {
+        let cfg = super::tofu_encryption::parse(&text).context(block_env)?;
+        let found = from_block(&cfg, mode, &|_| Ok(None)).context(block_env)?;
+        if found.is_none() && cfg.state.as_ref().is_some_and(|s| s.enforced) {
+            bail!(
+                "{block_env} sets `enforced = true`, and its state method encrypts nothing oxid \
+                 can use: configure a pbkdf2, aws_kms or gcp_kms key provider"
+            );
+        }
+        return Ok(found.map(|c| KeyConfig {
+            enforced: c.enforced || enforced,
+            ..c
+        }));
+    }
+    if !old {
+        let (cfg, vars) = root_block()?;
+        if let Some(cfg) = cfg {
+            if let Some(found) = from_block(&cfg, mode, &vars)? {
+                return Ok(Some(found));
+            }
+            // The block names no key oxid uses (`unencrypted`): its `enforced` still counts.
+            if cfg.state.as_ref().is_some_and(|s| s.enforced) && env(pass_env).is_none() {
+                bail!(
+                    "terraform.encryption.state sets `enforced = true`, and its method encrypts \
+                     nothing oxid can use: configure a pbkdf2, aws_kms or gcp_kms key provider, \
+                     or set {PASSPHRASE_ENV}"
+                );
+            }
+        }
+    }
+    Ok(env(pass_env)
+        .map(passphrase)
+        .transpose()?
+        .map(|c| KeyConfig { enforced, ..c }))
+}
+
+type Vars = Box<dyn Fn(&str) -> Result<Option<String>>>;
+
+/// The `TF_VAR_<name>` of every variable a key provider of the encryption configuration reads
+/// (`passphrase = var.pass`): secrets that no child process receives (`provenance::child_env`).
+pub fn key_variable_envs() -> Vec<String> {
+    static ONCE: OnceLock<Vec<String>> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let mut blocks: Vec<EncryptionConfig> =
+            root_block().ok().and_then(|(c, _)| c).into_iter().collect();
+        for var in [ENCRYPTION_ENV, OLD_ENCRYPTION_ENV] {
+            if let Some(c) = env(var).and_then(|t| super::tofu_encryption::parse(&t).ok()) {
+                blocks.push(c);
+            }
+        }
+        let mut out: Vec<String> = blocks
+            .iter()
+            .flat_map(|c| c.key_providers.iter())
+            .flat_map(|kp| kp.config.values())
+            .filter_map(|e| match e {
+                Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
+                    Some(format!("TF_VAR_{}", p[1]))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    })
+    .clone()
+}
+
+/// Whether the configuration's `state` target (merged with `TF_ENCRYPTION`) sets `enforced`.
+fn block_enforced_strict() -> bool {
+    match root_block() {
+        Ok((cfg, _)) => cfg.and_then(|c| c.state).is_some_and(|t| t.enforced),
+        Err(_) => true,
+    }
+}
+
+fn block_enforced() -> bool {
+    root_block()
+        .ok()
+        .and_then(|(cfg, _)| cfg)
+        .and_then(|c| c.state)
+        .is_some_and(|t| t.enforced)
+}
+
+/// The root configuration's `encryption` block merged with `TF_ENCRYPTION`, and its variables.
+fn root_block() -> Result<(Option<EncryptionConfig>, Vars)> {
+    use crate::config::loader::{detect_mode, has_config, ConfigMode};
+    let dir = CONFIG_DIR.get();
+    let workspace = match dir {
+        Some(d) if detect_mode(d) == ConfigMode::Hcl && has_config(d) => {
+            crate::hcl::parse_directory(d).ok()
+        }
+        _ => None,
+    };
+    let configured = (workspace.as_ref())
+        .and_then(|w| w.terraform_settings.as_ref())
+        .and_then(|t| t.encryption.clone());
+    let cfg = super::tofu_encryption::merge(configured, super::tofu_encryption::from_env()?);
+    let vars = workspace
+        .map(|w| crate::executor::eval::build_variable_defaults(&w))
+        .transpose()?
+        .unwrap_or_default();
+    let lookup = move |name: &str| -> Result<Option<String>> {
+        Ok(match vars.get(name).map(|v| v.unmarked()) {
+            Some(crate::cty::Value::String(s)) => Some(s.to_string()),
+            Some(crate::cty::Value::Null(_)) | None => None,
+            Some(_) => bail!("`passphrase`: var.{name} is not a string"),
+        })
+    };
+    Ok((cfg, Box::new(lookup)))
+}
+
+/// The key provider of `cfg`'s `state` target, `None` when it names none oxid uses.
+fn from_block(
+    cfg: &EncryptionConfig,
+    mode: Mode,
+    vars: &dyn Fn(&str) -> Result<Option<String>>,
+) -> Result<Option<KeyConfig>> {
+    let Some(target) = &cfg.state else {
+        return Ok(None);
+    };
+    let Some((kind, name)) = reference(target.method.as_ref(), "method") else {
+        bail!("encryption.state: `method` must be method.<type>.<name>");
+    };
+    if kind == "unencrypted" {
+        return Ok(None);
+    }
+    let method = cfg
+        .methods
+        .iter()
+        .find(|m| m.kind == kind && m.name == name)
+        .with_context(|| format!("encryption: no method \"{kind}\" \"{name}\""))?;
+    if kind != "aes_gcm" {
+        bail!("encryption: oxid encrypts its state with the aes_gcm method only, not {kind}");
+    }
+    let Some((kp_kind, kp_name)) = reference(method.config.get("keys"), "key_provider") else {
+        bail!("method.aes_gcm.{name}: `keys` must be key_provider.<type>.<name>");
+    };
+    let kp = cfg
+        .key_providers
+        .iter()
+        .find(|k| k.kind == kp_kind && k.name == kp_name)
+        .with_context(|| format!("encryption: no key_provider \"{kp_kind}\" \"{kp_name}\""))?;
+    // An argument oxid would ignore (another role, endpoint or credential) is refused: the key
+    // would be reached some other way than the configuration says.
+    let known: &[&str] = match kp_kind.as_str() {
+        "aws_kms" => &["kms_key_id", "region", "profile", "key_spec"],
+        "gcp_kms" => &[
+            "kms_encryption_key",
+            "key_length",
+            "access_token",
+            "credentials",
+            "impersonate_service_account",
+            "impersonate_service_account_delegates",
+        ],
+        _ => &[],
+    };
+    if let Some(other) = kp
+        .config
+        .keys()
+        .find(|k| !known.is_empty() && !known.contains(&k.as_str()))
+    {
+        bail!(
+            "key_provider.{kp_kind}.{kp_name}: oxid does not support `{other}` for its own state \
+             key yet; remove it, or use a passphrase"
+        );
+    }
+    if kp_kind == "aws_kms"
+        && kp
+            .config
+            .get("key_spec")
+            .is_some_and(|v| !matches!(v, Expression::Literal(Value::String(s)) if s == "AES_256"))
+    {
+        bail!("key_provider.aws_kms.{kp_name}: oxid's data keys are AES_256 (`key_spec`)");
+    }
+    let literal = |key: &str| -> Result<Option<String>> {
+        match kp.config.get(key) {
+            None => Ok(None),
+            Some(Expression::Literal(Value::String(s))) => Ok(Some(s.clone())),
+            Some(Expression::Reference(p)) if p.len() == 2 && p[0] == "var" => vars(&p[1]),
+            Some(_) => bail!(
+                "key_provider.{kp_kind}.{kp_name}: `{key}` must be a literal string or var.NAME"
+            ),
+        }
+    };
+    let provider = match kp_kind.as_str() {
+        "pbkdf2" => {
+            Provider::Passphrase(super::tofu_encryption::key_provider_passphrase(kp, vars)?)
+        }
+        "aws_kms" => Provider::AwsKms {
+            key_id: literal("kms_key_id")?.with_context(|| {
+                format!("key_provider.aws_kms.{kp_name}: `kms_key_id` is required")
+            })?,
+            region: literal("region")?,
+            profile: literal("profile")?,
+        },
+        "gcp_kms" => {
+            let key = literal("kms_encryption_key")?.with_context(|| {
+                format!("key_provider.gcp_kms.{kp_name}: `kms_encryption_key` is required")
+            })?;
+            let mut settings = serde_json::Map::new();
+            for k in ["access_token", "credentials", "impersonate_service_account"] {
+                if let Some(v) = literal(k)? {
+                    settings.insert(k.to_string(), v.into());
+                }
+            }
+            Provider::GcpKms { key, settings }
+        }
+        other => bail!(
+            "key_provider.{other}.{kp_name}: oxid's state is encrypted with pbkdf2, aws_kms or \
+             gcp_kms keys, not {other}"
+        ),
+    };
+    Ok(Some(KeyConfig {
+        provider,
+        mode,
+        enforced: target.enforced,
+    }))
+}
+
+fn reference(expr: Option<&Expression>, root: &str) -> Option<(String, String)> {
+    let parts: Vec<String> = match expr {
+        Some(Expression::Reference(p)) => p.clone(),
+        Some(Expression::Literal(Value::String(s))) => s.split('.').map(str::to_string).collect(),
+        _ => return None,
+    };
+    match parts.as_slice() {
+        [r, ty, name] if r == root => Some((ty.clone(), name.clone())),
+        _ => None,
+    }
+}
+
+// ─── Wrapping ────────────────────────────────────────────────────────────────
+
+fn pbkdf2_rounds() -> u32 {
+    // Debug builds only (the suite runs hundreds of commands): fewer rounds.
+    if cfg!(debug_assertions) {
+        if let Some(n) = env("OXID_TEST_PBKDF2_ROUNDS").and_then(|n| n.parse().ok()) {
+            return n;
+        }
+    }
+    PBKDF2_ROUNDS
+}
+
+/// The passphrase KEK's associated data: the row it wraps.
+fn dek_aad(ws: &str, kid: &str) -> Vec<u8> {
+    format!("oxid-dek-1\n{ws}\n{kid}").into_bytes()
+}
+
+fn kek(pass: &str, salt: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha512>(pass.as_bytes(), salt, pbkdf2_rounds(), &mut k);
+    k
+}
+
+fn b64(b: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+fn unb64(s: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|_| anyhow!("invalid base64"))
+}
+
+/// `dek` wrapped by `p` for workspace `ws`, row `kid`: the wrapped bytes and `provider_meta`.
+pub async fn wrap(p: &Provider, ws: &str, kid: &str, dek: &Dek) -> Result<(Vec<u8>, String)> {
+    match p {
+        Provider::Passphrase(pass) => {
+            use aes_gcm::aead::rand_core::RngCore;
+            use aes_gcm::aead::{Aead, KeyInit, Payload};
+            if pass.chars().count() < MIN_PASSPHRASE_LEN {
+                bail!(
+                    "the passphrase must be at least {MIN_PASSPHRASE_LEN} characters (OpenTofu's \
+                     pbkdf2 minimum); `openssl rand -base64 32` makes one"
+                );
+            }
+            let mut salt = [0u8; 16];
+            aes_gcm::aead::OsRng.fill_bytes(&mut salt);
+            let (pass, salt_v) = (pass.clone(), salt.to_vec());
+            let mut k = tokio::task::spawn_blocking(move || kek(&pass, &salt_v)).await?;
+            let mut nonce = [0u8; 12];
+            aes_gcm::aead::OsRng.fill_bytes(&mut nonce);
+            let sealed = aes_gcm::Aes256Gcm::new_from_slice(&k)?
+                .encrypt(
+                    aes_gcm::Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &dek.0,
+                        aad: &dek_aad(ws, kid),
+                    },
+                )
+                .map_err(|_| anyhow!("wrapping the data key failed"));
+            zeroize::Zeroize::zeroize(&mut k);
+            let meta = serde_json::json!({ "salt": b64(&salt), "kdf": "pbkdf2-hmac-sha512" });
+            Ok(([&nonce[..], &sealed?].concat(), meta.to_string()))
+        }
+        Provider::AwsKms { key_id, .. } => {
+            let wrapped = aws_encrypt(p, ws, kid, &dek.0).await?;
+            let meta = serde_json::json!({ "kms_key_id": key_id });
+            Ok((wrapped, meta.to_string()))
+        }
+        Provider::GcpKms { key, settings } => {
+            let body = serde_json::json!({
+                "plaintext": b64(&dek.0),
+                "additionalAuthenticatedData": b64(format!("{ws}\n{kid}").as_bytes()),
+            });
+            let out = gcp_call(key, settings, "encrypt", body).await?;
+            let ct = out["ciphertext"]
+                .as_str()
+                .context("gcp_kms: no ciphertext in the encrypt response")?;
+            let meta = serde_json::json!({ "kms_encryption_key": key });
+            Ok((unb64(ct)?, meta.to_string()))
+        }
+    }
+}
+
+/// The DEK of `row`, unwrapped by `p`. A wrong passphrase is `encryption_key_invalid`; a KMS
+/// that refuses is `encryption_key_missing` with the cloud's reason.
+pub async fn unwrap(p: &Provider, row: &KeyRow) -> Result<Dek> {
+    let dek = match p {
+        Provider::Passphrase(pass) => {
+            use aes_gcm::aead::{Aead, KeyInit, Payload};
+            let meta: serde_json::Value =
+                serde_json::from_str(row.provider_meta.as_deref().unwrap_or("{}"))
+                    .context("invalid key metadata")?;
+            let salt = unb64(meta["salt"].as_str().context("the key row has no salt")?)?;
+            let pass = pass.clone();
+            let mut k = tokio::task::spawn_blocking(move || kek(&pass, &salt)).await?;
+            if row.wrapped_dek.len() < 12 {
+                bail!("the key row's wrapped key is corrupt");
+            }
+            let (nonce, msg) = row.wrapped_dek.split_at(12);
+            let plain = aes_gcm::Aes256Gcm::new_from_slice(&k)?.decrypt(
+                aes_gcm::Nonce::from_slice(nonce),
+                Payload {
+                    msg,
+                    aad: &dek_aad(&row.workspace_id, &row.kid),
+                },
+            );
+            zeroize::Zeroize::zeroize(&mut k);
+            plain.map_err(|_| {
+                Refused::with_details(
+                    "encryption_key_invalid",
+                    format!(
+                        "the configured passphrase does not open key {} of this workspace: it is \
+                         the wrong passphrase, or the key row was changed. Nothing was written.",
+                        row.kid
+                    ),
+                    serde_json::json!({ "kid": row.kid, "key_provider": "passphrase" }),
+                )
+            })?
+        }
+        Provider::AwsKms { .. } => {
+            aws_decrypt(p, &row.workspace_id, &row.kid, &row.wrapped_dek).await?
+        }
+        Provider::GcpKms { key, settings } => {
+            let body = serde_json::json!({
+                "ciphertext": b64(&row.wrapped_dek),
+                "additionalAuthenticatedData":
+                    b64(format!("{}\n{}", row.workspace_id, row.kid).as_bytes()),
+            });
+            let out = gcp_call(key, settings, "decrypt", body).await?;
+            unb64(out["plaintext"].as_str().context("gcp_kms: no plaintext")?)?
+        }
+    };
+    let dek: [u8; 32] = dek
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("the unwrapped data key is not 32 bytes"))?;
+    Ok(Dek(dek))
+}
+
+fn kms_refused(provider: &Provider, reason: String) -> anyhow::Error {
+    Refused::with_details(
+        "encryption_key_missing",
+        format!(
+            "{} refused the workspace's data key: {reason}. Check the credentials and the key \
+             policy (a key scheduled for deletion is undone with `aws kms cancel-key-deletion`). \
+             Nothing was written.",
+            provider.describe()
+        ),
+        serde_json::json!({ "key_provider": provider.name(), "reason": reason }),
+    )
+}
+
+#[cfg(feature = "aws")]
+async fn aws_client(p: &Provider) -> Result<aws_sdk_kms::Client> {
+    let Provider::AwsKms {
+        region, profile, ..
+    } = p
+    else {
+        bail!("not an aws_kms key provider");
+    };
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if let Some(r) = region {
+        loader = loader.region(aws_config::Region::new(r.clone()));
+    }
+    if let Some(profile) = profile {
+        loader = loader.profile_name(profile);
+    }
+    Ok(aws_sdk_kms::Client::new(&loader.load().await))
+}
+
+#[cfg(feature = "aws")]
+async fn aws_encrypt(p: &Provider, ws: &str, kid: &str, dek: &[u8]) -> Result<Vec<u8>> {
+    let Provider::AwsKms { key_id, .. } = p else {
+        bail!("not an aws_kms key provider");
+    };
+    let out = aws_client(p)
+        .await?
+        .encrypt()
+        .key_id(key_id)
+        .plaintext(aws_sdk_kms::primitives::Blob::new(dek.to_vec()))
+        .encryption_context(CONTEXT_KEY, ws)
+        .encryption_context(KID_CONTEXT_KEY, kid)
+        .send()
+        .await
+        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+    Ok(out
+        .ciphertext_blob()
+        .context("aws_kms: no ciphertext")?
+        .as_ref()
+        .to_vec())
+}
+
+#[cfg(feature = "aws")]
+async fn aws_decrypt(p: &Provider, ws: &str, kid: &str, wrapped: &[u8]) -> Result<Vec<u8>> {
+    let Provider::AwsKms { key_id, .. } = p else {
+        bail!("not an aws_kms key provider");
+    };
+    // The configured key, never one the database names: a swapped wrapped key fails here.
+    let out = aws_client(p)
+        .await?
+        .decrypt()
+        .key_id(key_id)
+        .ciphertext_blob(aws_sdk_kms::primitives::Blob::new(wrapped.to_vec()))
+        .encryption_context(CONTEXT_KEY, ws)
+        .encryption_context(KID_CONTEXT_KEY, kid)
+        .send()
+        .await
+        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+    Ok(out
+        .plaintext()
+        .context("aws_kms: no plaintext")?
+        .as_ref()
+        .to_vec())
+}
+
+#[cfg(feature = "aws")]
+fn aws_reason<E: std::error::Error + aws_sdk_kms::error::ProvideErrorMetadata>(e: &E) -> String {
+    match (e.code(), e.message()) {
+        (Some(c), Some(m)) => format!("{c}: {m}"),
+        (Some(c), None) => c.to_string(),
+        _ => format!("{e}"),
+    }
+}
+
+#[cfg(not(feature = "aws"))]
+async fn aws_encrypt(_: &Provider, _: &str, _: &str, _: &[u8]) -> Result<Vec<u8>> {
+    bail!("aws_kms needs oxid built with the `aws` feature")
+}
+
+#[cfg(not(feature = "aws"))]
+async fn aws_decrypt(_: &Provider, _: &str, _: &str, _: &[u8]) -> Result<Vec<u8>> {
+    bail!("aws_kms needs oxid built with the `aws` feature")
+}
+
+/// `cryptoKeys.<op>` of Cloud KMS key `key` (`projects/../cryptoKeys/..`).
+async fn gcp_call(
+    key: &str,
+    settings: &serde_json::Map<String, serde_json::Value>,
+    op: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let provider = Provider::GcpKms {
+        key: key.to_string(),
+        settings: settings.clone(),
+    };
+    if !key.starts_with("projects/") || key.contains(['?', '#', ' ']) || key.contains("..") {
+        bail!("gcp_kms: `kms_encryption_key` must be projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>");
+    }
+    let token = match settings.get("access_token").and_then(|v| v.as_str()) {
+        Some(t) => t.to_string(),
+        None => match env("GOOGLE_OAUTH_ACCESS_TOKEN") {
+            Some(t) => t,
+            None => crate::cloud_auth::gcp::access_token(
+                settings,
+                &["https://www.googleapis.com/auth/cloudkms"],
+            )
+            .await
+            .map_err(|e| kms_refused(&provider, format!("{e:#}")))?,
+        },
+    };
+    // Debug builds only: the suite's offline stub of Cloud KMS.
+    let base = match cfg!(debug_assertions) {
+        true => env("OXID_TEST_GCP_KMS_ENDPOINT"),
+        false => None,
+    };
+    let base = base.as_deref().unwrap_or("https://cloudkms.googleapis.com");
+    let url = format!("{base}/v1/{key}:{op}");
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(token)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| kms_refused(&provider, format!("{e}")))?;
+    let status = resp.status();
+    let json: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = json["error"]["message"].as_str().unwrap_or("").to_string();
+        return Err(kms_refused(&provider, format!("HTTP {status}: {msg}")));
+    }
+    Ok(json)
+}
+
+/// Run `f` to completion from synchronous code (reading a sealed file).
+fn block_on<F: std::future::Future>(f: F) -> Result<F::Output> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| h.block_on(f)))
+        }
+        Ok(_) => bail!("a sealed file is read from a single-threaded runtime"),
+        Err(_) => Ok(tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(f)),
+    }
+}
+
+// ─── Unlocking a workspace ───────────────────────────────────────────────────
+
+fn mismatch(message: String, details: serde_json::Value) -> anyhow::Error {
+    Refused::with_details("encryption_key_mismatch", message, details)
+}
+
+/// Fail unless `row` was made by the configured provider and key, in the configured mode
+/// (the key table never chooses the key or the mode).
+fn check_row(cfg: &KeyConfig, row: &KeyRow) -> Result<()> {
+    let details = serde_json::json!({
+        "kid": row.kid,
+        "stored_key_provider": row.key_provider,
+        "configured_key_provider": cfg.provider.name(),
+        "stored_mode": row.mode,
+        "configured_mode": cfg.mode.as_str(),
+    });
+    if row.key_provider != cfg.provider.name() {
+        return Err(mismatch(
+            format!(
+                "this workspace's key {} is a {} key, and this runner is configured with {}: \
+                 configure the same key on every runner. Nothing was written.",
+                row.kid,
+                row.key_provider,
+                cfg.provider.describe()
+            ),
+            details,
+        ));
+    }
+    if let Some(want) = cfg.provider.key_ref() {
+        let meta: serde_json::Value =
+            serde_json::from_str(row.provider_meta.as_deref().unwrap_or("{}")).unwrap_or_default();
+        let stored = meta["kms_key_id"]
+            .as_str()
+            .or(meta["kms_encryption_key"].as_str());
+        if stored != Some(want) {
+            return Err(mismatch(
+                format!(
+                    "this workspace's key {} was wrapped by {}, not the configured {}: configure \
+                     the same key on every runner. Nothing was written.",
+                    row.kid,
+                    stored.unwrap_or("another key"),
+                    cfg.provider.describe()
+                ),
+                details,
+            ));
+        }
+    }
+    if row.mode != cfg.mode.as_str() {
+        return Err(mismatch(
+            format!(
+                "this workspace is encrypted in mode {}, and this runner is configured for {} \
+                 ({MODE_ENV}): set the same mode on every runner. Nothing was written.",
+                row.mode,
+                cfg.mode.as_str()
+            ),
+            details,
+        ));
+    }
+    Ok(())
+}
+
+/// Unwrap `row` with `p`, through the backend's cache.
+async fn unwrap_cached(b: &dyn StateBackend, p: &Provider, row: &KeyRow) -> Result<Arc<Dek>> {
+    let key = (row.kid.clone(), row.wrapped_dek.clone());
+    if let Some(d) = b
+        .key_cache()
+        .deks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return Ok(d.clone());
+    }
+    let dek = Arc::new(unwrap(p, row).await?);
+    b.key_cache()
+        .deks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, dek.clone());
+    Ok(dek)
+}
+
+/// The keys of a workspace whose key rows are `rows`, with the configured key.
+async fn unlock(
+    b: &dyn StateBackend,
+    ws: &str,
+    rows: &[KeyRow],
+    cfg: Option<&KeyConfig>,
+) -> Result<Arc<WorkspaceKeys>> {
+    let current: Vec<&KeyRow> = rows.iter().filter(|r| r.retired_at.is_none()).collect();
+    let [current] = current[..] else {
+        return Err(mismatch(
+            format!(
+                "workspace {ws} has {} current keys in encryption_keys (one is expected): the \
+                 key table was changed. Nothing was written.",
+                current.len()
+            ),
+            serde_json::json!({ "workspace_id": ws }),
+        ));
+    };
+    let Some(cfg) = cfg else {
+        return Err(Refused::with_details(
+            "encryption_key_missing",
+            format!(
+                "this workspace is encrypted (key provider {}, kid {}), and no key is \
+                 configured: set {PASSPHRASE_ENV}, or the `encryption` block's key provider, as \
+                 when it was encrypted. Nothing was written.",
+                current.key_provider, current.kid
+            ),
+            serde_json::json!({ "key_provider": current.key_provider, "kid": current.kid }),
+        ));
+    };
+    check_row(cfg, current)?;
+    let mut deks = Vec::new();
+    for row in rows {
+        let dek = unwrap_cached(b, &cfg.provider, row).await.map_err(|e| {
+            match row.retired_at.is_some() && e.downcast_ref::<Refused>().is_some() {
+                true => mismatch(
+                    format!(
+                        "retired key {} of this workspace does not open with the configured key \
+                         (a key row restored or changed by hand?). Nothing was written.",
+                        row.kid
+                    ),
+                    serde_json::json!({ "kid": row.kid }),
+                ),
+                false => e,
+            }
+        })?;
+        deks.push((row.kid.clone(), dek));
+    }
+    Ok(Arc::new(WorkspaceKeys::new(
+        cfg.mode,
+        current.clone(),
+        deks,
+    )))
+}
+
+/// A new current key for `ws` with `cfg`'s provider; `retire` (rows already marked retired)
+/// are written as they are, in the same transaction.
+async fn new_key_retiring(
+    b: &dyn StateBackend,
+    ws: &str,
+    cfg: &KeyConfig,
+    retire: &[KeyRow],
+) -> Result<KeyRow> {
+    use aes_gcm::aead::rand_core::RngCore;
+    let mut id = [0u8; 8];
+    aes_gcm::aead::OsRng.fill_bytes(&mut id);
+    let kid = hex::encode(id);
+    let dek = Dek::generate();
+    let (wrapped, meta) = wrap(&cfg.provider, ws, &kid, &dek).await?;
+    let row = KeyRow {
+        workspace_id: ws.to_string(),
+        kid: kid.clone(),
+        wrapped_dek: wrapped,
+        key_provider: cfg.provider.name().to_string(),
+        provider_meta: Some(meta),
+        mode: cfg.mode.as_str().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        retired_at: None,
+    };
+    b.put_encryption_keys(&row, retire).await?;
+    b.key_cache()
+        .deks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((kid, row.wrapped_dek.clone()), Arc::new(dek));
+    Ok(row)
+}
+
+/// A new current key for `ws` with `cfg`'s provider (`retire`: the existing rows become
+/// retired, re-wrapped by the new provider too).
+async fn new_key(
+    b: &dyn StateBackend,
+    ws: &str,
+    cfg: &KeyConfig,
+    retire: &[(KeyRow, Arc<Dek>)],
+) -> Result<KeyRow> {
+    use aes_gcm::aead::rand_core::RngCore;
+    let mut id = [0u8; 8];
+    aes_gcm::aead::OsRng.fill_bytes(&mut id);
+    let kid = hex::encode(id);
+    let dek = Dek::generate();
+    let (wrapped, meta) = wrap(&cfg.provider, ws, &kid, &dek).await?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let row = KeyRow {
+        workspace_id: ws.to_string(),
+        kid: kid.clone(),
+        wrapped_dek: wrapped,
+        key_provider: cfg.provider.name().to_string(),
+        provider_meta: Some(meta),
+        mode: cfg.mode.as_str().to_string(),
+        created_at: now.clone(),
+        retired_at: None,
+    };
+    let mut retired = Vec::new();
+    for (old, dek) in retire {
+        let (wrapped, meta) = wrap(&cfg.provider, ws, &old.kid, dek).await?;
+        retired.push(KeyRow {
+            wrapped_dek: wrapped,
+            key_provider: cfg.provider.name().to_string(),
+            provider_meta: Some(meta),
+            retired_at: Some(old.retired_at.clone().unwrap_or_else(|| now.clone())),
+            ..old.clone()
+        });
+    }
+    b.put_encryption_keys(&row, &retired).await?;
+    b.key_cache()
+        .deks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((kid, row.wrapped_dek.clone()), Arc::new(dek));
+    Ok(row)
+}
+
+static WARNED: OnceLock<()> = OnceLock::new();
+
+/// The keys of workspace `ws` as this process uses them (see [`KeyState`]), through the
+/// backend's cache. A workspace with no key row and no state yet, with a key configured, is
+/// encrypted now ; one with rows stays plain (warned once) until `enable`.
+pub async fn key_state(b: &dyn StateBackend, ws: &str) -> Result<KeyState> {
+    key_state_for(b, ws, true).await
+}
+
+/// [`key_state`]; a read (`write` false) never makes the key of a new workspace (a read-only
+/// login could not), and is then not cached, so the first write makes it.
+async fn key_state_for(b: &dyn StateBackend, ws: &str, write: bool) -> Result<KeyState> {
+    if let Some(s) = b.key_cache().get(ws) {
+        return Ok(s);
+    }
+    let mut rows = b.encryption_keys(ws).await?;
+    let cfg = match configured() {
+        Ok(cfg) => cfg,
+        // A key the configuration names but this command cannot read (`passphrase = var.x`
+        // without a value): fatal where the workspace is encrypted or `enforced` is set, else
+        // the workspace stays as it is, with a warning.
+        Err(_) if rows.is_empty() && !write => return Ok(KeyState::Plain { enforced: false }),
+        Err(e)
+            if rows.is_empty()
+                && !block_enforced_strict()
+                && !explicit_env()
+                && b.workspace_has_state(ws).await? =>
+        {
+            if WARNED.set(()).is_ok() {
+                eprintln!(
+                    "warning: the `encryption` block's key cannot be read ({e:#}), so this \
+                     workspace's state is not encrypted"
+                );
+            }
+            let state = KeyState::Plain { enforced: false };
+            b.key_cache().put(ws, state.clone());
+            return Ok(state);
+        }
+        Err(e) => return Err(e),
+    };
+    if rows.is_empty() {
+        if let Some(cfg) = &cfg {
+            if !b.workspace_has_state(ws).await? {
+                if !write {
+                    return Ok(KeyState::Plain { enforced: false });
+                }
+                if let Err(e) = new_key(b, ws, cfg, &[]).await {
+                    // Another process may have made it first (one current key per workspace).
+                    rows = b.encryption_keys(ws).await?;
+                    if rows.is_empty() {
+                        return Err(e);
+                    }
+                } else {
+                    rows = b.encryption_keys(ws).await?;
+                }
+            }
+        }
+    }
+    // Sealed values without a key row: the key table was changed.
+    if rows.is_empty() && b.holds_sealed_values(ws).await? {
+        return Err(Refused::with_details(
+            "encryption_key_missing",
+            "this workspace holds encrypted values and no key row (encryption_keys was changed \
+             by hand?): restore the key row from a backup. Nothing was written.",
+            serde_json::json!({ "workspace_id": ws }),
+        ));
+    }
+    let state = match (rows.is_empty(), &cfg) {
+        (true, Some(cfg)) => {
+            if WARNED.set(()).is_ok() {
+                eprintln!(
+                    "warning: encryption is configured but not enabled for this workspace: run \
+                     `oxid state encryption enable` to encrypt the state it holds"
+                );
+            }
+            KeyState::Plain {
+                enforced: cfg.enforced,
+            }
+        }
+        (true, None) => KeyState::Plain { enforced: false },
+        (false, _) => KeyState::Keys(unlock(b, ws, &rows, cfg.as_ref()).await?),
+    };
+    b.key_cache().put(ws, state.clone());
+    if let KeyState::Keys(k) = &state {
+        LOADED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ws.to_string(), k.clone());
+    }
+    Ok(state)
+}
+
+/// The keys this process last loaded for each workspace, for files written where no backend
+/// is at hand (the errored-objects file of a run whose state writes failed).
+static LOADED: std::sync::Mutex<std::collections::BTreeMap<String, Arc<WorkspaceKeys>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The keys this process loaded for workspace `ws`, if it is encrypted.
+pub fn loaded(ws: &str) -> Option<Arc<WorkspaceKeys>> {
+    LOADED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ws)
+        .cloned()
+}
+
+/// The keys values of `ws` are read with (`None`: not encrypted).
+pub async fn read_keys(b: &dyn StateBackend, ws: &str) -> Result<Option<Arc<WorkspaceKeys>>> {
+    Ok(match key_state_for(b, ws, false).await? {
+        KeyState::Keys(k) => Some(k),
+        KeyState::Plain { .. } => None,
+    })
+}
+
+/// The keys values of `ws` are written with; refused when `enforced = true` and the workspace
+/// is not encrypted.
+pub async fn write_keys(b: &dyn StateBackend, ws: &str) -> Result<Option<Arc<WorkspaceKeys>>> {
+    match key_state(b, ws).await? {
+        KeyState::Keys(k) => Ok(Some(k)),
+        KeyState::Plain { enforced: false } => Ok(None),
+        KeyState::Plain { enforced: true } => Err(Refused::error(
+            "encryption_enforced",
+            "the `encryption` block sets `enforced = true`, and this workspace's state is not \
+             encrypted yet: run `oxid state encryption enable` first. Nothing was written.",
+        )),
+    }
+}
+
+/// The keys to open values with, fetched only when one of them is sealed.
+async fn keys_for(
+    b: &dyn StateBackend,
+    ws: &str,
+    sealed: bool,
+) -> Result<Option<Arc<WorkspaceKeys>>> {
+    // Every read consults the workspace's key state (cached): a new workspace is encrypted, a
+    // plain one with rows warned about, and one whose key rows were removed refused.
+    let _ = sealed;
+    read_keys(b, ws).await
+}
+
+/// Stored resource rows opened (a backend's read).
+pub async fn open_resources(
+    b: &dyn StateBackend,
+    ws: &str,
+    rows: &mut [crate::state::models::ResourceState],
+) -> Result<()> {
+    let sealed = rows.iter().any(|r| {
+        crypto::sealed_in(&r.attributes_json) || r.private.starts_with(crypto::PREFIX.as_bytes())
+    });
+    let k = keys_for(b, ws, sealed).await?;
+    for r in rows {
+        crypto::open_resource(k.as_deref(), r)?;
+    }
+    Ok(())
+}
+
+/// Stored journal rows opened.
+pub async fn open_ops(
+    b: &dyn StateBackend,
+    ws: &str,
+    rows: &mut [crate::state::models::PendingOp],
+) -> Result<()> {
+    let sealed = rows
+        .iter()
+        .any(|o| o.planned_json.as_deref().is_some_and(crypto::sealed_in));
+    let k = keys_for(b, ws, sealed).await?;
+    for o in rows {
+        crypto::open_op(k.as_deref(), o)?;
+    }
+    Ok(())
+}
+
+/// Stored outputs opened.
+pub async fn open_outputs(
+    b: &dyn StateBackend,
+    ws: &str,
+    rows: &mut [crate::state::models::OutputValue],
+) -> Result<()> {
+    let sealed = rows.iter().any(|o| crypto::is_sealed(&o.output_value));
+    let k = keys_for(b, ws, sealed).await?;
+    for o in rows {
+        crypto::open_output(k.as_deref(), o)?;
+    }
+    Ok(())
+}
+
+/// Stored history rows opened.
+pub async fn open_history_rows(
+    b: &dyn StateBackend,
+    ws: &str,
+    rows: &mut [crate::state::models::ResourceHistory],
+) -> Result<()> {
+    let sealed = rows
+        .iter()
+        .any(|h| h.attributes_json.as_deref().is_some_and(crypto::sealed_in));
+    let k = keys_for(b, ws, sealed).await?;
+    for h in rows {
+        h.attributes_json =
+            crypto::open_history(k.as_deref(), ws, &h.address, h.attributes_json.as_deref())?;
+    }
+    Ok(())
+}
+
+/// The writes of a batch (or one change) sealed with their workspaces' keys.
+pub async fn seal_batch(
+    b: &dyn StateBackend,
+    writes: &[crate::state::models::BatchWrite<'_>],
+) -> Result<Vec<crypto::SealedWrite>> {
+    let mut keys = std::collections::HashMap::new();
+    for w in writes {
+        let ws = w.target().0;
+        if !keys.contains_key(ws) {
+            keys.insert(ws.to_string(), write_keys(b, ws).await?);
+        }
+    }
+    crypto::seal_writes(&keys, writes)
+}
+
+/// The keys a sealed file's envelope `row` names, unwrapped with the configured key.
+pub fn unlock_file_key(row: &KeyRow) -> Result<WorkspaceKeys> {
+    let cfg = configured()?.ok_or_else(|| {
+        Refused::error(
+            "encryption_key_missing",
+            format!(
+                "the file is encrypted (key provider {}, kid {}), and no key is configured: set \
+                 {PASSPHRASE_ENV}, or the `encryption` block's key provider",
+                row.key_provider, row.kid
+            ),
+        )
+    })?;
+    check_row(&cfg, row)?;
+    let dek = block_on(unwrap(&cfg.provider, row))??;
+    Ok(WorkspaceKeys::new(
+        cfg.mode,
+        row.clone(),
+        [(row.kid.clone(), Arc::new(dek))],
+    ))
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────────
+
+/// The workspace's stored sensitive values (marked attributes, sensitive outputs): what a
+/// command that evaluates no configuration looks for in other values.
+pub async fn stored_secrets(b: &dyn StateBackend, ws: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    fn leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|i| leaves(i, out)),
+            serde_json::Value::Object(m) => m.values().for_each(|i| leaves(i, out)),
+            _ => {}
+        }
+    }
+    for r in b.list_resources(ws, &Default::default()).await? {
+        let attrs: serde_json::Value = serde_json::from_str(&r.attributes_json).unwrap_or_default();
+        for m in &r.sensitive_attrs {
+            let top = crate::cty::path::path_steps(m).0;
+            if top != "id" {
+                if let Some(v) = attrs.get(top) {
+                    leaves(v, &mut out);
+                }
+            }
+        }
+    }
+    for o in b.list_outputs(ws, None).await? {
+        if o.sensitive {
+            let v: serde_json::Value =
+                serde_json::from_str(&o.output_value).unwrap_or(o.output_value.clone().into());
+            leaves(&v, &mut out);
+        }
+    }
+    Ok(super::crypto::secrets_for(out))
+}
+
+/// Whether `row`'s metadata sets `flag`.
+fn meta_flag(row: &KeyRow, flag: &str) -> bool {
+    row.provider_meta
+        .as_deref()
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .is_some_and(|m| m[flag] == true)
+}
+
+/// `row`'s metadata with `flag` set.
+fn with_flag(row: &KeyRow, flag: &str) -> String {
+    let mut m: serde_json::Value = row
+        .provider_meta
+        .as_deref()
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    m[flag] = true.into();
+    m.to_string()
+}
+
+/// Status of a workspace's encryption, for `oxid state encryption status`.
+#[derive(serde::Serialize, Debug)]
+pub struct Status {
+    pub workspace: String,
+    pub workspace_id: String,
+    pub enabled: bool,
+    pub mode: Option<String>,
+    pub key_provider: Option<String>,
+    pub kid: Option<String>,
+    pub created_at: Option<String>,
+    pub last_rotated_at: Option<String>,
+    /// Rows holding values not yet sealed as the current key and mode say (`null`: the key is
+    /// not configured here, so they cannot be counted).
+    pub unmigrated_rows: Option<usize>,
+    /// Whether `OXID_STATE_ENCRYPTION_KEY` (0.10's pgcrypto key) is still needed.
+    pub pgcrypto_key_needed: bool,
+    pub configured_key_provider: Option<String>,
+}
+
+pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) -> Result<Status> {
+    let rows = b.encryption_keys(&ws.id).await?;
+    let current = rows.iter().find(|r| r.retired_at.is_none()).cloned();
+    let cfg = configured()?;
+    let keys = match (&current, &cfg) {
+        (Some(_), Some(_)) => Some(unlock(b, &ws.id, &rows, cfg.as_ref()).await?),
+        _ => None,
+    };
+    let unmigrated = match (&keys, rows.is_empty()) {
+        (Some(k), _) => Some(
+            b.reseal_workspace(
+                &ws.id,
+                &Reseal {
+                    from: Some(k.clone()),
+                    to: Some(k.clone()),
+                    drop_unreadable: false,
+                    dry_run: true,
+                    secrets: stored_secrets(b, &ws.id).await?,
+                },
+            )
+            .await?
+            .rows,
+        ),
+        (None, true) => None,
+        (None, false) => None,
+    };
+    let meta: serde_json::Value = current
+        .as_ref()
+        .and_then(|r| r.provider_meta.as_deref())
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_default();
+    Ok(Status {
+        workspace: ws.name.clone(),
+        workspace_id: ws.id.clone(),
+        enabled: current.is_some(),
+        mode: current.as_ref().map(|r| r.mode.clone()),
+        key_provider: current.as_ref().map(|r| r.key_provider.clone()),
+        kid: current.as_ref().map(|r| r.kid.clone()),
+        created_at: current.as_ref().map(|r| r.created_at.clone()),
+        last_rotated_at: meta["rotated_at"].as_str().map(str::to_string),
+        unmigrated_rows: unmigrated,
+        pgcrypto_key_needed: b.pgcrypto_outputs(&ws.id).await? > 0,
+        configured_key_provider: cfg.map(|c| c.provider.describe()),
+    })
+}
+
+/// Take the whole workspace's lock for a key change: refused while any run holds a lock in it
+/// (design 8.7: a process that read the keys before must not write after).
+async fn workspace_lock(b: &dyn StateBackend, ws: &str) -> Result<Vec<crate::state::models::Lock>> {
+    let whole = [crate::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let take = || {
+        b.acquire_locks(
+            ws,
+            &whole,
+            crate::state::lock::process_holder(),
+            // No expiry: a long re-encryption must not lose its lock (a killed one is released
+            // as a dead holder's, see below).
+            0,
+        )
+    };
+    match take().await {
+        Ok(locks) => Ok(locks),
+        Err(e) => {
+            // An interrupted key change (or run) of a process gone on this host: its locks go.
+            let dead = match e.downcast_ref::<crate::state::error::StateError>() {
+                Some(crate::state::error::StateError::LockHeld { holder, .. })
+                    if crate::state::lock::holder_is_dead_here(holder) =>
+                {
+                    Some(holder.clone())
+                }
+                _ => None,
+            };
+            match dead {
+                Some(holder) => {
+                    b.release_holder(ws, &holder).await?;
+                    take().await
+                }
+                None => Err(e),
+            }
+        }
+    }
+    .context("a run holds locks in this workspace: key changes wait until it has finished")
+}
+
+async fn with_lock<T>(
+    b: &dyn StateBackend,
+    ws: &str,
+    f: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let locks = workspace_lock(b, ws).await?;
+    // Plain and sealed values side by side until this command finishes.
+    crypto::relax_strict_reads();
+    let out = f.await;
+    let ids: Vec<String> = locks.into_iter().map(|l| l.lock_id).collect();
+    let released = b.release_locks(&ids).await;
+    b.key_cache().forget(ws);
+    let out = out?;
+    released?;
+    Ok(out)
+}
+
+fn need_config() -> Result<KeyConfig> {
+    configured()?.ok_or_else(|| {
+        anyhow!(
+            "no key is configured: set {PASSPHRASE_ENV} (at least {MIN_PASSPHRASE_LEN} \
+             characters), or an `encryption` block with a pbkdf2, aws_kms or gcp_kms key provider"
+        )
+    })
+}
+
+/// `oxid state encryption enable`: the workspace's data key (made now, or the one an earlier
+/// interrupted `enable` made) and every stored value sealed by it, in batches; then the plain
+/// copies the database file or tables still hold are removed. Returns the rows rewritten.
+pub async fn enable(
+    b: &dyn StateBackend,
+    ws: &str,
+    mode_flag: Option<Mode>,
+) -> Result<ResealReport> {
+    let cfg = need_config()?;
+    if let Some(m) = mode_flag.filter(|m| *m != cfg.mode) {
+        bail!(
+            "-mode {} differs from this runner's configured mode {} ({MODE_ENV}): set {MODE_ENV}={} \
+             on every runner, then run enable",
+            m.as_str(),
+            cfg.mode.as_str(),
+            m.as_str()
+        );
+    }
+    let report = with_lock(b, ws, async {
+        let mut rows = b.encryption_keys(ws).await?;
+        if rows.is_empty() {
+            new_key(b, ws, &cfg, &[]).await?;
+            rows = b.encryption_keys(ws).await?;
+        }
+        let keys = unlock(b, ws, &rows, Some(&cfg)).await?;
+        let secrets = stored_secrets_with(b, ws, Some(&keys)).await?;
+        b.reseal_workspace(
+            ws,
+            &Reseal {
+                from: Some(keys.clone()),
+                to: Some(keys),
+                drop_unreadable: false,
+                dry_run: false,
+                secrets,
+            },
+        )
+        .await
+    })
+    .await?;
+    b.compact().await?;
+    Ok(report)
+}
+
+/// [`stored_secrets`] read with `keys` already unwrapped (the cache may say plain).
+async fn stored_secrets_with(
+    b: &dyn StateBackend,
+    ws: &str,
+    keys: Option<&Arc<WorkspaceKeys>>,
+) -> Result<Vec<String>> {
+    match keys {
+        Some(k) => b.key_cache().put(ws, KeyState::Keys(k.clone())),
+        None => b.key_cache().put(ws, KeyState::Plain { enforced: false }),
+    }
+    stored_secrets(b, ws).await
+}
+
+/// The old key of a rotation: required, and different from the configured (new) one.
+fn old_and_new() -> Result<(KeyConfig, KeyConfig)> {
+    let new = need_config()?;
+    let old = configured_old()?.ok_or_else(|| {
+        anyhow!(
+            "set the current key as {OLD_PASSPHRASE_ENV} (or {OLD_ENCRYPTION_ENV}) and the new one \
+             as {PASSPHRASE_ENV} (or the `encryption` block)"
+        )
+    })?;
+    if old.provider.same_key(&new.provider) {
+        bail!("the new key is the current key: configure a different one");
+    }
+    Ok((old, new))
+}
+
+/// `oxid state encryption rotate-key`: the workspace's data keys re-wrapped by the new key
+/// encryption key. No value changes.
+pub async fn rotate_key(b: &dyn StateBackend, ws: &str) -> Result<String> {
+    let (old, new) = old_and_new()?;
+    with_lock(b, ws, async {
+        let rows = b.encryption_keys(ws).await?;
+        if rows.is_empty() {
+            bail!("this workspace is not encrypted: run `oxid state encryption enable`");
+        }
+        let old_cfg = old;
+        let keys = unlock(b, ws, &rows, Some(&old_cfg)).await?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut rewrapped = Vec::new();
+        for row in &rows {
+            let dek = unwrap_cached(b, &old_cfg.provider, row).await?;
+            let (wrapped, meta) = wrap(&new.provider, ws, &row.kid, &dek).await?;
+            let mut meta: serde_json::Value = serde_json::from_str(&meta)?;
+            meta["rotated_at"] = now.clone().into();
+            rewrapped.push(KeyRow {
+                wrapped_dek: wrapped,
+                key_provider: new.provider.name().to_string(),
+                provider_meta: Some(meta.to_string()),
+                ..row.clone()
+            });
+        }
+        // One transaction: rows wrapped by two different keys would open with neither.
+        b.update_encryption_keys(&rewrapped).await?;
+        Ok(keys.kid().to_string())
+    })
+    .await
+}
+
+/// `oxid state encryption rekey`: a new data key under a new key encryption key, every value
+/// sealed again with it in batches, the old data keys deleted after the last row. Resumes an
+/// interrupted rekey (the new key opens the retired ones, re-wrapped with it at the start).
+pub async fn rekey(b: &dyn StateBackend, ws: &str) -> Result<(String, ResealReport)> {
+    let new = need_config()?;
+    let out = with_lock(b, ws, async {
+        let rows = b.encryption_keys(ws).await?;
+        if rows.is_empty() {
+            bail!("this workspace is not encrypted: run `oxid state encryption enable`");
+        }
+        let resuming = rows.iter().any(|r| r.retired_at.is_some())
+            && unlock(b, ws, &rows, Some(&new)).await.is_ok();
+        if !resuming {
+            let (old_cfg, new) = old_and_new()?;
+            unlock(b, ws, &rows, Some(&old_cfg)).await?;
+            let mut retire = Vec::new();
+            for row in &rows {
+                retire.push((row.clone(), unwrap_cached(b, &old_cfg.provider, row).await?));
+            }
+            new_key(b, ws, &new, &retire).await?;
+        }
+        let rows = b.encryption_keys(ws).await?;
+        let keys = unlock(b, ws, &rows, Some(&new)).await?;
+        let secrets = stored_secrets_with(b, ws, Some(&keys)).await?;
+        let report = b
+            .reseal_workspace(
+                ws,
+                &Reseal {
+                    from: Some(keys.clone()),
+                    to: Some(keys.clone()),
+                    drop_unreadable: false,
+                    dry_run: false,
+                    secrets,
+                },
+            )
+            .await?;
+        let retired: Vec<String> = rows
+            .iter()
+            .filter(|r| r.retired_at.is_some())
+            .map(|r| r.kid.clone())
+            .collect();
+        b.delete_encryption_keys(ws, &retired).await?;
+        Ok((keys.kid().to_string(), report))
+    })
+    .await?;
+    b.compact().await?;
+    Ok(out)
+}
+
+/// `oxid state encryption disable`: every value written plain again, then the key rows deleted
+/// (refused under `enforced = true`). With `lost_key`: the values no key opens are dropped
+/// (null), and the key rows deleted, or replaced by a new key when one is configured.
+pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<ResealReport> {
+    let cfg = configured()?;
+    if cfg.as_ref().is_some_and(|c| c.enforced) && !lost_key {
+        return Err(Refused::error(
+            "encryption_enforced",
+            "the `encryption` block sets `enforced = true`: state is never written unencrypted",
+        ));
+    }
+    let report = with_lock(b, ws, async {
+        let rows = b.encryption_keys(ws).await?;
+        let Some(current) = rows.iter().find(|r| r.retired_at.is_none()).cloned() else {
+            bail!("this workspace is not encrypted");
+        };
+        if !lost_key {
+            let keys = unlock(b, ws, &rows, cfg.as_ref()).await?;
+            b.check_plain_sensitive_outputs(ws).await?;
+            let report = b
+                .reseal_workspace(
+                    ws,
+                    &Reseal {
+                        from: Some(keys),
+                        to: None,
+                        drop_unreadable: false,
+                        dry_run: false,
+                        secrets: Vec::new(),
+                    },
+                )
+                .await?;
+            if b.holds_sealed_values(ws).await? {
+                bail!(
+                    "values were encrypted again while disable ran: run `oxid state encryption \
+                     disable` again (the key is kept until nothing is encrypted)"
+                );
+            }
+            let kids: Vec<String> = rows.iter().map(|r| r.kid.clone()).collect();
+            b.delete_encryption_keys(ws, &kids).await?;
+            return Ok(report);
+        }
+        // -lost-key: only for a key that is gone (a wrong or missing key), never a working
+        // one (that is `disable` or `rekey`) or a mismatch or transport error.
+        if current.mode == Mode::Full.as_str() {
+            bail!(
+                "`disable -lost-key` is refused in full mode: every id is encrypted, and dropping \
+                 them would orphan every object. Import the resources into a new workspace instead."
+            );
+        }
+        // A key that still opens the workspace (after an interrupted rekey too) is not lost.
+        let lost = match unlock(b, ws, &rows, cfg.as_ref()).await {
+            Ok(_) => bail!(
+                "the configured key opens this workspace: nothing is lost. Use `oxid state \
+                 encryption disable` to decrypt it, or `rekey` to change its key"
+            ),
+            Err(e) => e,
+        };
+        // A key -lost-key made earlier (resumed): the current row, the rest retired by it.
+        let resumed = rows
+            .iter()
+            .filter(|r| r.retired_at.is_some())
+            .all(|r| meta_flag(r, "lost_key"))
+            && rows.len() > 1;
+        let to = match &cfg {
+            Some(c) if resumed && check_row(c, &current).is_ok() => {
+                let dek = unwrap_cached(b, &c.provider, &current).await?;
+                Some(Arc::new(WorkspaceKeys::new(
+                    c.mode,
+                    current.clone(),
+                    [(current.kid.clone(), dek)],
+                )))
+            }
+            _ => {
+                // Only a passphrase is lost: a KMS key that refuses is a permission, a
+                // network or a scheduled deletion to fix (`aws kms cancel-key-deletion`), never
+                // a reason to drop the workspace's secrets.
+                if current.key_provider != "passphrase" {
+                    return Err(lost.context(
+                        "`disable -lost-key` is for a lost passphrase; this workspace's key is a \
+                         KMS key: restore access to it instead",
+                    ));
+                }
+                let other_kind = cfg
+                    .as_ref()
+                    .is_some_and(|c| c.provider.name() != "passphrase");
+                let gone = lost.downcast_ref::<Refused>().is_some_and(|r| {
+                    matches!(r.code, "encryption_key_missing" | "encryption_key_invalid")
+                        || (r.code == "encryption_key_mismatch" && other_kind)
+                });
+                if !gone {
+                    return Err(lost);
+                }
+                match &cfg {
+                    // A new key: the workspace stays encrypted; the old rows are retired (and
+                    // deleted below), so a killed run resumes with the new key.
+                    Some(c) => {
+                        let now = chrono::Utc::now().to_rfc3339();
+                        let retire: Vec<KeyRow> = rows
+                            .iter()
+                            .map(|r| KeyRow {
+                                retired_at: Some(now.clone()),
+                                provider_meta: Some(with_flag(r, "lost_key")),
+                                ..r.clone()
+                            })
+                            .collect();
+                        let row = new_key_retiring(b, ws, c, &retire).await?;
+                        let dek = unwrap_cached(b, &c.provider, &row).await?;
+                        Some(Arc::new(WorkspaceKeys::new(
+                            c.mode,
+                            row.clone(),
+                            [(row.kid, dek)],
+                        )))
+                    }
+                    None => None,
+                }
+            }
+        };
+        let report = b
+            .reseal_workspace(
+                ws,
+                &Reseal {
+                    from: to.clone(),
+                    to: to.clone(),
+                    drop_unreadable: true,
+                    dry_run: false,
+                    secrets: Vec::new(),
+                },
+            )
+            .await?;
+        let keep = to.as_ref().map(|k| k.kid().to_string());
+        let kids: Vec<String> = b
+            .encryption_keys(ws)
+            .await?
+            .into_iter()
+            .map(|r| r.kid)
+            .filter(|k| Some(k) != keep.as_ref())
+            .collect();
+        b.delete_encryption_keys(ws, &kids).await?;
+        Ok(report)
+    })
+    .await?;
+    b.compact().await?;
+    Ok(report)
+}

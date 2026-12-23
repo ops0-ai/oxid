@@ -108,6 +108,9 @@ base64 = "0.22"
 # already in Cargo.lock through pgp.
 aes-gcm = "0.10.3"
 pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
+# Wiping state data keys and key-encryption keys (src/state/crypto.rs, src/state/keys.rs);
+# already in Cargo.lock through aes-gcm.
+zeroize = "1"
 # Azure Shared Key signatures (src/cloud_auth/azure.rs); already in Cargo.lock through pbkdf2.
 hmac = "0.12"
 

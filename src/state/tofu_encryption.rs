@@ -437,18 +437,7 @@ fn aes_gcm(
              (only pbkdf2)"
         ),
     };
-    let aad = match method.config.get("aad") {
-        None => Vec::new(),
-        Some(Expression::Literal(Value::List(items))) => items
-            .iter()
-            .map(|v| match v {
-                Value::Int(n) => u8::try_from(*n).ok(),
-                _ => None,
-            })
-            .collect::<Option<Vec<u8>>>()
-            .context("`aad` must be a list of bytes (0 to 255)")?,
-        Some(_) => bail!("`aad` must be a literal list of bytes"),
-    };
+    let aad = method_aad(method)?;
     // Go's GCM: a 12-byte nonce, then the ciphertext and its tag.
     if data.len() < 12 {
         bail!("cannot decrypt data because it is too small (likely data corruption)");
@@ -466,6 +455,213 @@ fn aes_gcm(
         n => bail!("AES-GCM requires the key length to be one of: 16, 24, 32, received {n} bytes"),
     };
     plain.map_err(|_| anyhow!("decryption failed: wrong passphrase, or the state was changed"))
+}
+
+/// An `aes_gcm` method's `aad` (associated data): a literal list of bytes, empty when unset.
+fn method_aad(method: &EncryptionBlock) -> Result<Vec<u8>> {
+    Ok(match method.config.get("aad") {
+        None => Vec::new(),
+        Some(Expression::Literal(Value::List(items))) => items
+            .iter()
+            .map(|v| match v {
+                Value::Int(n) => u8::try_from(*n).ok(),
+                _ => None,
+            })
+            .collect::<Option<Vec<u8>>>()
+            .context("`aad` must be a list of bytes (0 to 255)")?,
+        Some(_) => bail!("`aad` must be a literal list of bytes"),
+    })
+}
+
+/// A pbkdf2 key provider's literal integer argument `key`, else `default`.
+fn int_arg(kp: &EncryptionBlock, key: &str, default: i64) -> Result<i64> {
+    match kp.config.get(key) {
+        None => Ok(default),
+        Some(Expression::Literal(Value::Int(n))) => {
+            i64::try_from(*n).context("number out of range")
+        }
+        Some(_) => bail!("`{key}` must be a literal number"),
+    }
+}
+
+/// Encrypt the Terraform state `plain` as OpenTofu does with `cfg`'s `state` target (its
+/// `method`; fallbacks only decrypt): OpenTofu's envelope, which `tofu` reads with the same
+/// configuration. `Ok(None)` when there is no `state` target or its method is `unencrypted`.
+/// Only `aes_gcm` with a `pbkdf2` key is written; any other key provider is refused, naming
+/// `-unencrypted`.
+pub fn encrypt(plain: &str, cfg: &EncryptionConfig, vars: VarLookup) -> Result<Option<String>> {
+    use aes_gcm::aead::rand_core::RngCore;
+    let Some(target) = cfg.state.as_ref() else {
+        return Ok(None);
+    };
+    let (kind, name) =
+        reference(target.method.as_ref(), "method").context("encryption.state `method`")?;
+    let method = cfg
+        .methods
+        .iter()
+        .find(|m| m.kind == kind && m.name == name)
+        .with_context(|| {
+            format!(
+                "There is no method \"{kind}\" \"{name}\" block declared in the encryption block."
+            )
+        })?;
+    match kind.as_str() {
+        "unencrypted" => return Ok(None),
+        "aes_gcm" => {}
+        other => bail!(
+            "method.{other}.{name}: oxid cannot encrypt with the {other} method; pass \
+             -unencrypted to write the state in plain text"
+        ),
+    }
+    let (kp_kind, kp_name) =
+        reference(method.config.get("keys"), "key_provider").context("`keys`")?;
+    let kp = cfg
+        .key_providers
+        .iter()
+        .find(|k| k.kind == kp_kind && k.name == kp_name)
+        .with_context(|| {
+            format!("There is no key_provider \"{kp_kind}\" \"{kp_name}\" block declared in the encryption block.")
+        })?;
+    if kp_kind != "pbkdf2" {
+        bail!(
+            "key_provider.{kp_kind}.{kp_name}: oxid writes OpenTofu-encrypted state with a \
+             pbkdf2 key provider only; pass -unencrypted to write it in plain text, or add a \
+             `fallback` block with a pbkdf2 method for the export and let `tofu` re-encrypt it"
+        );
+    }
+    if kp.config.contains_key("chain") {
+        bail!("`chain` (a passphrase from another key provider) is not supported by oxid; use `passphrase`");
+    }
+    let passphrase = passphrase(kp.config.get("passphrase"), vars)?;
+    // OpenTofu's pbkdf2 defaults.
+    let iterations = int_arg(kp, "iterations", 600_000)?;
+    let key_length = int_arg(kp, "key_length", 32)?;
+    let salt_length = int_arg(kp, "salt_length", 32)?;
+    let hash_function = match kp.config.get("hash_function") {
+        None => "sha512".to_string(),
+        Some(Expression::Literal(Value::String(s))) => s.clone(),
+        Some(_) => bail!("`hash_function` must be a literal string"),
+    };
+    // OpenTofu's pbkdf2 minimums.
+    if passphrase.chars().count() < 16 {
+        bail!("the pbkdf2 passphrase must be at least 16 characters (OpenTofu's minimum)");
+    }
+    if iterations < 200_000 || salt_length < 1 {
+        bail!("pbkdf2 needs at least 200000 iterations and a salt (OpenTofu's minimums)");
+    }
+    let rounds = u32::try_from(iterations).context("invalid number of iterations")?;
+    let mut salt = vec![0u8; usize::try_from(salt_length).context("invalid salt_length")?];
+    aes_gcm::aead::OsRng.fill_bytes(&mut salt);
+    let mut key = vec![0u8; usize::try_from(key_length).context("invalid key_length")?];
+    match hash_function.as_str() {
+        "sha256" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha256>(passphrase.as_bytes(), &salt, rounds, &mut key)
+        }
+        "sha512" => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha512>(passphrase.as_bytes(), &salt, rounds, &mut key)
+        }
+        other => bail!("invalid hash function name: {other}"),
+    }
+    let aad = method_aad(method)?;
+    let mut nonce = [0u8; 12];
+    aes_gcm::aead::OsRng.fill_bytes(&mut nonce);
+    let payload = Payload {
+        msg: plain.as_bytes(),
+        aad: &aad,
+    };
+    let nonce_ref = aes_gcm::Nonce::from_slice(&nonce);
+    let sealed = match key.len() {
+        16 => Aes128Gcm::new_from_slice(&key)?.encrypt(nonce_ref, payload),
+        24 => aes_gcm::AesGcm::<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(
+            &key,
+        )?
+        .encrypt(nonce_ref, payload),
+        32 => Aes256Gcm::new_from_slice(&key)?.encrypt(nonce_ref, payload),
+        n => bail!("AES-GCM requires the key length to be one of: 16, 24, 32, received {n} bytes"),
+    }
+    .map_err(|_| anyhow!("encryption failed"))?;
+    let meta_key = match kp.config.get("encrypted_metadata_alias") {
+        None => format!("key_provider.pbkdf2.{}", kp.name),
+        Some(Expression::Literal(Value::String(s))) => s.clone(),
+        Some(_) => bail!("`encrypted_metadata_alias` must be a literal string"),
+    };
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let meta = serde_json::json!({
+        "salt": b64(&salt),
+        "iterations": iterations,
+        "hash_function": hash_function,
+        "key_length": key_length,
+    });
+    let data = [nonce.as_slice(), &sealed].concat();
+    let state: serde_json::Value = serde_json::from_str(plain).context("invalid state")?;
+    let envelope = serde_json::json!({
+        "serial": state.get("serial"),
+        "lineage": state.get("lineage"),
+        "meta": { meta_key: b64(meta.to_string().as_bytes()) },
+        "encrypted_data": b64(&data),
+        "encryption_version": VERSION,
+    });
+    Ok(Some(serde_json::to_string_pretty(&envelope)? + "\n"))
+}
+
+/// [`encrypt`] with the `encryption` block of the root configuration in `config_dir` merged
+/// with `TF_ENCRYPTION`, its `passphrase = var.NAME` read as the configuration's variables
+/// (`-var`, `TF_VAR_`, tfvars, defaults). `Ok(None)` when nothing configures state encryption.
+pub fn encrypt_for_config(plain: &str, config_dir: &std::path::Path) -> Result<Option<String>> {
+    use crate::config::loader::{detect_mode, ConfigMode};
+    let workspace = match detect_mode(config_dir) == ConfigMode::Hcl
+        && crate::config::loader::has_config(config_dir)
+    {
+        // A configuration that does not parse here (export warns about it already) gives no
+        // block: then only TF_ENCRYPTION is applied, and that is said.
+        true => match crate::hcl::parse_directory(config_dir) {
+            Ok(w) => Some(w),
+            // The error is not shown: it may quote a line holding a passphrase.
+            Err(_) if mentions_encryption(config_dir) => bail!(
+                "the configuration could not be read, so its `encryption` block cannot be \
+                 applied to the export: pass -unencrypted to write the state in plain text"
+            ),
+            Err(_) => None,
+        },
+        false => None,
+    };
+    let configured = (workspace.as_ref())
+        .and_then(|w| w.terraform_settings.as_ref())
+        .and_then(|t| t.encryption.clone());
+    let Some(cfg) = merge(configured, from_env()?) else {
+        return Ok(None);
+    };
+    let vars = std::cell::OnceCell::new();
+    let lookup = |name: &str| -> Result<Option<String>> {
+        let Some(w) = &workspace else {
+            return Ok(None);
+        };
+        if vars.get().is_none() {
+            let _ = vars.set(crate::executor::eval::build_variable_defaults(w)?);
+        }
+        Ok(
+            match vars.get().and_then(|v| v.get(name)).map(|v| v.unmarked()) {
+                Some(crate::cty::Value::String(s)) => Some(s.to_string()),
+                Some(crate::cty::Value::Null(_)) | None => None,
+                Some(_) => bail!("`passphrase`: var.{name} is not a string"),
+            },
+        )
+    };
+    encrypt(plain, &cfg, &lookup)
+}
+
+/// Whether a `.tf` file of `dir` mentions an `encryption` block (read as text: the
+/// configuration did not parse).
+fn mentions_encryption(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.extension().is_some_and(|x| x == "tf" || x == "tofu")
+                && std::fs::read_to_string(&p).is_ok_and(|t| t.contains("encryption"))
+        })
 }
 
 /// The decryption key pbkdf2 derives from the passphrase and the metadata stored with the state.
@@ -514,6 +710,15 @@ fn pbkdf2(
         other => bail!("invalid hash function name: {other}"),
     }
     Ok(key)
+}
+
+/// A `pbkdf2` key provider's passphrase (oxid's own state key, `state::keys`).
+pub fn key_provider_passphrase(kp: &EncryptionBlock, vars: VarLookup) -> Result<String> {
+    if kp.config.contains_key("chain") {
+        bail!("`chain` (a passphrase from another key provider) is not supported by oxid; use `passphrase`");
+    }
+    passphrase(kp.config.get("passphrase"), vars)
+        .with_context(|| format!("key_provider.pbkdf2.{}", kp.name))
 }
 
 /// `passphrase`: a literal, or a root variable (`var.NAME`). OpenTofu evaluates any static

@@ -403,6 +403,12 @@ impl Project {
     fn addresses(&self) -> String {
         ok(self.run(&["state", "list"], &[]))
     }
+
+    /// The addresses, read with `env`: the key an import was given also encrypts oxid's own
+    /// state (0.11), so reading it back needs that key too.
+    fn addresses_with(&self, env: &[(&str, &str)]) -> String {
+        ok(self.run(&["state", "list"], env))
+    }
 }
 
 const IMPORT: [&str; 3] = ["import", "tfstate", "remote/s.tfstate"];
@@ -425,7 +431,7 @@ fn cli_cases(db: Db) {
     // A literal passphrase.
     let literal = enc(&format!("\"{P512}\""));
     ok(p.run(&IMPORT, &[("TF_ENCRYPTION", &literal)]));
-    let listed = p.addresses();
+    let listed = p.addresses_with(&[("TF_ENCRYPTION", &literal)]);
     for a in [
         "terraform_data.a",
         "terraform_data.b[0]",
@@ -433,7 +439,13 @@ fn cli_cases(db: Db) {
     ] {
         assert!(listed.contains(a), "{a}: {listed}");
     }
-    let shown = ok(p.run(&["state", "show", "terraform_data.a"], &[]));
+    let shown = ok(p.run(
+        &["state", "show", "terraform_data.a"],
+        &[("TF_ENCRYPTION", &literal)],
+    ));
+    // Without it, oxid's encrypted state is not read (encryption at rest, 0.11).
+    let out = fails(p.run(&["state", "show", "terraform_data.a"], &[]));
+    assert!(out.contains("no key is configured"), "{out}");
     assert!(shown.contains("hello"), "{shown}");
 
     // `var.pass` from -var and from TF_VAR_pass.
@@ -444,7 +456,9 @@ fn cli_cases(db: Db) {
         &[&IMPORT[..], &[flag.as_str()]].concat(),
         &[("TF_ENCRYPTION", &by_var)],
     ));
-    assert!(p.addresses().contains("terraform_data.a"));
+    assert!(p
+        .addresses_with(&[("TF_ENCRYPTION", &by_var), ("TF_VAR_pass", P512)])
+        .contains("terraform_data.a"));
     let p = Project::new(VARIABLE, db);
     // (TF_ENCRYPTION in JSON here.)
     let json_by_var = r#"{"key_provider": {"pbkdf2": {"main": {"passphrase": "${var.pass}"}}},
@@ -454,7 +468,9 @@ fn cli_cases(db: Db) {
         &IMPORT,
         &[("TF_ENCRYPTION", json_by_var), ("TF_VAR_pass", P512)],
     ));
-    assert!(p.addresses().contains("terraform_data.a"));
+    assert!(p
+        .addresses_with(&[("TF_ENCRYPTION", json_by_var), ("TF_VAR_pass", P512)])
+        .contains("terraform_data.a"));
     // A local is refused, naming the argument and the workaround.
     let p = Project::new("locals {\n  pass = \"x\"\n}\n", db);
     let out = fails(p.run(&IMPORT, &[("TF_ENCRYPTION", &enc("local.pass"))]));
@@ -502,7 +518,9 @@ fn cli_imports_with_the_configuration_block() {
     let p = Project::new(&block, &Vec::new);
     let flag = format!("-var=pass={P512}");
     ok(p.run(&[&IMPORT[..], &[flag.as_str()]].concat(), &[]));
-    assert!(p.addresses().contains("terraform_data.a"));
+    assert!(p
+        .addresses_with(&[("TF_VAR_pass", P512)])
+        .contains("terraform_data.a"));
     let p = Project::new(&block, &Vec::new);
     let env = format!("key_provider \"pbkdf2\" \"main\" {{ passphrase = \"{P512}\" }}");
     let wrong = "-var=pass=a-wrong-passphrase-here";
@@ -510,7 +528,9 @@ fn cli_imports_with_the_configuration_block() {
         &[&IMPORT[..], &[wrong]].concat(),
         &[("TF_ENCRYPTION", &env)],
     ));
-    assert!(p.addresses().contains("terraform_data.a"));
+    assert!(p
+        .addresses_with(&[("TF_ENCRYPTION", &env)])
+        .contains("terraform_data.a"));
 }
 
 #[cfg(feature = "postgres")]

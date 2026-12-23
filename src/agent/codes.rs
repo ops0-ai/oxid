@@ -154,6 +154,26 @@ pub const CODES: &[Code] = &[
         "The configuration's encryption forbids this write.",
     ),
     code(
+        "encryption_key_missing",
+        "ask_human",
+        "The state is encrypted and no configured key opens it: a human configures the key.",
+    ),
+    code(
+        "encryption_key_invalid",
+        "ask_human",
+        "The configured key is not the one the state was encrypted with.",
+    ),
+    code(
+        "encryption_key_mismatch",
+        "ask_human",
+        "The database's key table does not match this runner's key or mode: a human checks it.",
+    ),
+    code(
+        "encryption_value_invalid",
+        "ask_human",
+        "A stored encrypted value was changed or moved: a human checks the database.",
+    ),
+    code(
         "stale_config",
         "ask_human",
         "Rebase onto the commits that wrote these resources, or a human passes -allow-stale.",

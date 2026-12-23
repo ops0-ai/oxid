@@ -998,6 +998,10 @@ fn is_hex_id(s: &str) -> bool {
 async fn git(dir: &Path, args: &[&str], allow_file: bool) -> Result<String> {
     let file = if allow_file { "always" } else { "never" };
     let mut cmd = tokio::process::Command::new("git");
+    // None of oxid's own secrets for git, its ssh and credential helpers.
+    for name in crate::provenance::child_env(|k| std::env::var(k).ok()).1 {
+        cmd.env_remove(name);
+    }
     for c in [
         "protocol.allow=never",
         "protocol.https.allow=always",

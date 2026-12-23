@@ -145,6 +145,13 @@ pub const OPENTOFU_PROVIDER_HOST: &str = "registry.opentofu.org";
 /// `RegistryClient::parse_source` checks them, a host as the provider manager does, so every
 /// address accepted here is one later commands install from.
 pub fn provider_fqn(source: &str) -> Option<String> {
+    // Terraform 0.13's legacy namespace (`-/null`) is the hashicorp provider.
+    let legacy = source.replace("/-/", "/hashicorp/");
+    let source = match source.strip_prefix("-/") {
+        Some(ty) => format!("hashicorp/{ty}"),
+        None => legacy,
+    };
+    let source = source.as_str();
     let parse = crate::provider::registry::RegistryClient::parse_source;
     let host = |h: &str| {
         h.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -209,6 +216,10 @@ pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
         Some(at) if at == 0 || p.starts_with("module.") => p.split_at(at),
         _ => ("", p),
     };
+    // A 0.12 (`provider.null`) or legacy-namespace (`-/null`) row is the hashicorp one.
+    let normalized = legacy_provider(inner);
+    let legacy_row = normalized != inner;
+    let inner = normalized.as_str();
     let instance = provider_instance(inner);
     let (source, alias) = crate::provider::manager::split_instance(&instance);
     let fqn = provider_fqn(source)?;
@@ -218,7 +229,7 @@ pub fn replaced_provider(stored: &str, from: &str, to: &str) -> Option<String> {
     }
     let matches = fqn == from
         || (short_row && on(OPENTOFU_PROVIDER_HOST, from) == on(DEFAULT_PROVIDER_HOST, &fqn));
-    if from == to || !matches {
+    if (from == to && !legacy_row) || !matches {
         return None;
     }
     let alias = alias.map(|a| format!(".{a}")).unwrap_or_default();
@@ -397,6 +408,10 @@ pub struct OutputValue {
     pub output_value: String,
     pub sensitive: bool,
     /// Why a sensitive value could not be decrypted (PostgreSQL); `output_value` is then empty.
+    /// The value's cty type as JSON, when known (imported from Terraform state, kept while
+    /// the value stays the same); else export infers one (see [`cty_type`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_type: Option<String>,
     #[serde(default, skip)]
     pub decrypt_error: Option<String>,
 }
@@ -710,9 +725,9 @@ pub(crate) struct TfState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terraform_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    serial: Option<i64>,
+    pub serial: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    lineage: Option<String>,
+    pub lineage: Option<String>,
     #[serde(default)]
     pub outputs: std::collections::BTreeMap<String, TfOutput>,
     #[serde(default)]
@@ -735,6 +750,47 @@ pub(crate) struct TfStateResource {
     pub instances: Vec<TfInstance>,
 }
 
+/// A provider address of Terraform 0.12 (`provider.null`, `provider.aws.west`) or of a 0.13
+/// upgrade's legacy namespace (`provider["registry.terraform.io/-/null"]`) in today's form,
+/// `provider["registry.terraform.io/hashicorp/null"]` (alias kept), as `terraform 0.13upgrade`
+/// and `tofu state replace-provider` leave them. Any other address is unchanged.
+pub fn legacy_provider(stored: &str) -> String {
+    let (base, alias) = match stored.strip_prefix("provider.") {
+        // `provider.aws.west`: type, then alias.
+        Some(rest) => {
+            let (ty, alias) = rest
+                .split_once('.')
+                .map_or((rest, None), |(t, a)| (t, Some(a)));
+            match ty {
+                // 0.12's `terraform_remote_state` provider is the built-in one.
+                "terraform" => ("terraform.io/builtin/terraform".to_string(), alias),
+                _ => (format!("{DEFAULT_PROVIDER_HOST}/hashicorp/{ty}"), alias),
+            }
+        }
+        None => {
+            let Some(inner) = stored
+                .strip_prefix("provider[\"")
+                .and_then(|s| s.split_once("\"]"))
+            else {
+                return stored.to_string();
+            };
+            let (source, rest) = inner;
+            let alias = rest.strip_prefix('.');
+            match source.split('/').collect::<Vec<_>>()[..] {
+                [host, "-", ty] => (format!("{host}/hashicorp/{ty}"), alias),
+                _ => return stored.to_string(),
+            }
+        }
+    };
+    if base.contains(['"', '[', ']']) || alias.is_some_and(|a| a.contains(['"', '[', ']'])) {
+        return stored.to_string();
+    }
+    match alias {
+        Some(a) => format!("provider[\"{base}\"].{a}"),
+        None => format!("provider[\"{base}\"]"),
+    }
+}
+
 fn default_mode() -> String {
     "managed".to_string()
 }
@@ -753,6 +809,10 @@ pub(crate) struct TfInstance {
     pub schema_version: Option<i32>,
     #[serde(default)]
     pub attributes: serde_json::Value,
+    /// Terraform 0.11's flat attributes (`attributes_flat`), which only a provider's schema
+    /// upgrade reads: refused on import, never dropped.
+    #[serde(default, skip_serializing)]
+    attributes_flat: Option<serde_json::Value>,
     #[serde(default)]
     pub sensitive_attributes: serde_json::Value,
     /// Base64 provider private data, as Terraform writes it.
@@ -768,9 +828,16 @@ pub(crate) struct TfOutput {
     pub value: serde_json::Value,
     /// The value's cty type: written by export, not needed by import.
     #[serde(rename = "type", default)]
-    value_type: serde_json::Value,
+    pub value_type: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitive: Option<bool>,
+}
+
+impl TfOutput {
+    /// The output's cty type as JSON text, when the state gives one (`output_type`).
+    pub fn type_json(&self) -> Option<String> {
+        (!self.value_type.is_null()).then(|| self.value_type.to_string())
+    }
 }
 
 /// The cty type of a JSON value, as Terraform state and `output -json` give it. oxid does not
@@ -1002,7 +1069,7 @@ impl TfState {
     /// current object).
     pub(crate) fn parse(state_json: &str) -> anyhow::Result<Self> {
         use anyhow::Context;
-        let state: TfState =
+        let mut state: TfState =
             serde_json::from_str(state_json).context("Failed to parse .tfstate JSON")?;
         if state.version != Some(4) {
             anyhow::bail!(
@@ -1065,6 +1132,34 @@ impl TfState {
                 deposed.join(", ")
             );
         }
+        let flat: Vec<String> = state
+            .instances()
+            .filter(|(_, _, i)| i.attributes_flat.is_some() && i.attributes.is_null())
+            .map(|(a, _, _)| a)
+            .collect();
+        if !flat.is_empty() {
+            anyhow::bail!(
+                "The state has objects in Terraform 0.11's flat format (`attributes_flat`), which \
+                 only the provider's schema upgrade reads: {}. Run `terraform apply` or `tofu \
+                 apply -refresh-only` with a current version first (it rewrites them), then try \
+                 again. Nothing was imported.",
+                flat.join(", ")
+            );
+        }
+        for r in &mut state.resources {
+            // `module.x.provider.aws` (0.12) keeps its module prefix.
+            r.provider = match r.provider.find("provider") {
+                Some(at) if at > 0 && r.provider.starts_with("module.") => {
+                    let (prefix, p) = r.provider.split_at(at);
+                    format!("{prefix}{}", legacy_provider(p))
+                }
+                _ => legacy_provider(&r.provider),
+            };
+            for i in &mut r.instances {
+                // Dynamic values in oxid's form, as apply stores them.
+                crate::cty::json::cty_wrappers_as_oxid(&mut i.attributes);
+            }
+        }
         Ok(state)
     }
 
@@ -1125,6 +1220,34 @@ impl TfState {
             );
         }
         Ok(())
+    }
+
+    /// The state's sensitive strings (marked attribute values, sensitive outputs): what an
+    /// import into an encrypted workspace looks for in the values that are not marked.
+    pub(crate) fn sensitive_strings(&self) -> Vec<String> {
+        fn leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|i| leaves(i, out)),
+                serde_json::Value::Object(m) => m.values().for_each(|i| leaves(i, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for (_, _, i) in self.instances() {
+            for m in i.marks() {
+                let top = crate::cty::path::path_steps(&m).0;
+                if top != "id" {
+                    if let Some(v) = i.attributes.get(top) {
+                        leaves(v, &mut out);
+                    }
+                }
+            }
+        }
+        for o in self.outputs.values().filter(|o| o.sensitive == Some(true)) {
+            leaves(&o.value, &mut out);
+        }
+        out
     }
 
     /// Every instance with its address and resource.
@@ -1207,6 +1330,7 @@ impl TfState {
                 index_key,
                 status,
                 deposed: None,
+                attributes_flat: None,
                 schema_version: Some(schema_version),
                 attributes,
                 sensitive_attributes: match sensitive_paths.get(&r.address) {
@@ -1231,7 +1355,15 @@ impl TfState {
                 .entry(key)
                 .or_insert_with(|| (provider.clone(), Vec::new()));
             // Terraform state has one provider per resource, not per instance.
-            if *first != provider {
+            // A short source names either default registry (`hashicorp/random` written by
+            // oxid next to `registry.opentofu.org/hashicorp/random` imported from tofu): one
+            // provider, written as the OpenTofu one, which tofu reads.
+            let default_host = |p: &str| p.replace(OPENTOFU_PROVIDER_HOST, DEFAULT_PROVIDER_HOST);
+            if *first != provider && default_host(first) == default_host(&provider) {
+                if provider.contains(OPENTOFU_PROVIDER_HOST) {
+                    *first = provider.clone();
+                }
+            } else if *first != provider {
                 problems.push(format!(
                     "{}: provider {provider}, but another instance has {first}",
                     r.address
@@ -1257,7 +1389,11 @@ impl TfState {
                 continue;
             }
             let output = TfOutput {
-                value_type: cty_type(&value),
+                value_type: o
+                    .output_type
+                    .as_deref()
+                    .and_then(|t| serde_json::from_str(t).ok())
+                    .unwrap_or_else(|| cty_type(&value)),
                 value,
                 sensitive: sensitive_outputs
                     .get(&o.output_name)
@@ -1271,7 +1407,9 @@ impl TfState {
             version: Some(4),
             // Terraform refuses state written by a newer version than itself.
             terraform_version: Some("1.0.0".to_string()),
-            serial: Some(workspace.serial),
+            // Above every serial the workspace held (an imported state keeps its own): a
+            // push back over that state is accepted without `-force`.
+            serial: Some(workspace.serial + 1),
             lineage: Some(workspace.lineage.clone()),
             outputs: tf_outputs,
             resources: grouped

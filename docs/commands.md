@@ -388,8 +388,13 @@ oxid state unlock --run <id>           # release every lock of a run (`oxid quer
 oxid state recover <file>              # save the objects of .oxid/errored-<run>.json
 oxid state pending clear <address>     # forget a journaled create that never happened
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
-oxid state export [-out=FILE]          # write the state as a Terraform .tfstate (holds secrets)
+oxid state export [-out=FILE]          # write the state as a Terraform .tfstate (encrypted as the `encryption` block says; -unencrypted)
 oxid state pull                        # the same, to stdout
+oxid state encryption status [-json]   # mode, key provider, key id, rows not yet encrypted
+oxid state encryption enable           # encrypt this workspace's state with the configured key (OXID_STATE_PASSPHRASE or the encryption block)
+oxid state encryption rotate-key       # re-wrap the data key with a new key (OXID_STATE_OLD_PASSPHRASE names the old one)
+oxid state encryption rekey            # a new data key under a new key, every value encrypted again
+oxid state encryption disable [-lost-key]  # decrypt everything; -lost-key drops what no key opens
 oxid state replace-provider FROM TO    # use another provider for every resource that uses FROM (-auto-approve; then name TO in required_providers)
 oxid state migrate [--dry-run]         # apply (or list) pending state schema migrations
 oxid import tfstate [path]             # import a .tfstate file or the configured backend
@@ -867,9 +872,17 @@ tofu plan                                  # No changes.
 `-out` writes the whole file to a temporary file next to it and links it into place, so it never
 leaves a partial file and never replaces one: if a `terraform.tfstate` from before oxid is
 still there, move it away first (or export to another name). For a remote backend, push it after `init`:
-`terraform state push terraform.tfstate`. The file carries the workspace's own lineage and serial,
-so pushing over a state of another lineage (the one oxid imported from, for instance) needs
-`-force`.
+`terraform state push terraform.tfstate`. A workspace imported from Terraform state keeps that
+state's lineage and serial, and each export writes a serial above every one before it (and above
+what `tofu state push` leaves in the backend), so the push needs no `-force`, also right after the
+import. A workspace imported by oxid 0.10 has its own random lineage: its first push needs
+`-force`. An empty workspace that was never imported or applied is not exported (its empty state
+pushed over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
+
+When the configuration's `encryption` block (or `TF_ENCRYPTION`) has a `state` target with a
+pbkdf2 key and aes_gcm, the export is encrypted the way OpenTofu writes it, and `tofu` reads it
+with the same configuration; `-unencrypted` writes plain text. A KMS key provider there is
+refused for the export, naming `-unencrypted`.
 
 The state is read under the workspace lock, waiting up to `-lock-timeout` for running applies, so
 no apply that changes resources writes in between (an apply that changes no resource takes no

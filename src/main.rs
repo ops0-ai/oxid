@@ -729,12 +729,24 @@ enum StateCommands {
 
     /// Write the workspace's state as a Terraform state file (format version 4), to stdout or
     /// `-out FILE` (owner-only, 0600), for Terraform or OpenTofu to take over. It holds
-    /// sensitive values in plain text, as Terraform state does (`state pull`: to stdout)
+    /// sensitive values in plain text, as Terraform state does (`state pull`: to stdout), unless
+    /// the configuration's `encryption` block (or TF_ENCRYPTION) has a `state` method: then it
+    /// is encrypted as OpenTofu writes it (pbkdf2 and aes_gcm). Its lineage is the imported
+    /// state's and its serial above it, so `tofu state push` takes it without `-force`
     #[command(visible_alias = "pull")]
     Export {
         /// Write it to this file instead of stdout
         #[arg(long = "out")]
         out_file: Option<String>,
+        /// Write it in plain text even when the configuration encrypts state
+        #[arg(long)]
+        unencrypted: bool,
+    },
+
+    /// Encryption at rest of this workspace's state (see docs/state-and-safety.md)
+    Encryption {
+        #[command(subcommand)]
+        command: EncryptionCommands,
     },
 
     /// Operations started but never saved (oxid killed mid-apply): see `oxid plan`
@@ -864,6 +876,46 @@ enum PendingCommands {
     Clear {
         /// Resource address
         address: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum EncryptionCommands {
+    /// Encrypt the workspace's state with the configured key (OXID_STATE_PASSPHRASE or the
+    /// `encryption` block), in batches; resumes an interrupted run. Backups taken before keep
+    /// their plain text
+    Enable {
+        /// `sensitive` (default) or `full`; must match OXID_STATE_ENCRYPTION_MODE
+        #[arg(long)]
+        mode: Option<String>,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        auto_approve: bool,
+    },
+    /// Mode, key provider, key id, rows not yet encrypted, and whether 0.10's
+    /// OXID_STATE_ENCRYPTION_KEY is still needed
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-wrap the workspace's data key with a new key (old one in OXID_STATE_OLD_PASSPHRASE or
+    /// OXID_STATE_OLD_ENCRYPTION); no value changes
+    RotateKey,
+    /// A new data key under a new key, every value encrypted again (someone with the key left,
+    /// a suspected leak); resumes an interrupted run
+    Rekey {
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        auto_approve: bool,
+    },
+    /// Decrypt everything and stop encrypting. With -lost-key: the key is gone, so drop every
+    /// value no key opens (each address is listed) instead
+    Disable {
+        #[arg(long)]
+        lost_key: bool,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        auto_approve: bool,
     },
 }
 
@@ -1231,6 +1283,8 @@ async fn main() -> Result<()> {
             telemetry::exit(1);
         }
     }
+    // The `encryption` block that names the state's key is the root configuration's.
+    state::keys::set_config_dir(Path::new(&cli.config));
     // The plan options of plan, apply, destroy and refresh, checked here (after -chdir, which
     // the address files are relative to), where unknown flags were refused.
     let plan_opts = match &cli.command {
@@ -2345,6 +2399,7 @@ fn hint_gitignore(working_dir: &str) {
     // 1: not ignored (0: ignored; 128 or no git: nothing to say).
     let not_ignored = in_repository
         && std::process::Command::new("git")
+            .envs_remove_oxid_secrets()
             .args(["check-ignore", "-q", "--", working_dir])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2841,13 +2896,29 @@ fn refuse_enforced(
     target: &str,
     command: &str,
 ) -> Result<()> {
-    let encryption = settings.and_then(|t| t.encryption.as_ref());
+    refuse_unencrypted(settings, target, command, false)
+}
+
+/// [`refuse_enforced`], and with `plain` (this write is not encrypted: the workspace is not)
+/// refused even when a key is configured.
+fn refuse_unencrypted(
+    settings: Option<&config::types::TerraformSettings>,
+    target: &str,
+    command: &str,
+    plain: bool,
+) -> Result<()> {
+    let encryption = state::tofu_encryption::merge(
+        settings.and_then(|t| t.encryption.clone()),
+        state::tofu_encryption::from_env()?,
+    );
     let enforced = match target {
-        "plan" => encryption.and_then(|e| e.plan.as_ref()),
-        _ => encryption.and_then(|e| e.state.as_ref()),
+        "plan" => encryption.as_ref().and_then(|e| e.plan.as_ref()),
+        _ => encryption.as_ref().and_then(|e| e.state.as_ref()),
     }
     .is_some_and(|t| t.enforced);
-    if !enforced {
+    // oxid encrypts its state and plan files with the configured key: the backend then refuses
+    // any plain write itself (`state::keys::write_keys`).
+    if !enforced || (!plain && matches!(state::keys::configured(), Ok(Some(_)))) {
         return Ok(());
     }
     let what = match target {
@@ -2858,9 +2929,10 @@ fn refuse_enforced(
         "encryption_enforced",
         format!(
             "terraform.encryption.{target} sets `enforced = true`, and `{command}` would write \
-             {what} unencrypted: the encryption block applies to OpenTofu's files, not to oxid's \
-             state database or plan files. Remove `enforced = true` to use oxid with this \
-             configuration."
+             {what} unencrypted: the block names no key oxid encrypts its state with (a pbkdf2, \
+             aws_kms or gcp_kms key provider in the `state` target's aes_gcm method), or that \
+             key cannot be read. Configure one (or set OXID_STATE_PASSPHRASE), or remove \
+             `enforced = true`."
         ),
         serde_json::json!({ "target": target, "command": command }),
     ))
@@ -3768,8 +3840,21 @@ async fn cmd_plan(
             sha256: sha256_hex(body.as_bytes()),
             body,
         };
-        let sealed =
-            state::crypto::seal_file(state::crypto::FileKind::Plan, serde_json::to_vec(&file)?)?;
+        let keys = state::keys::write_keys(&*backend, &ws.id).await?;
+        if keys.is_none() {
+            // `plan { enforced = true }` and a workspace not encrypted (yet).
+            refuse_unencrypted(
+                workspace.terraform_settings.as_ref(),
+                "plan",
+                "oxid plan -out",
+                true,
+            )?;
+        }
+        let sealed = state::crypto::seal_file(
+            state::crypto::FileKind::Plan,
+            keys.as_deref(),
+            serde_json::to_vec(&file)?,
+        )?;
         write_private_file(Path::new(path), &sealed)
             .context(format!("Failed to write plan file: {}", path))?;
         // Then its run row, best effort: the file does not need it (it names its maker).
@@ -4262,6 +4347,20 @@ fn saved_plan_for(
 }
 
 /// Write `data` to `path`, readable by the owner only (0600 on Unix), replacing the file.
+/// A child process without oxid's own secrets (provenance::child_env's list).
+trait RemoveOxidSecrets {
+    fn envs_remove_oxid_secrets(&mut self) -> &mut Self;
+}
+
+impl RemoveOxidSecrets for std::process::Command {
+    fn envs_remove_oxid_secrets(&mut self) -> &mut Self {
+        for name in provenance::child_env(|k| std::env::var(k).ok()).1 {
+            self.env_remove(name);
+        }
+        self
+    }
+}
+
 fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let _ = std::fs::remove_file(path);
@@ -4372,6 +4471,22 @@ async fn cmd_apply(
     let (plan, plan_opts, origin) = match (plan_file, here) {
         (Some(path), Some(here)) => {
             let mut origin = None;
+            // An encrypted workspace's plans are written sealed: a plain one was swapped in.
+            let sealed = std::fs::read(path)
+                .map(|d| state::crypto::file_envelope(&d).is_some())
+                .unwrap_or(true);
+            if !sealed && state::keys::read_keys(&*backend, &ws.id).await?.is_some() {
+                let e = state::error::Refused::error(
+                    "plan_file_invalid",
+                    format!(
+                        "{path} is not encrypted, and workspace \"{}\" is: oxid writes its plans \
+                         encrypted, so this file was not written by `oxid plan -out` here. Plan \
+                         again.",
+                        ws.name
+                    ),
+                );
+                return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+            }
             match saved_plan_for(path, here, &ws, &workspace, &mut origin) {
                 Ok((plan, saved)) => (plan, saved, origin),
                 Err(e) => {
@@ -5119,8 +5234,13 @@ fn state_write_failed(
     let json = serde_json::to_vec_pretty(&file).unwrap_or_default();
     let path = Path::new(&cli.working_dir).join(format!("errored-{run_id}.json"));
     let n = summary.unsaved.len();
-    let written = state::crypto::seal_file(state::crypto::FileKind::Errored, json.clone())
-        .and_then(|sealed| write_private_file(&path, &sealed));
+    let keys = state::keys::loaded(&ws.id);
+    let written = state::crypto::seal_file(
+        state::crypto::FileKind::Errored,
+        keys.as_deref(),
+        json.clone(),
+    )
+    .and_then(|sealed| write_private_file(&path, &sealed));
     Some(match written {
         Ok(()) => anyhow::anyhow!(
             "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in state; \
@@ -5130,8 +5250,19 @@ fn state_write_failed(
             path.display()
         ),
         Err(e) => {
-            // Last resort, as OpenTofu prints the state it could not write.
-            eprintln!("{}", String::from_utf8_lossy(&json));
+            // Last resort, as OpenTofu prints the state it could not write: sealed for an
+            // encrypted workspace (it opens with the key provider), never in plain text.
+            match keys.as_deref() {
+                None => eprintln!("{}", String::from_utf8_lossy(&json)),
+                Some(k) => match state::crypto::seal_file(
+                    state::crypto::FileKind::Errored,
+                    Some(k),
+                    json.clone(),
+                ) {
+                    Ok(sealed) => eprintln!("{}", String::from_utf8_lossy(&sealed)),
+                    Err(_) => eprintln!("(the objects could not be sealed, so they are not shown)"),
+                },
+            }
             anyhow::anyhow!(
                 "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in \
                  state, and writing them to {} failed too ({e:#}); they are printed above: save \
@@ -6459,6 +6590,10 @@ async fn export_tfstate(
     let structured: Vec<&str> = outputs
         .iter()
         .filter(|o| {
+            // A type kept from the imported state is written as it was.
+            if o.output_type.is_some() {
+                return false;
+            }
             let value = serde_json::from_str::<serde_json::Value>(&o.output_value);
             value.is_ok_and(|v| v.is_array() || v.is_object())
         })
@@ -6738,7 +6873,14 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
 
         StateCommands::Recover { file } => recover_unsaved(cli, &*backend, file).await?,
 
-        StateCommands::Export { out_file } => {
+        StateCommands::Encryption { command } => {
+            cmd_encryption(cli, &*backend, &ws, command).await?
+        }
+
+        StateCommands::Export {
+            out_file,
+            unencrypted,
+        } => {
             // Never over a file: it may be the Terraform state oxid imported from.
             let exists = |path: &str| {
                 anyhow::anyhow!(
@@ -6751,7 +6893,32 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     return Err(exists(path));
                 }
             }
-            let json = export_tfstate(cli, &*backend, &ws).await?;
+            // An empty workspace never imported: its state pushed over Terraform's would
+            // empty it.
+            if !cli.allow_empty_state
+                && backend.count_resources(&ws.id).await? == 0
+                && backend.list_runs(&ws.id, 1).await?.is_empty()
+            {
+                bail!(
+                    "Workspace \"{}\" is empty and was never imported or applied: its export \
+                     would be an empty state, which pushed over Terraform's would remove every \
+                     resource from it. Run `oxid init` (it imports the configuration's state) or \
+                     pass --allow-empty-state if that is what you want. Nothing was written.",
+                    ws.name
+                );
+            }
+            let mut json = export_tfstate(cli, &*backend, &ws).await?;
+            let mut encrypted = false;
+            if !unencrypted {
+                let plain = String::from_utf8(json.clone()).context("export is not UTF-8")?;
+                if let Some(sealed) =
+                    state::tofu_encryption::encrypt_for_config(&plain, Path::new(&cli.config))
+                        .context("Encrypting the export as the configuration's `encryption` block says (pass -unencrypted to write it in plain text)")?
+                {
+                    json = sealed.into_bytes();
+                    encrypted = true;
+                }
+            }
             match out_file {
                 Some(path) => {
                     use std::io::Write;
@@ -6772,15 +6939,50 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                         }
                         done => done.with_context(|| format!("Failed to write {path}"))?,
                     };
-                    eprintln!(
-                        "  {} Wrote {path} (it holds sensitive values in plain text)",
-                        "→".blue()
-                    );
+                    match encrypted {
+                        true => eprintln!(
+                            "  {} Wrote {path} (encrypted as the configuration's `encryption` block says)",
+                            "→".blue()
+                        ),
+                        false => eprintln!(
+                            "  {} Wrote {path} (it holds sensitive values in plain text)",
+                            "→".blue()
+                        ),
+                    }
                 }
                 None => {
                     use std::io::Write;
                     std::io::stdout().write_all(&json)?;
                 }
+            }
+            // Once written: the export has serial + 1, and `tofu state push` of serial S leaves
+            // S + 2 in the backend (measured, tofu 1.11), so the next export must be above
+            // that, or tofu refuses it as older. A write: in a run of its own under the
+            // workspace lock. A login that cannot write is only warned.
+            let bumped = async {
+                let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+                let locks = acquire_run_locks(&*backend, &ws.id, &all, cli.lock_timeout).await?;
+                let done = async {
+                    let run =
+                        begin_run(&*backend, &ws.id, "state export", 0, &run_provenance(None))
+                            .await?;
+                    let set = backend
+                        .set_workspace_lineage(&ws.id, &ws.lineage, ws.serial + 3)
+                        .await;
+                    let status = if set.is_ok() { "succeeded" } else { "failed" };
+                    let finished = finish_run(&*backend, &run, status, 0, 0, None, None).await;
+                    set.and(finished)
+                }
+                .await;
+                release_run_locks(&*backend, &locks).await;
+                done
+            }
+            .await;
+            if let Err(e) = bumped {
+                eprintln!(
+                    "warning: the workspace's serial was not raised ({e:#}): exporting again \
+                     before a change writes the same serial, which `tofu state push` refuses"
+                );
             }
         }
 
@@ -7042,6 +7244,172 @@ fn state_show_payload(cli: &Cli, r: &ResourceState) -> Result<cli_json::StateSho
 /// `oxid state migrate [--dry-run]`: apply (or list) the pending schema migrations, under the
 /// lock the migrator takes. Records no run. A dry run on SQLite with no database yet creates
 /// none.
+/// `oxid state encryption ...` (design 0008, 8.5; ).
+async fn cmd_encryption(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    command: &EncryptionCommands,
+) -> Result<()> {
+    use state::keys;
+    let human_only = matches!(
+        command,
+        EncryptionCommands::RotateKey
+            | EncryptionCommands::Rekey { .. }
+            | EncryptionCommands::Disable { .. }
+    );
+    if human_only && agent::mode::agent_mode() {
+        return Err(state::error::Refused::error(
+            "human_only_command",
+            "rotate-key, rekey and disable change who can read this state: only a human runs them",
+        ));
+    }
+    let confirm = |auto: bool, question: &str, answer: &str| -> Result<()> {
+        if auto {
+            return Ok(());
+        }
+        eprintln!("{question}");
+        eprint!("  Type {answer:?} to continue: ");
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        if input.trim() != answer {
+            bail!("Cancelled; nothing was changed.");
+        }
+        Ok(())
+    };
+    match command {
+        EncryptionCommands::Status { json } => {
+            // A new, empty workspace is encrypted on first use: count it as such.
+            let _ = keys::key_state(backend, &ws.id).await;
+            let st = keys::status(backend, ws).await?;
+            if *json || cli_json::enabled() {
+                println!("{}", serde_json::to_string(&st)?);
+            } else if !st.enabled {
+                println!("Workspace \"{}\": not encrypted.", st.workspace);
+            } else {
+                println!(
+                    "Workspace \"{}\": encrypted, mode {}, key provider {}, key {} (created {}{}).",
+                    st.workspace,
+                    st.mode.as_deref().unwrap_or("?"),
+                    st.key_provider.as_deref().unwrap_or("?"),
+                    st.kid.as_deref().unwrap_or("?"),
+                    st.created_at.as_deref().unwrap_or("?"),
+                    st.last_rotated_at
+                        .as_deref()
+                        .map(|t| format!(", key re-wrapped {t}"))
+                        .unwrap_or_default()
+                );
+                match st.unmigrated_rows {
+                    Some(0) => println!("  Every stored value is encrypted as the mode says."),
+                    Some(n) => println!(
+                        "  {n} row(s) not yet encrypted: run `oxid state encryption enable`."
+                    ),
+                    None => println!("  (Configure the key to count rows not yet encrypted.)"),
+                }
+            }
+            if st.pgcrypto_key_needed {
+                eprintln!("  OXID_STATE_ENCRYPTION_KEY is still needed: sensitive outputs are under pgcrypto.");
+            } else if std::env::var("OXID_STATE_ENCRYPTION_KEY").is_ok() && st.enabled {
+                eprintln!("  OXID_STATE_ENCRYPTION_KEY is no longer needed for this workspace: remove it from CI.");
+            }
+        }
+        EncryptionCommands::Enable { mode, auto_approve } => {
+            let mode = mode
+                .as_deref()
+                .map(state::crypto::Mode::parse)
+                .transpose()?;
+            confirm(
+                *auto_approve,
+                &format!(
+                    "This encrypts workspace \"{}\"'s stored values in place and then compacts the \
+                     database (PostgreSQL: VACUUM FULL, which locks the tables while it runs). \
+                     Backups, snapshots, replicas and WAL archives taken before keep their plain \
+                     text: rotate the secrets themselves if those may leak.",
+                    ws.name
+                ),
+                "yes",
+            )?;
+            let report = keys::enable(backend, &ws.id, mode).await?;
+            let copy = Path::new(&cli.working_dir).join("oxid.db.pre-0.11");
+            if copy.exists() {
+                eprintln!(
+                    "  note: {} is the copy of this database from before the 0.11 upgrade: it \
+                     holds the state in plain text. Delete it once you no longer need to go back \
+                     to 0.10.",
+                    copy.display()
+                );
+            }
+            output::formatter::print_success(&format!(
+                "Workspace \"{}\" is encrypted ({} row(s) rewritten).",
+                ws.name, report.rows
+            ));
+        }
+        EncryptionCommands::RotateKey => {
+            let kid = keys::rotate_key(backend, &ws.id).await?;
+            output::formatter::print_success(&format!(
+                "Re-wrapped the data key {kid} of workspace \"{}\" with the new key; the old key no longer opens it.",
+                ws.name
+            ));
+        }
+        EncryptionCommands::Rekey { auto_approve } => {
+            confirm(
+                *auto_approve,
+                &format!(
+                    "This makes a new data key for workspace \"{}\" and encrypts every value again.",
+                    ws.name
+                ),
+                "yes",
+            )?;
+            let (kid, report) = keys::rekey(backend, &ws.id).await?;
+            output::formatter::print_success(&format!(
+                "Workspace \"{}\" now uses data key {kid} ({} row(s) rewritten); the old data key is deleted.",
+                ws.name, report.rows
+            ));
+        }
+        EncryptionCommands::Disable {
+            lost_key,
+            auto_approve,
+        } => {
+            let question = match lost_key {
+                true => format!(
+                    "This drops every value of workspace \"{}\" that no configured key opens (sensitive \
+                     attributes, private data, sensitive outputs); a later apply re-creates what \
+                     a provider cannot read back.",
+                    ws.name
+                ),
+                false => format!("This decrypts every value of workspace \"{}\".", ws.name),
+            };
+            let answer = match lost_key {
+                true => ws.name.as_str(),
+                false => "yes",
+            };
+            confirm(*auto_approve, &question, answer)?;
+            let operation = match lost_key {
+                true => "encryption disable -lost-key",
+                false => "encryption disable",
+            };
+            let run = begin_run(backend, &ws.id, operation, 0, &run_provenance(None)).await?;
+            let result = keys::disable(backend, &ws.id, *lost_key).await;
+            let (status, n) = match &result {
+                Ok(r) => ("succeeded", r.rows as i32),
+                Err(_) => ("failed", 0),
+            };
+            finish_run(backend, &run, status, n, 0, None, None).await?;
+            let report = result?;
+            for address in &report.dropped {
+                println!("  dropped: {address}");
+            }
+            output::formatter::print_success(&format!(
+                "Workspace \"{}\": {} row(s) rewritten, {} with values dropped.",
+                ws.name,
+                report.rows,
+                report.dropped.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn cmd_state_migrate(cli: &Cli, dry_run: bool) -> Result<()> {
     let sqlite = match resolve_backend_config() {
         StateBackendConfig::Sqlite { path } => Some(format!("{}/{path}", cli.working_dir)),
@@ -7384,6 +7752,7 @@ async fn replace_provider(
 async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> Result<()> {
     use state::models::RowWrite;
     let bytes = std::fs::read(file).with_context(|| format!("Failed to read {file}"))?;
+    let sealed = state::crypto::file_envelope(&bytes).is_some();
     let bytes = state::crypto::open_file(state::crypto::FileKind::Errored, bytes)?;
     let data: executor::journal::ErroredFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("{file} is not an oxid errored-objects file"))?;
@@ -7395,6 +7764,21 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
         );
     }
     let ws_id = &data.workspace_id;
+    // Recover evaluates no configuration: the workspace's stored secrets are what an unmarked
+    // copy is looked for. An encrypted workspace's errored files are sealed: a plain
+    // one was not written by oxid here.
+    if state::keys::read_keys(backend, ws_id).await?.is_some() {
+        if !sealed {
+            return Err(state::error::Refused::error(
+                "encryption_value_invalid",
+                format!(
+                    "{file} is not encrypted, and its workspace is: oxid writes its errored files \
+                     encrypted, so this one was not written by oxid. Nothing was saved."
+                ),
+            ));
+        }
+        executor::eval::note_run_secrets(&state::keys::stored_secrets(backend, ws_id).await?);
+    }
     if !backend
         .list_workspaces()
         .await?

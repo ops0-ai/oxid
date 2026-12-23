@@ -955,8 +955,23 @@ fn may_hold_credentials(url: &str) -> bool {
     url.contains(['@', '?', '#'])
 }
 
+/// Whether `name` is one of oxid's own secrets, which no provider or provisioner receives: every
+/// `OXID_STATE_*` (passphrases, the encryption block, 0.10's pgcrypto key), `TF_ENCRYPTION` (it
+/// can hold a passphrase), the database URLs and every `OXID_*PASSWORD*`. `PG*` stays: the
+/// `postgresql` provider reads it. A provisioner that needs one names it in `environment`.
+pub fn is_oxid_secret_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("OXID_STATE_")
+        || matches!(
+            upper.as_str(),
+            "TF_ENCRYPTION" | "OXID_DATABASE_URL" | "OXID_QUERY_DATABASE_URL"
+        )
+        || (upper.starts_with("OXID_") && upper.contains("PASSWORD"))
+}
+
 /// A provider's environment changes, from the variable lookup `get`: the variables to set,
-/// and the names to remove (the collector headers, and endpoints that may hold credentials). The
+/// and the names to remove (the collector headers, endpoints that may hold credentials, and
+/// oxid's own secrets of this process's environment, see [`is_oxid_secret_var`]). The
 /// user-agent tag is appended to the user's own value (unless it already holds it, or
 /// `OXID_NO_USER_AGENT_TAG=1`); nothing else is changed.
 pub fn child_env(get: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>, Vec<String>) {
@@ -978,8 +993,13 @@ pub fn child_env(get: impl Fn(&str) -> Option<String>) -> (Vec<(String, String)>
     let endpoints = OTLP_ENDPOINTS
         .into_iter()
         .filter(|n| get(n).is_some_and(|v| may_hold_credentials(&v)));
-    let remove = OTLP_HEADERS.into_iter().chain(endpoints);
-    (set, remove.map(String::from).collect())
+    let remove = OTLP_HEADERS.into_iter().chain(endpoints).map(String::from);
+    // Also the TF_VAR_ of a variable the state's key provider reads (`passphrase = var.x`).
+    let key_vars = crate::state::keys::key_variable_envs();
+    let secrets = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| is_oxid_secret_var(k) || key_vars.contains(k));
+    (set, remove.chain(secrets).collect())
 }
 
 /// A plan file's `made_by`, with every field sanitized: the file can be rewritten by anyone

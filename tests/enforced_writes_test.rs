@@ -2605,3 +2605,110 @@ async fn setup_roles_refuses_planted_objects() {
         .is_empty());
     env.drop().await;
 }
+
+/// An encrypted workspace (full mode) with a scoped writer: the writer applies its module with
+/// the passphrase and its values are stored sealed; without the passphrase it is refused; the
+/// key table and re-encryption are the administrator's (a writer's `rekey` is refused, the
+/// administrator's works, and the writer applies again after it).
+#[tokio::test]
+async fn e2e_scoped_writer_on_an_encrypted_workspace() {
+    let Some(env) = Env::new().await else { return };
+    let cli = Cli::new(&env.schema);
+    let admin = env.url.clone();
+    let pass = [
+        ("OXID_STATE_PASSPHRASE", "correct-horse-battery-staple-9"),
+        ("OXID_STATE_ENCRYPTION_MODE", "full"),
+        ("OXID_TEST_PBKDF2_ROUNDS", "1000"),
+    ];
+    let run = |url: &str, args: &[&str], with_key: bool| {
+        let mut c = cli.cmd(url, args);
+        if with_key {
+            c.envs(pass);
+        }
+        c.output().unwrap()
+    };
+    ok(run(&admin, &["init"], true));
+    ok(run(&admin, &["apply", "-auto-approve"], true));
+    ok(cli.run(&admin, &["state", "setup-roles", "-auto-approve"]));
+    let role = env.role("enc_a");
+    env.roles.lock().unwrap().push(role.clone());
+    let mut c = cli.cmd(
+        &admin,
+        &[
+            "state",
+            "grant-writer",
+            &role,
+            "-login",
+            "-workspace",
+            "default",
+            "-module",
+            "module.team_a",
+        ],
+    );
+    ok(c.env("OXID_WRITER_PASSWORD", pw()).output().unwrap());
+    let writer = url_as(&env.url, &role, &pw());
+
+    let plain = "SELECT attributes_json::text AS a FROM resources WHERE address = 'module.team_a.terraform_data.r'";
+    cli.set("team_a", "secret-v2");
+    ok(run(
+        &writer,
+        &["apply", "-auto-approve", "-target", "module.team_a"],
+        true,
+    ));
+    let rows = env.rows(plain).await;
+    let stored = rows[0]["a"].as_str().unwrap();
+    assert!(
+        stored.contains("oxenc:1:") && !stored.contains("secret-v2"),
+        "{stored}"
+    );
+    let history = env
+        .rows("SELECT attributes_json::text AS a FROM resource_history WHERE attributes_json::text LIKE '%secret-v2%'")
+        .await;
+    assert!(history.is_empty(), "{history:?}");
+    let shown = ok(run(
+        &writer,
+        &["state", "show", "module.team_a.terraform_data.r"],
+        true,
+    ));
+    assert!(text(&shown).contains("secret-v2"), "{}", text(&shown));
+
+    // Without the key: refused, nothing written.
+    let o = run(&writer, &["plan"], false);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("encryption"), "{}", text(&o));
+
+    // Keys and re-encryption are the administrator's.
+    let o = run(
+        &writer,
+        &["state", "encryption", "rekey", "-auto-approve"],
+        true,
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("administrator"), "{}", text(&o));
+    // A new data key under a new passphrase; the writer then uses that one.
+    let new_pass = "correct-horse-battery-staple-10";
+    let with_new = |url: &str, args: &[&str]| {
+        let mut c = cli.cmd(url, args);
+        c.envs(pass).env("OXID_STATE_PASSPHRASE", new_pass);
+        c.output().unwrap()
+    };
+    let mut c = cli.cmd(&admin, &["state", "encryption", "rekey", "-auto-approve"]);
+    ok(c.envs(pass)
+        .env("OXID_STATE_OLD_PASSPHRASE", pass[0].1)
+        .env("OXID_STATE_PASSPHRASE", new_pass)
+        .output()
+        .unwrap());
+    let rows = env.rows(plain).await;
+    assert_ne!(rows[0]["a"].as_str().unwrap(), stored, "rekey re-encrypts");
+    cli.set("team_a", "secret-v3");
+    ok(with_new(
+        &writer,
+        &["apply", "-auto-approve", "-target", "module.team_a"],
+    ));
+    let shown = ok(with_new(
+        &writer,
+        &["state", "show", "module.team_a.terraform_data.r"],
+    ));
+    assert!(text(&shown).contains("secret-v3"), "{}", text(&shown));
+    env.drop().await;
+}

@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use super::backend::StateBackend;
+use super::crypto::{self, KeyCache, KeyRow, Reseal, ResealReport};
 use super::error::{CommitUnknown, StateError};
+use super::keys;
 use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
 use super::models::*;
@@ -15,6 +17,7 @@ use super::models::*;
 /// SQLite-backed state store for local development and single-user workflows.
 pub struct SqliteBackend {
     conn: Mutex<Connection>,
+    keys: KeyCache,
 }
 
 impl SqliteBackend {
@@ -40,6 +43,7 @@ impl SqliteBackend {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            keys: KeyCache::default(),
         })
     }
 
@@ -49,6 +53,7 @@ impl SqliteBackend {
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            keys: KeyCache::default(),
         })
     }
 
@@ -208,6 +213,21 @@ impl StateBackend for SqliteBackend {
         Ok(n > 0)
     }
 
+    async fn set_workspace_lineage(
+        &self,
+        workspace_id: &str,
+        lineage: &str,
+        serial: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE workspaces SET lineage = COALESCE(NULLIF(?1, ''), lineage), serial = MAX(serial, ?2), updated_at = ?3
+             WHERE id = ?4",
+            params![lineage, serial, Self::now(), workspace_id],
+        )?;
+        Ok(())
+    }
+
     async fn deleted_by(
         &self,
         workspace_id: &str,
@@ -313,23 +333,28 @@ impl StateBackend for SqliteBackend {
         workspace_id: &str,
         address: &str,
     ) -> Result<Option<ResourceState>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, module_path, resource_type, resource_name,
+        let result = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
                  config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
              FROM resources WHERE workspace_id = ?1 AND address = ?2",
-        )?;
-        let result = stmt
-            .query_row(params![workspace_id, address], |row| {
+            )?;
+            stmt.query_row(params![workspace_id, address], |row| {
                 Ok(resource_from_row(row))
             })
-            .ok();
-        Ok(result)
+            .ok()
+        };
+        let mut rows: Vec<ResourceState> = result.into_iter().collect();
+        keys::open_resources(self, workspace_id, &mut rows).await?;
+        Ok(rows.pop())
     }
 
     async fn upsert_resource(&self, resource: &ResourceState) -> Result<()> {
+        let k = keys::write_keys(self, &resource.workspace_id).await?;
+        let resource = &*crypto::seal_resource(k.as_deref(), resource)?;
         let sensitive_json = serde_json::to_string(&resource.sensitive_attrs)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -402,48 +427,52 @@ impl StateBackend for SqliteBackend {
         workspace_id: &str,
         filter: &ResourceFilter,
     ) -> Result<Vec<ResourceState>> {
-        let conn = self.conn.lock().unwrap();
-        let mut sql = String::from(
+        let mut rows = {
+            let conn = self.conn.lock().unwrap();
+            let mut sql = String::from(
             "SELECT id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
                     attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
                  config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
              FROM resources WHERE workspace_id = ?1",
         );
-        let mut param_values: Vec<String> = vec![workspace_id.to_string()];
-        let mut param_idx = 2;
+            let mut param_values: Vec<String> = vec![workspace_id.to_string()];
+            let mut param_idx = 2;
 
-        if let Some(ref rt) = filter.resource_type {
-            sql.push_str(&format!(" AND resource_type = ?{}", param_idx));
-            param_values.push(rt.clone());
-            param_idx += 1;
-        }
-        if let Some(ref mp) = filter.module_path {
-            sql.push_str(&format!(" AND module_path = ?{}", param_idx));
-            param_values.push(mp.clone());
-            param_idx += 1;
-        }
-        if let Some(ref st) = filter.status {
-            sql.push_str(&format!(" AND status = ?{}", param_idx));
-            param_values.push(st.clone());
-            param_idx += 1;
-        }
-        if let Some(ref pat) = filter.address_pattern {
-            sql.push_str(&format!(" AND address LIKE ?{}", param_idx));
-            param_values.push(pat.clone());
-            // param_idx not needed after last use
-        }
+            if let Some(ref rt) = filter.resource_type {
+                sql.push_str(&format!(" AND resource_type = ?{}", param_idx));
+                param_values.push(rt.clone());
+                param_idx += 1;
+            }
+            if let Some(ref mp) = filter.module_path {
+                sql.push_str(&format!(" AND module_path = ?{}", param_idx));
+                param_values.push(mp.clone());
+                param_idx += 1;
+            }
+            if let Some(ref st) = filter.status {
+                sql.push_str(&format!(" AND status = ?{}", param_idx));
+                param_values.push(st.clone());
+                param_idx += 1;
+            }
+            if let Some(ref pat) = filter.address_pattern {
+                sql.push_str(&format!(" AND address LIKE ?{}", param_idx));
+                param_values.push(pat.clone());
+                // param_idx not needed after last use
+            }
 
-        sql.push_str(" ORDER BY address");
+            sql.push_str(" ORDER BY address");
 
-        let mut stmt = conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> = param_values
-            .iter()
-            .map(|v| v as &dyn rusqlite::ToSql)
-            .collect();
-        let rows = stmt
-            .query_map(param_refs.as_slice(), |row| Ok(resource_from_row(row)))?
-            .collect::<Result<Vec<_>, _>>()?;
+            let mut stmt = conn.prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> = param_values
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = stmt
+                .query_map(param_refs.as_slice(), |row| Ok(resource_from_row(row)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        keys::open_resources(self, workspace_id, &mut rows).await?;
         Ok(rows)
     }
 
@@ -577,7 +606,11 @@ impl StateBackend for SqliteBackend {
         holder: &str,
         ttl_secs: u64,
     ) -> Result<Vec<Lock>> {
-        self.acquire_locks_inner(workspace_id, addresses, holder, "run", None, Some(ttl_secs))
+        let locks =
+            self.acquire_locks_inner(workspace_id, addresses, holder, "run", None, Some(ttl_secs));
+        // Under the locks, the key rows are read again: one changed before is seen.
+        self.keys.forget(workspace_id);
+        locks
     }
 
     async fn release_locks(&self, lock_ids: &[String]) -> Result<()> {
@@ -725,6 +758,8 @@ impl StateBackend for SqliteBackend {
         r: &ResourceState,
         expected_version: Option<i64>,
     ) -> Result<i64> {
+        let k = keys::write_keys(self, &r.workspace_id).await?;
+        let r = &*crypto::seal_resource(k.as_deref(), r)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = upsert_checked(&tx, r, expected_version)?;
@@ -746,6 +781,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn move_resources(&self, workspace_id: &str, moves: &[Move]) -> Result<Vec<i64>> {
+        let k = keys::write_keys(self, workspace_id).await?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut versions = Vec::with_capacity(moves.len());
@@ -806,6 +842,7 @@ impl StateBackend for SqliteBackend {
                     ],
                 )?;
             }
+            rebind_moved(&tx, k.as_deref(), workspace_id, &m.from, &m.to)?;
             tx.execute(
                 "UPDATE resource_history SET address = ?1 WHERE workspace_id = ?2 AND address = ?3",
                 params![m.to, workspace_id, m.from],
@@ -831,25 +868,31 @@ impl StateBackend for SqliteBackend {
     // ─── Intent journal ─────────────────────────────────────────────────────
 
     async fn add_pending_op(&self, op: &PendingOp) -> Result<()> {
-        insert_pending_op(&self.conn.lock().unwrap(), op)
+        let k = keys::write_keys(self, &op.workspace_id).await?;
+        let op = crypto::seal_op(k.as_deref(), op)?;
+        insert_pending_op(&self.conn.lock().unwrap(), &op)
     }
 
     async fn list_pending_ops(&self, workspace_id: &str, holder: &str) -> Result<Vec<PendingOp>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
+        let mut rows = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
              FROM pending_ops p WHERE workspace_id = ?1 AND NOT EXISTS (
                 SELECT 1 FROM resource_locks l WHERE l.workspace_id = p.workspace_id
                   AND l.resource_address IN (p.address, ?2) AND l.locked_by <> ?4
                   AND (l.expires_at IS NULL OR l.expires_at >= ?3))
              ORDER BY address, created_at",
-        )?;
-        let rows = stmt
-            .query_map(
-                params![workspace_id, WORKSPACE_LOCK_ADDRESS, Self::now(), holder],
-                pending_op_from_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![workspace_id, WORKSPACE_LOCK_ADDRESS, Self::now(), holder],
+                    pending_op_from_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        keys::open_ops(self, workspace_id, &mut rows).await?;
         Ok(rows)
     }
 
@@ -872,6 +915,8 @@ impl StateBackend for SqliteBackend {
         c: &ChangeCommit<'_>,
         fence: Option<&str>,
     ) -> Result<Option<i64>> {
+        let sealed = keys::seal_batch(self, &[BatchWrite::Change(*c)]).await?;
+        let c = &crypto::sealed_commit(&sealed[0], c);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_fence(&tx, fence, [(c.workspace_id, c.address)])?;
@@ -885,6 +930,8 @@ impl StateBackend for SqliteBackend {
         writes: &[BatchWrite<'_>],
         fence: Option<&str>,
     ) -> Result<Vec<Option<i64>>> {
+        let sealed = keys::seal_batch(self, writes).await?;
+        let writes = &crypto::sealed_batch(&sealed, writes);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_fence(&tx, fence, writes.iter().map(BatchWrite::target))?;
@@ -968,16 +1015,28 @@ impl StateBackend for SqliteBackend {
         sensitive: bool,
         fence: Option<&str>,
     ) -> Result<()> {
+        let k = keys::write_keys(self, workspace_id).await?;
+        // The type an import stored is kept while the value stays the same (compared in plain
+        // text: sealed values never compare equal).
+        let kept_type = self
+            .get_output(workspace_id, module_path, name)
+            .await
+            .ok()
+            .flatten()
+            .filter(|o| o.output_value == value)
+            .and_then(|o| o.output_type);
+        let value = &crypto::seal_output(k.as_deref(), module_path, name, value, sensitive, &[])?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut guard = self.conn.lock().unwrap();
         let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_workspace_fence(&conn, workspace_id, fence)?;
         conn.execute(
-            "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive, output_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
-                output_value = excluded.output_value, sensitive = excluded.sensitive",
-            params![id, workspace_id, module_path, name, value, sensitive as i32],
+                output_value = excluded.output_value, sensitive = excluded.sensitive,
+                output_type = excluded.output_type",
+            params![id, workspace_id, module_path, name, value, sensitive as i32, kept_type],
         )?;
         bump_serial(&conn, workspace_id)?;
         conn.commit()?;
@@ -990,13 +1049,13 @@ impl StateBackend for SqliteBackend {
         module_path: &str,
         name: &str,
     ) -> Result<Option<OutputValue>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, module_path, output_name, output_value, sensitive
+        let result = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, module_path, output_name, output_value, sensitive, output_type
              FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2 AND output_name = ?3",
         )?;
-        let result = stmt
-            .query_row(params![workspace_id, module_path, name], |row| {
+            stmt.query_row(params![workspace_id, module_path, name], |row| {
                 Ok(OutputValue {
                     id: row.get(0)?,
                     workspace_id: row.get(1)?,
@@ -1005,10 +1064,14 @@ impl StateBackend for SqliteBackend {
                     output_value: row.get(4)?,
                     sensitive: row.get::<_, i32>(5)? != 0,
                     decrypt_error: None,
+                    output_type: row.get(6)?,
                 })
             })
-            .ok();
-        Ok(result)
+            .ok()
+        };
+        let mut rows: Vec<OutputValue> = result.into_iter().collect();
+        keys::open_outputs(self, workspace_id, &mut rows).await?;
+        Ok(rows.pop())
     }
 
     async fn list_outputs(
@@ -1016,40 +1079,45 @@ impl StateBackend for SqliteBackend {
         workspace_id: &str,
         module_path: Option<&str>,
     ) -> Result<Vec<OutputValue>> {
-        let conn = self.conn.lock().unwrap();
-        let (sql, param_values): (String, Vec<String>) = if let Some(mp) = module_path {
-            (
-                "SELECT id, workspace_id, module_path, output_name, output_value, sensitive
+        let mut rows = {
+            let conn = self.conn.lock().unwrap();
+            let (sql, param_values): (String, Vec<String>) = if let Some(mp) = module_path {
+                (
+                "SELECT id, workspace_id, module_path, output_name, output_value, sensitive, output_type
                  FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2 ORDER BY output_name".to_string(),
                 vec![workspace_id.to_string(), mp.to_string()],
             )
-        } else {
-            (
-                "SELECT id, workspace_id, module_path, output_name, output_value, sensitive
+            } else {
+                (
+                "SELECT id, workspace_id, module_path, output_name, output_value, sensitive, output_type
                  FROM resource_outputs WHERE workspace_id = ?1 ORDER BY module_path, output_name"
                     .to_string(),
                 vec![workspace_id.to_string()],
             )
-        };
+            };
 
-        let mut stmt = conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> = param_values
-            .iter()
-            .map(|v| v as &dyn rusqlite::ToSql)
-            .collect();
-        let rows = stmt
-            .query_map(param_refs.as_slice(), |row| {
-                Ok(OutputValue {
-                    id: row.get(0)?,
-                    workspace_id: row.get(1)?,
-                    module_path: row.get(2)?,
-                    output_name: row.get(3)?,
-                    output_value: row.get(4)?,
-                    sensitive: row.get::<_, i32>(5)? != 0,
-                    decrypt_error: None,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            let mut stmt = conn.prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> = param_values
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = stmt
+                .query_map(param_refs.as_slice(), |row| {
+                    Ok(OutputValue {
+                        id: row.get(0)?,
+                        workspace_id: row.get(1)?,
+                        module_path: row.get(2)?,
+                        output_name: row.get(3)?,
+                        output_value: row.get(4)?,
+                        sensitive: row.get::<_, i32>(5)? != 0,
+                        decrypt_error: None,
+                        output_type: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        keys::open_outputs(self, workspace_id, &mut rows).await?;
         Ok(rows)
     }
 
@@ -1258,13 +1326,15 @@ impl StateBackend for SqliteBackend {
         attributes_json: Option<&str>,
         run_id: Option<&str>,
     ) -> Result<()> {
+        let k = keys::write_keys(self, workspace_id).await?;
+        let attributes_json = crypto::seal_history(k.as_deref(), address, attributes_json, &[])?;
         let conn = self.conn.lock().unwrap();
         insert_history(
             &conn,
             workspace_id,
             address,
             action,
-            attributes_json,
+            attributes_json.as_deref(),
             run_id,
         )
     }
@@ -1275,27 +1345,31 @@ impl StateBackend for SqliteBackend {
         address: &str,
         limit: usize,
     ) -> Result<Vec<super::models::ResourceHistory>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, address, action, attributes_json, run_id, captured_at
+        let mut rows = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, workspace_id, address, action, attributes_json, run_id, captured_at
              FROM resource_history
              WHERE workspace_id = ?1 AND address = ?2
              ORDER BY captured_at DESC
              LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![workspace_id, address, limit], |row| {
-                Ok(super::models::ResourceHistory {
-                    id: row.get(0)?,
-                    workspace_id: row.get(1)?,
-                    address: row.get(2)?,
-                    action: row.get(3)?,
-                    attributes_json: row.get(4)?,
-                    run_id: row.get(5)?,
-                    captured_at: row.get(6)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            )?;
+            let rows = stmt
+                .query_map(params![workspace_id, address, limit], |row| {
+                    Ok(super::models::ResourceHistory {
+                        id: row.get(0)?,
+                        workspace_id: row.get(1)?,
+                        address: row.get(2)?,
+                        action: row.get(3)?,
+                        attributes_json: row.get(4)?,
+                        run_id: row.get(5)?,
+                        captured_at: row.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        keys::open_history_rows(self, workspace_id, &mut rows).await?;
         Ok(rows)
     }
 
@@ -1324,7 +1398,8 @@ impl StateBackend for SqliteBackend {
                 lower.contains(t) || (t == "resources" && lower.contains("resource_history"))
             };
             // The others as empty tables, so `sqlite_master` lists every table.
-            for table in &tables {
+            // Wrapped data keys are never for queries : no such table.
+            for table in tables.iter().filter(|t| *t != "encryption_keys") {
                 copy_table(&tx, &isolated, table, wanted(table))
                     .with_context(|| format!("Failed to read {table} for the query"))?;
             }
@@ -1357,7 +1432,7 @@ impl StateBackend for SqliteBackend {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut schema = Vec::new();
-        for table in tables {
+        for table in tables.into_iter().filter(|t| t != "encryption_keys") {
             let columns = conn
                 .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
                 .query_map([&table], |r| r.get(0))?
@@ -1371,6 +1446,13 @@ impl StateBackend for SqliteBackend {
 
     async fn import_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<ImportResult> {
         let state = TfState::parse(state_json)?;
+        let k = keys::write_keys(self, workspace_id).await?;
+        // Also the workspace's stored secrets: an import evaluates no configuration.
+        let mut extra = state.sensitive_strings();
+        if k.is_some() {
+            extra.extend(keys::stored_secrets(self, workspace_id).await?);
+        }
+        let k = k.as_deref();
         let (mut imported, mut skipped, mut warnings) = (0, 0, Vec::new());
         let now = Self::now();
         // One transaction: a row that fails fails the import, which then writes nothing.
@@ -1385,10 +1467,23 @@ impl StateBackend for SqliteBackend {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<Result<_, _>>()?;
+        let roots = roots
+            .into_iter()
+            .map(|(a, t, j)| Ok((a.clone(), t, crypto::open_attrs(k, workspace_id, &a, &j)?)))
+            .collect::<Result<Vec<_>>>()?;
         state.refuse_collapsed(&roots)?;
+        let adopt = resource_count(&tx, workspace_id)? == 0;
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
             let marks = instance.marks();
+            let (attrs_json, private) = crypto::seal_imported(
+                k,
+                &address,
+                &serde_json::to_string(&instance.attributes)?,
+                &marks,
+                instance.private_bytes(),
+                &extra,
+            )?;
             let rows = tx
                 .execute(
                     "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
@@ -1405,11 +1500,11 @@ impl StateBackend for SqliteBackend {
                         r.provider,
                         super::models::tfstate_index_key(instance.index_key.as_ref()),
                         address,
-                        serde_json::to_string(&instance.attributes)?,
+                        attrs_json,
                         serde_json::to_string(&marks)?,
                         instance.schema_version.unwrap_or(0),
                         now,
-                        instance.private_bytes(),
+                        private,
                         instance.row_status(),
                         r.module_path(),
                         instance.skip_destroy,
@@ -1422,26 +1517,43 @@ impl StateBackend for SqliteBackend {
                 continue;
             }
             imported += 1;
-            let attrs = instance.history(&marks)?;
-            insert_history(&tx, workspace_id, &address, "import", Some(&attrs), None)?;
+            let attrs =
+                crypto::seal_history(k, &address, Some(&instance.history(&marks)?), &extra)?;
+            insert_history(
+                &tx,
+                workspace_id,
+                &address,
+                "import",
+                attrs.as_deref(),
+                None,
+            )?;
         }
         for (name, output) in &state.outputs {
             tx.execute(
-                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-                 VALUES (?1, ?2, '', ?3, ?4, ?5)
+                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive, output_type)
+                 VALUES (?1, ?2, '', ?3, ?4, ?5, ?6)
                  ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
-                    output_value = excluded.output_value",
+                    output_value = excluded.output_value, output_type = excluded.output_type",
                 params![
                     uuid::Uuid::new_v4().to_string(),
                     workspace_id,
                     name,
-                    serde_json::to_string(&output.value)?,
-                    output.sensitive.unwrap_or(false) as i32
+                    crypto::seal_output(
+                        k,
+                        "",
+                        name,
+                        &serde_json::to_string(&output.value)?,
+                        output.sensitive.unwrap_or(false),
+                        &extra
+                    )?,
+                    output.sensitive.unwrap_or(false) as i32,
+                    output.type_json(),
                 ],
             )
             .with_context(|| format!("Failed to import output \"{name}\""))?;
         }
         bump_serial(&tx, workspace_id)?;
+        adopt_lineage(&tx, workspace_id, &state, adopt)?;
         tx.commit()?;
         Ok(ImportResult {
             imported,
@@ -1457,12 +1569,20 @@ impl StateBackend for SqliteBackend {
         run_id: Option<&str>,
     ) -> Result<SyncResult> {
         let state = TfState::parse(state_json)?;
+        let k = keys::write_keys(self, workspace_id).await?;
+        // Also the workspace's stored secrets: an import evaluates no configuration.
+        let mut extra = state.sensitive_strings();
+        if k.is_some() {
+            extra.extend(keys::stored_secrets(self, workspace_id).await?);
+        }
+        let k = k.as_deref();
         let (mut added, mut removed) = (0, 0);
         let now = Self::now();
         let mut seen = std::collections::HashSet::new();
         // One transaction: a row that fails fails the sync, which then writes nothing.
         let mut guard = self.conn.lock().unwrap();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let adopt = resource_count(&tx, workspace_id)? == 0;
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
             let attrs_json = serde_json::to_string(&instance.attributes)?;
@@ -1473,6 +1593,14 @@ impl StateBackend for SqliteBackend {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
+            let existing = existing
+                .map(|(old, stored): (String, String)| {
+                    Ok::<_, anyhow::Error>((
+                        crypto::open_attrs(k, workspace_id, &address, &old)?,
+                        stored,
+                    ))
+                })
+                .transpose()?;
             let action = match &existing {
                 None => Some("create"),
                 Some((old, _)) if *old != attrs_json => Some("update"),
@@ -1486,6 +1614,14 @@ impl StateBackend for SqliteBackend {
                 }
                 _ => instance.marks(),
             };
+            let (sealed_attrs, private) = crypto::seal_imported(
+                k,
+                &address,
+                &attrs_json,
+                &marks,
+                instance.private_bytes(),
+                &extra,
+            )?;
             tx.execute(
                 "INSERT INTO resources (id, workspace_id, module_path, resource_type, resource_name,
                     resource_mode, provider_source, index_key, address, status,
@@ -1512,11 +1648,11 @@ impl StateBackend for SqliteBackend {
                     r.provider,
                     super::models::tfstate_index_key(instance.index_key.as_ref()),
                     address,
-                    attrs_json,
+                    sealed_attrs,
                     serde_json::to_string(&marks)?,
                     instance.schema_version.unwrap_or(0),
                     now,
-                    instance.private_bytes(),
+                    private,
                     instance.row_status(),
                     r.module_path(),
                     instance.skip_destroy,
@@ -1525,24 +1661,34 @@ impl StateBackend for SqliteBackend {
             .with_context(|| format!("Failed to sync {address}"))?;
             if let Some(act) = action {
                 added += 1;
-                let attrs = instance.history(&marks)?;
-                insert_history(&tx, workspace_id, &address, act, Some(&attrs), run_id)?;
+                let attrs =
+                    crypto::seal_history(k, &address, Some(&instance.history(&marks)?), &extra)?;
+                insert_history(&tx, workspace_id, &address, act, attrs.as_deref(), run_id)?;
             }
             seen.insert(address);
         }
         for (name, output) in &state.outputs {
             tx.execute(
-                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive)
-                 VALUES (?1, ?2, '', ?3, ?4, ?5)
+                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive, output_type)
+                 VALUES (?1, ?2, '', ?3, ?4, ?5, ?6)
                  ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
                     output_value = excluded.output_value,
-                    sensitive = excluded.sensitive",
+                    sensitive = excluded.sensitive,
+                    output_type = excluded.output_type",
                 params![
                     uuid::Uuid::new_v4().to_string(),
                     workspace_id,
                     name,
-                    serde_json::to_string(&output.value)?,
-                    output.sensitive.unwrap_or(false) as i32
+                    crypto::seal_output(
+                        k,
+                        "",
+                        name,
+                        &serde_json::to_string(&output.value)?,
+                        output.sensitive.unwrap_or(false),
+                        &extra
+                    )?,
+                    output.sensitive.unwrap_or(false) as i32,
+                    output.type_json(),
                 ],
             )
             .with_context(|| format!("Failed to sync output \"{name}\""))?;
@@ -1562,6 +1708,7 @@ impl StateBackend for SqliteBackend {
             removed += 1;
         }
         bump_serial(&tx, workspace_id)?;
+        adopt_lineage(&tx, workspace_id, &state, adopt)?;
         tx.commit()?;
         Ok(SyncResult {
             updated: added,
@@ -1601,6 +1748,368 @@ impl StateBackend for SqliteBackend {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    // ─── Encryption at rest ─────────────────────────────────────────────────
+
+    fn key_cache(&self) -> &KeyCache {
+        &self.keys
+    }
+
+    async fn encryption_keys(&self, workspace_id: &str) -> Result<Vec<KeyRow>> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn
+            .prepare(
+                "SELECT workspace_id, kid, wrapped_dek, key_provider, provider_meta, mode,
+                    created_at, retired_at
+                 FROM encryption_keys WHERE workspace_id = ?1 ORDER BY created_at, kid",
+            )?
+            .query_map(params![workspace_id], |r| {
+                Ok(KeyRow {
+                    workspace_id: r.get(0)?,
+                    kid: r.get(1)?,
+                    wrapped_dek: r.get(2)?,
+                    key_provider: r.get(3)?,
+                    provider_meta: r.get(4)?,
+                    mode: r.get(5)?,
+                    created_at: r.get(6)?,
+                    retired_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    async fn workspace_has_state(&self, workspace_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM resources WHERE workspace_id = ?1)
+                 OR EXISTS (SELECT 1 FROM resource_outputs WHERE workspace_id = ?1)
+                 OR EXISTS (SELECT 1 FROM pending_ops WHERE workspace_id = ?1)",
+            params![workspace_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    async fn holds_sealed_values(&self, workspace_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM resources WHERE workspace_id = ?1
+                    AND (attributes_json LIKE '%\"oxenc:1:%' OR CAST(private AS TEXT) LIKE 'oxenc:1:%'))
+                 OR EXISTS (SELECT 1 FROM resource_history WHERE workspace_id = ?1
+                    AND attributes_json LIKE '%\"oxenc:1:%')
+                 OR EXISTS (SELECT 1 FROM pending_ops WHERE workspace_id = ?1
+                    AND planned_json LIKE '\"oxenc:1:%')
+                 OR EXISTS (SELECT 1 FROM resource_outputs WHERE workspace_id = ?1
+                    AND output_value LIKE 'oxenc:1:%')",
+            params![workspace_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    async fn put_encryption_keys(&self, current: &KeyRow, retired: &[KeyRow]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for r in retired {
+            tx.execute(
+                "UPDATE encryption_keys SET wrapped_dek = ?1, key_provider = ?2,
+                    provider_meta = ?3, retired_at = ?4
+                 WHERE workspace_id = ?5 AND kid = ?6",
+                params![
+                    r.wrapped_dek,
+                    r.key_provider,
+                    r.provider_meta,
+                    r.retired_at,
+                    r.workspace_id,
+                    r.kid
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO encryption_keys (workspace_id, kid, wrapped_dek, key_provider,
+                provider_meta, mode, created_at, retired_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            params![
+                current.workspace_id,
+                current.kid,
+                current.wrapped_dek,
+                current.key_provider,
+                current.provider_meta,
+                current.mode,
+                current.created_at
+            ],
+        )
+        .context("Failed to store the workspace's data key")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    async fn update_encryption_keys(&self, rows: &[KeyRow]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for row in rows {
+            tx.execute(
+                "UPDATE encryption_keys SET wrapped_dek = ?1, key_provider = ?2, provider_meta = ?3
+                 WHERE workspace_id = ?4 AND kid = ?5",
+                params![
+                    row.wrapped_dek,
+                    row.key_provider,
+                    row.provider_meta,
+                    row.workspace_id,
+                    row.kid
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    async fn delete_encryption_keys(&self, workspace_id: &str, kids: &[String]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for kid in kids {
+            conn.execute(
+                "DELETE FROM encryption_keys WHERE workspace_id = ?1 AND kid = ?2",
+                params![workspace_id, kid],
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn reseal_workspace(&self, workspace_id: &str, plan: &Reseal) -> Result<ResealReport> {
+        let ws = workspace_id;
+        let mut report = ResealReport::default();
+        let mut batch = 0;
+        if !plan.dry_run {
+            // The plain copies the old pages held are overwritten, not only freed.
+            self.conn
+                .lock()
+                .unwrap()
+                .execute_batch("PRAGMA secure_delete = ON")?;
+        }
+        // Each table in batches of rows by id, one transaction each.
+        for table in [
+            "resources",
+            "resource_history",
+            "pending_ops",
+            "resource_outputs",
+        ] {
+            let mut after = String::new();
+            loop {
+                let mut conn = self.conn.lock().unwrap();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let last = reseal_batch(&tx, table, ws, &after, plan, &mut report)?;
+                let Some(last) = last else {
+                    break;
+                };
+                after = last;
+                if !plan.dry_run {
+                    tx.commit()?;
+                    batch += 1;
+                    drop(conn);
+                    crypto::batch_fault(batch);
+                }
+            }
+        }
+        report.dropped.sort();
+        report.dropped.dedup();
+        Ok(report)
+    }
+
+    async fn compact(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+            .context("Failed to compact the state database")?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            eprintln!(
+                "warning: another process has the state database open, so its write-ahead log \
+                 (oxid.db-wal) may still hold old plain copies; run `oxid state encryption \
+                 enable` again when nothing else uses it"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// One batch of [`StateBackend::reseal_workspace`] in `table`: up to 500 rows of workspace `ws`
+/// with an id above `after`, rewritten (unless a dry run). The last id, `None` when none is left.
+fn reseal_batch(
+    tx: &Connection,
+    table: &str,
+    ws: &str,
+    after: &str,
+    plan: &Reseal,
+    report: &mut ResealReport,
+) -> Result<Option<String>> {
+    const BATCH: i64 = 500;
+    let mut last = None;
+    match table {
+        "resources" => {
+            type Row = (String, String, String, Option<Vec<u8>>, String);
+            let rows: Vec<Row> = tx
+                .prepare(
+                    "SELECT id, address, attributes_json, private, sensitive_attrs FROM resources
+                     WHERE workspace_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                )?
+                .query_map(params![ws, after, BATCH], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, address, attrs, private, stored) in rows {
+                let marks = super::models::read_marks(&stored, &attrs);
+                let mut dropped = false;
+                let private = private.unwrap_or_default();
+                let new = plan.resource(ws, &address, &attrs, &private, &marks, &mut dropped)?;
+                if dropped {
+                    report.dropped.push(address.clone());
+                }
+                if let Some((a, p)) = new {
+                    report.rows += 1;
+                    if !plan.dry_run {
+                        tx.execute(
+                            "UPDATE resources SET attributes_json = ?1, private = ?2 WHERE id = ?3",
+                            params![a, private_param(&p), id],
+                        )?;
+                    }
+                }
+                last = Some(id);
+            }
+        }
+        "resource_history" => {
+            let rows: Vec<(String, String, String)> = tx
+                .prepare(
+                    "SELECT id, address, attributes_json FROM resource_history
+                     WHERE workspace_id = ?1 AND id > ?2 AND attributes_json IS NOT NULL
+                     ORDER BY id LIMIT ?3",
+                )?
+                .query_map(params![ws, after, BATCH], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, address, attrs) in rows {
+                let mut dropped = false;
+                if let Some(a) = plan.history(ws, &address, &attrs, &mut dropped)? {
+                    report.rows += 1;
+                    if !plan.dry_run {
+                        tx.execute(
+                            "UPDATE resource_history SET attributes_json = ?1 WHERE id = ?2",
+                            params![a, id],
+                        )?;
+                    }
+                }
+                last = Some(id);
+            }
+        }
+        "pending_ops" => {
+            let ops: Vec<PendingOp> = tx
+                .prepare(
+                    "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
+                     FROM pending_ops WHERE workspace_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                )?
+                .query_map(params![ws, after, BATCH], pending_op_from_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            for op in ops {
+                let mut dropped = false;
+                if let Some(planned) = plan.op(&op, &mut dropped)? {
+                    report.rows += 1;
+                    if dropped {
+                        report
+                            .dropped
+                            .push(format!("{} (pending operation)", op.address));
+                    }
+                    if !plan.dry_run {
+                        tx.execute(
+                            "UPDATE pending_ops SET planned_json = ?1 WHERE id = ?2",
+                            params![planned, op.id],
+                        )?;
+                    }
+                }
+                last = Some(op.id);
+            }
+        }
+        _ => {
+            let outputs: Vec<OutputValue> = tx
+                .prepare(
+                    "SELECT id, workspace_id, module_path, output_name, output_value, sensitive,
+                        output_type
+                     FROM resource_outputs WHERE workspace_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                )?
+                .query_map(params![ws, after, BATCH], |row| {
+                    Ok(OutputValue {
+                        id: row.get(0)?,
+                        workspace_id: row.get(1)?,
+                        module_path: row.get(2)?,
+                        output_name: row.get(3)?,
+                        output_value: row.get(4)?,
+                        sensitive: row.get::<_, i32>(5)? != 0,
+                        decrypt_error: None,
+                        output_type: row.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for o in outputs {
+                let mut dropped = false;
+                if let Some(v) = plan.output(&o, &mut dropped)? {
+                    report.rows += 1;
+                    if dropped {
+                        report.dropped.push(format!("output {}", o.output_name));
+                    }
+                    // A dropped output is removed: the next apply writes it again.
+                    if !plan.dry_run && dropped {
+                        tx.execute("DELETE FROM resource_outputs WHERE id = ?1", params![o.id])?;
+                    } else if !plan.dry_run {
+                        tx.execute(
+                            "UPDATE resource_outputs SET output_value = ?1 WHERE id = ?2",
+                            params![v, o.id],
+                        )?;
+                    }
+                }
+                last = Some(o.id);
+            }
+        }
+    }
+    Ok(last)
+}
+
+/// A moved row's sealed values (and its history's), re-bound from `from` to `to`, in the move's
+/// transaction: values are bound to their row's address (see `state::crypto`).
+fn rebind_moved(
+    tx: &Connection,
+    k: Option<&crypto::WorkspaceKeys>,
+    ws: &str,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    let (attrs, private, stored): (String, Option<Vec<u8>>, String) = tx.query_row(
+        "SELECT attributes_json, private, sensitive_attrs FROM resources
+         WHERE workspace_id = ?1 AND address = ?2",
+        params![ws, to],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let marks = super::models::read_marks(&stored, &attrs);
+    let private = private.unwrap_or_default();
+    if let Some((a, p)) = crypto::rebind_resource(k, ws, from, to, &attrs, &private, &marks)? {
+        tx.execute(
+            "UPDATE resources SET attributes_json = ?1, private = ?2
+             WHERE workspace_id = ?3 AND address = ?4",
+            params![a, private_param(&p), ws, to],
+        )?;
+    }
+    let history: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT id, attributes_json FROM resource_history
+             WHERE workspace_id = ?1 AND address = ?2 AND attributes_json LIKE '%oxenc:1:%'",
+        )?
+        .query_map(params![ws, from], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, attrs) in history {
+        if let Some(a) = crypto::rebind_history(k, ws, from, to, &attrs)? {
+            tx.execute(
+                "UPDATE resource_history SET attributes_json = ?1 WHERE id = ?2",
+                params![a, id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 // ─── Helper functions ───────────────────────────────────────────────────────
@@ -1839,6 +2348,31 @@ fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
             advance: row.get(8).unwrap_or_default(),
         }),
     })
+}
+
+fn resource_count(conn: &Connection, workspace_id: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM resources WHERE workspace_id = ?1",
+        params![workspace_id],
+        |r| r.get(0),
+    )
+}
+
+/// After an import or sync (design 0008, 10.3): the workspace's serial is at least the
+/// state's, and a workspace that was empty (`adopt`) takes the state's lineage, so `state
+/// export` hands it back to Terraform without `-force`.
+fn adopt_lineage(
+    conn: &Connection,
+    workspace_id: &str,
+    state: &TfState,
+    adopt: bool,
+) -> rusqlite::Result<usize> {
+    let lineage = state.lineage.as_deref().filter(|l| adopt && !l.is_empty());
+    conn.execute(
+        "UPDATE workspaces SET lineage = COALESCE(?1, lineage), serial = MAX(serial, ?2)
+         WHERE id = ?3",
+        params![lineage, state.serial.unwrap_or(0), workspace_id],
+    )
 }
 
 fn bump_serial(conn: &Connection, workspace_id: &str) -> rusqlite::Result<usize> {

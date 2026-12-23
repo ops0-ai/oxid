@@ -262,12 +262,16 @@ fn refuse_constant_asserts(workspace: &WorkspaceConfig, at: &str) -> Result<()> 
     Ok(())
 }
 
-/// `encryption` describes OpenTofu's files, not oxid's: say so once.
+/// An `encryption` block whose `state` target names no key oxid encrypts its own state with
+/// (`state::keys`): say so once.
 fn warn_encryption(workspace: &WorkspaceConfig) {
-    if (workspace.terraform_settings.as_ref()).is_some_and(|t| t.encryption.is_some()) {
+    if (workspace.terraform_settings.as_ref()).is_some_and(|t| t.encryption.is_some())
+        && !matches!(crate::state::keys::configured(), Ok(Some(_)))
+    {
         eprintln!(
-            "warning: terraform.encryption describes how OpenTofu encrypts its state and plan \
-             files; it does not encrypt oxid's state database or plan files"
+            "warning: terraform.encryption names no state key oxid can use (a pbkdf2, aws_kms or \
+             gcp_kms key provider in the `state` target's aes_gcm method), so oxid's state \
+             database and plan files are not encrypted by it"
         );
     }
 }

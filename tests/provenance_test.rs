@@ -710,6 +710,34 @@ fn test_cloud_identity_never_credentials_or_unknown_provider() {
 // ─── 10.1.8 and 10.1.9 Provider environment ───
 
 #[test]
+fn test_oxid_secret_vars_are_not_passed_to_children() {
+    use oxid::provenance::is_oxid_secret_var;
+    for name in [
+        "OXID_STATE_PASSPHRASE",
+        "OXID_STATE_OLD_PASSPHRASE",
+        "OXID_STATE_ENCRYPTION",
+        "OXID_STATE_ENCRYPTION_KEY",
+        "TF_ENCRYPTION",
+        "OXID_DATABASE_URL",
+        "OXID_QUERY_DATABASE_URL",
+        "OXID_WRITER_PASSWORD",
+        "oxid_database_url",
+    ] {
+        assert!(is_oxid_secret_var(name), "{name}");
+    }
+    for name in [
+        "PGPASSWORD",
+        "PGHOST",
+        "OXID_DATABASE_SCHEMA",
+        "OXID_WORKSPACE",
+        "TF_VAR_password",
+        "AWS_SECRET_ACCESS_KEY",
+    ] {
+        assert!(!is_oxid_secret_var(name), "{name}");
+    }
+}
+
+#[test]
 fn test_child_env_user_agent_and_headers() {
     let token = format!("oxid-invocation/{}", oxid::provenance::invocation_id());
     assert_eq!(token.len(), "oxid-invocation/".len() + 32);

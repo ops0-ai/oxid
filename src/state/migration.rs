@@ -154,9 +154,11 @@ ALTER TABLE resource_history ADD COLUMN moved_from TEXT;
 ALTER TABLE resource_locks ADD COLUMN db_role TEXT
 ";
 
-/// Migration 12 (design 0008, 8.3 and 8.7): each workspace's data keys, wrapped by the key
-/// provider's key. Applied only by `oxid state encryption enable`, never on open, so it is not
-/// in [`SQLITE_MIGRATIONS`]; track X runs it.
+/// Migration 12 (design 0008, 8.3; applied on open): each workspace's
+/// data keys, wrapped by the key provider's key, with the mode the workspace is encrypted in;
+/// at most one current (not retired) key per workspace. Outputs keep their cty type
+/// (`output_type`, JSON). Dynamic values imported in Terraform
+/// state's form are rewritten in oxid's (see `cty_wrappers_as_oxid`), in code.
 pub const SQLITE_V12: &str = "
 CREATE TABLE IF NOT EXISTS encryption_keys (
     workspace_id TEXT NOT NULL,
@@ -164,12 +166,33 @@ CREATE TABLE IF NOT EXISTS encryption_keys (
     wrapped_dek BLOB NOT NULL,
     key_provider TEXT NOT NULL,
     provider_meta TEXT,
+    mode TEXT NOT NULL,
     created_at TEXT NOT NULL,
     retired_at TEXT,
     PRIMARY KEY (workspace_id, kid),
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
-)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_encryption_keys_current
+    ON encryption_keys(workspace_id) WHERE retired_at IS NULL;
+ALTER TABLE resource_outputs ADD COLUMN output_type TEXT
 ";
+
+/// Migration 12's code step: stored dynamic values in Terraform state's `{"value", "type"}`
+/// form (0.10's `import tfstate`, `init` and `sync`) in oxid's form, as an import now stores
+/// them. Returns each changed row's (id, new attributes JSON); `attrs` yields (id, JSON).
+pub fn dynamic_rows_repaired(
+    attrs: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    attrs
+        .filter(|(_, j)| j.contains("\"type\"") && j.contains("\"value\""))
+        .filter_map(|(id, j)| {
+            let mut v: serde_json::Value = serde_json::from_str(&j).ok()?;
+            let before = v.clone();
+            crate::cty::json::cty_wrappers_as_oxid(&mut v);
+            (v != before).then(|| (id, v.to_string()))
+        })
+        .collect()
+}
 
 /// Ordered SQLite migrations: (version, statements). Version 1 is the v0.4.x
 /// baseline (all `IF NOT EXISTS`, so it is a no-op on existing v0.4.x databases).
@@ -185,6 +208,7 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
     (9, &[V9_SQL]),
     (10, &[SQLITE_V10]),
     (11, &[SQLITE_V11]),
+    (12, &[SQLITE_V12]),
     (13, &[SQLITE_V13]),
 ];
 
@@ -266,6 +290,7 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
         ensure_known(&applied)?;
         return Ok(pending_versions(SQLITE_MIGRATIONS, &applied));
     }
+    backup_before_upgrade(conn);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -288,13 +313,93 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
         if *version == 6 {
             sqlite_v6_marks(&tx).context("SQLite migration 6 failed")?;
         }
+        if *version == 12 {
+            sqlite_v12_dynamic(&tx).context("SQLite migration 12 failed")?;
+        }
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![version, chrono::Utc::now().to_rfc3339()],
         )?;
     }
     tx.commit()?;
+    announce_upgrade(applied.iter().max().copied().unwrap_or(0), &pending);
     Ok(pending)
+}
+
+/// The first schema version only 0.11 and later open (migration 11, design 0008 21.10).
+const FIRST_011_VERSION: i64 = 11;
+
+/// Say once, on stderr, that an existing database was migrated: which
+/// versions, and that older oxid releases can no longer open it.
+pub fn announce_upgrade(current: i64, pending: &[i64]) {
+    if pending.is_empty() || current == 0 {
+        return; // current, or a new database
+    }
+    let older = match current < FIRST_011_VERSION && pending.iter().any(|v| *v >= FIRST_011_VERSION)
+    {
+        true => "; oxid releases before 0.11 can no longer open it, so upgrade every runner",
+        false => "",
+    };
+    let list: Vec<String> = pending.iter().map(i64::to_string).collect();
+    eprintln!(
+        "note: upgraded the state database from schema version {current} (migrations {} \
+         applied){older}",
+        list.join(", ")
+    );
+}
+
+/// Before the first 0.11 migration of a SQLite file: a copy of it as it was, at
+/// `<file>.pre-0.11` (owner-only), which 0.10 still opens. Best effort: a
+/// failure is a warning, the migration goes on.
+fn backup_before_upgrade(conn: &Connection) {
+    let current: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return; // in memory
+    };
+    if current == 0 || current >= FIRST_011_VERSION {
+        return;
+    }
+    let copy = format!("{path}.pre-0.11");
+    if std::path::Path::new(&copy).exists() {
+        return;
+    }
+    // Created empty and owner-only first: VACUUM INTO fills an empty file, and WAL pages
+    // not yet checkpointed are in the copy.
+    let made = crate::private_fs::open_append(std::path::Path::new(&copy))
+        .map_err(anyhow::Error::from)
+        .and_then(|_| {
+            conn.execute("VACUUM INTO ?1", [&copy])
+                .map_err(anyhow::Error::from)
+        });
+    match made {
+        Ok(_) => eprintln!("note: saved a copy of the state database before upgrading it: {copy}"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&copy);
+            eprintln!(
+                "warning: could not save a copy of the state database before upgrading it ({e:#})"
+            );
+        }
+    }
+}
+
+fn sqlite_v12_dynamic(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let rows: Vec<(String, String)> = tx
+        .prepare("SELECT id, attributes_json FROM resources")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, attrs) in dynamic_rows_repaired(rows.into_iter()) {
+        tx.execute(
+            "UPDATE resources SET attributes_json = ?1 WHERE id = ?2",
+            params![attrs, id],
+        )?;
+    }
+    Ok(())
 }
 
 fn sqlite_applied(tx: &rusqlite::Transaction<'_>) -> Result<Vec<i64>> {
