@@ -159,7 +159,9 @@ bound to their workspace and kind (a plan, an errored file), not to the run. One
 `oxid state export` writes the state back for Terraform or OpenTofu. When the configuration's
 `encryption` block has a `state` target with a pbkdf2 key and aes_gcm, the export is encrypted as
 OpenTofu writes it, and `tofu` reads it with the same configuration. `-unencrypted` writes plain
-text. A KMS key provider there is refused for the export, naming `-unencrypted`.
+text. A KMS key provider there is refused for the export, naming `-unencrypted`. `tofu state push`
+does not read an encrypted file; push with `oxid state export -unencrypted | tofu state push -`,
+which writes no plain copy to disk.
 
 ## Encrypting an existing 0.10 database
 

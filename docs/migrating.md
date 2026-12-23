@@ -138,7 +138,10 @@ tofu plan                          # No changes.
 - An empty workspace that was never imported or applied is not exported (its empty state pushed
   over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
 - When the configuration's `encryption` block has a `state` target with pbkdf2 and aes_gcm, the
-  export is encrypted as OpenTofu writes it. `-unencrypted` writes plain text.
+  export is encrypted as OpenTofu writes it, and `tofu state push` does not read an encrypted
+  file. Push with a pipe, so no plain copy is written to disk:
+  `oxid state export -unencrypted | tofu state push -` (tofu encrypts it again as its
+  configuration says).
 - A workspace imported by oxid 0.10 has its own random lineage: its first push needs `-force`.
 - Details and limits: [moving back to Terraform or OpenTofu](commands.md#moving-back-to-terraform-or-opentofu).
 
