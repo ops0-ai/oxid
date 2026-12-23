@@ -76,7 +76,7 @@ among others. Run `oxid plan` on your configuration first; see
 - [Docs](https://oxid.sh/docs)
 - [Using oxid from an agent](docs/agents.md), and the [two-agent demo](examples/agents)
 - [How it works](docs/how-it-works.md)
-- [State, guardrails and crash safety](docs/state-and-safety.md), [safe concurrency](docs/concurrency.md), [encryption at rest](docs/encryption.md), [PostgreSQL for teams](docs/postgresql.md)
+- [State, guardrails and crash safety](docs/state-and-safety.md), [safe concurrency](docs/concurrency.md), [encryption at rest](docs/encryption.md), [PostgreSQL for teams](docs/postgresql.md), [security](docs/security.md)
 - [Migrating from Terraform or OpenTofu, and upgrading](docs/migrating.md)
 - [Claude Code skill, GitHub Action and Atlantis](integrations)
 - [CHANGELOG](CHANGELOG.md)

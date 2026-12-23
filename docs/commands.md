@@ -895,7 +895,10 @@ pushed over Terraform's would remove every resource): `--allow-empty-state` writ
 When the configuration's `encryption` block (or `TF_ENCRYPTION`) has a `state` target with a
 pbkdf2 key and aes_gcm, the export is encrypted the way OpenTofu writes it, and `tofu` reads it
 with the same configuration; `-unencrypted` writes plain text. A KMS key provider there is
-refused for the export, naming `-unencrypted`.
+refused for the export, naming `-unencrypted`. `tofu state push` does not read an encrypted
+file ("can not be read without an encryption configuration"): to push to a remote backend, export
+with `-unencrypted`; for the local backend, put the encrypted export in place as
+`terraform.tfstate`.
 
 The state is read under the workspace lock, waiting up to `-lock-timeout` for running applies, so
 no apply that changes resources writes in between (an apply that changes no resource takes no
