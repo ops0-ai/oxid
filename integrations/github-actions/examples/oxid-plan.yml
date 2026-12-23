@@ -33,7 +33,6 @@ jobs:
         with:
           version: 0.8.0
           working-directory: infra
-          agent-id: github-actions
           reason: "plan for PR #${{ github.event.pull_request.number }}" # recorded from oxid 0.9.0
         env:
           # State must outlive the runner: use PostgreSQL. Give plans their own database login,

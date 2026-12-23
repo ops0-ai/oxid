@@ -945,6 +945,10 @@ fn revert_to_an_earlier_tree_refused(db: &Db) {
     let t = fails(w.apply(&a, &[]));
     assert!(t.contains("terraform_data.gone (re-create)"), "{t}");
     assert_eq!(w.refused_code(&a), "stale_config");
+    // With B's commit fetched into A (its branch here, not merged): still refused.
+    git(&a, &["fetch", "-q", b.to_str().unwrap(), "main:b"]);
+    let t = fails(w.apply(&a, &[]));
+    assert!(t.contains("terraform_data.gone (re-create)"), "{t}");
     assert_eq!(w.addresses(&main), ["terraform_data.keep"]);
 }
 both!(
@@ -1308,8 +1312,8 @@ both!(
 /// A branch squash-merged after the main line moved elsewhere in the repository (not in the
 /// configuration's files): the main line's next change is contained by the configuration files'
 /// hash. Moved in the configuration's own directory: refused, one -allow-stale-for takes the
-/// resource over, and later changes need no flag.
-fn squash_after_main_moved(db: &Db) {
+/// resource over, and later changes need no flag. `keep`: the merged branch is still here.
+fn squash_after_main_moved_with(db: &Db, keep: bool) {
     let w = World::new(db);
     let main = old_base(&w, &[("r", "1")]);
     let feat = checkout(&w, &main, "feat", &[]);
@@ -1324,7 +1328,9 @@ fn squash_after_main_moved(db: &Db) {
     git(&main, &["fetch", "-q", feat.to_str().unwrap(), "main:feat"]);
     git(&main, &["merge", "-q", "--squash", "feat"]);
     commit(&main, "squash");
-    git(&main, &["branch", "-q", "-D", "feat"]);
+    if !keep {
+        git(&main, &["branch", "-q", "-D", "feat"]);
+    }
     let fresh = checkout(&w, &main, "fresh", &[]);
     write(&fresh, &config(&[("r", "1"), ("x", "g")]));
     commit(&fresh, "change x");
@@ -1370,10 +1376,21 @@ fn squash_after_main_moved(db: &Db) {
     commit(&fresh2, "change y again");
     ok(w.apply(&fresh2, &[]));
 }
+fn squash_after_main_moved(db: &Db) {
+    squash_after_main_moved_with(db, false);
+}
 both!(
     squash_after_main_moved,
     squash_after_main_moved_sqlite,
     squash_after_main_moved_postgres
+);
+fn squash_after_main_moved_branch_kept(db: &Db) {
+    squash_after_main_moved_with(db, true);
+}
+both!(
+    squash_after_main_moved_branch_kept,
+    squash_after_main_moved_branch_kept_sqlite,
+    squash_after_main_moved_branch_kept_postgres
 );
 
 /// Advance mode: a full apply with no changes still moves the pin to its commit, recorded.

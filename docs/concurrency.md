@@ -266,6 +266,10 @@ should rebase its branch, or stop and ask. It cannot pass `-allow-stale` or chan
 - Reused CI runners that check out different branches into the same path on the same host: oxid
   takes them for one checkout when it trusts a writer's own uncommitted work.
 - Committer times come from the committers' clocks.
+- A squash or rebase after the main line moved, or a merge made in another clone, committed in
+  the same second the writer's run started is not matched (commit times have one-second
+  resolution, so it cannot be shown to come after the run): the resource is refused once. A bot
+  that merges right after apply can wait a second first.
 
 ## Upgrading
 

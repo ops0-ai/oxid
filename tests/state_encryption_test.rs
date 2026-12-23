@@ -253,7 +253,8 @@ output "copied" {{ value = terraform_data.copy.output }}
     p.set_env("OXID_TEST_PBKDF2_ROUNDS", "1000");
     p.ok(&["init"]);
     p.ok(&["plan", "-out", "tfplan"]);
-    p.ok(&["apply", "-auto-approve"]);
+    // A saved plan's apply does not read the remote state again: the file carries its secret.
+    p.ok(&["apply", "tfplan"]);
     p.ok(&["apply", "-auto-approve"]);
     // Not marked: the plain output shows it, as OpenTofu's does.
     let out = p.stdout(&["output", "-raw", "copied"]);

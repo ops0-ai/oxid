@@ -596,12 +596,13 @@ async fn contains(
             None => return Verdict::Unknown("git_failed"),
         }
     }
-    // Without W: the configuration files of C's commits since W's run, by hash, find a squash
-    // or rebase of W made after the main line moved elsewhere in the repository; the same
-    // files at a commit older than W's run mean W returned them to an older state. Only on a
-    // whole history: a shallow or partial one cannot show those older commits.
+    // The configuration files of C's commits since W's run, by hash, find a squash or rebase
+    // of W made after the main line moved elsewhere in the repository (W's branch may still be
+    // here); the same files at a commit older than W's run mean W returned them to an older
+    // state. Only on a whole history: a shallow or partial one cannot show those older commits.
     let whole = !repo.shallow && !repo.partial;
-    if let (true, false, Some(hash), Some(written)) = (whole, exists, w_hash, written) {
+    // Not when W returned the configuration to one of its ancestors' trees (see above).
+    if let (true, false, Some(hash), Some(written)) = (whole, reverted, w_hash, written) {
         if config_hash_match(repo, c, hash, written).await {
             return Verdict::Contained;
         }
