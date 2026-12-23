@@ -431,8 +431,18 @@ async fn fetch_state(
                 .await?
                 .state)
         }
+        // The reader refuses what it does not implement.
+        "azurerm" => {
+            let mut json = crate::state::backends::Settings::new();
+            for (k, v) in settings {
+                json.insert(k.clone(), crate::executor::eval::to_json(v)?);
+            }
+            Ok(crate::state::backends::read("azurerm", &json, workspace)
+                .await?
+                .state)
+        }
         other => bail!(
-            "terraform_remote_state: the {other} backend is not supported yet (oxid reads local and s3)"
+            "terraform_remote_state: the {other} backend is not supported yet (oxid reads local, s3 and azurerm)"
         ),
     }
 }
