@@ -1417,7 +1417,9 @@ impl StateBackend for PostgresBackend {
 
     async fn run_writers(&self, run_ids: &[String]) -> Result<HashMap<String, RunWriter>> {
         let rows = sqlx::query(
-            "SELECT id, started_at, actor, agent, ci_run_url, hostname FROM runs WHERE id = ANY($1)",
+            "SELECT id, started_at, actor, agent, ci_run_url, hostname, config_commit,
+                    config_dirty, config_tree, config_worktree, config_hash
+             FROM runs WHERE id = ANY($1)",
         )
         .bind(run_ids)
         .fetch_all(&self.pool)
@@ -1425,9 +1427,18 @@ impl StateBackend for PostgresBackend {
         let mut out = HashMap::new();
         for row in rows {
             let started: chrono::DateTime<chrono::Utc> = row.try_get("started_at")?;
+            let id: String = row.try_get("id")?;
             out.insert(
-                row.try_get("id")?,
+                id.clone(),
                 RunWriter {
+                    revision: Revision {
+                        commit: row.try_get("config_commit")?,
+                        dirty: row.try_get("config_dirty")?,
+                        tree: row.try_get("config_tree")?,
+                        worktree: row.try_get("config_worktree")?,
+                        config_hash: row.try_get("config_hash")?,
+                        run_id: Some(id),
+                    },
                     started_at: started.to_rfc3339(),
                     actor: row.try_get("actor")?,
                     agent: row.try_get("agent")?,

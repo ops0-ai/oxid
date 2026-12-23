@@ -517,6 +517,13 @@ fn spawn_node(
                 status: NodeStatus::Succeeded,
                 outputs,
             },
+            // Stopped before its provider call (`provider_apply`): not started, as above.
+            Err(e) if e.chain().any(|c| c.is::<crate::state::lock::Interrupted>()) => NodeResult {
+                node_index: idx,
+                address,
+                status: NodeStatus::Skipped("not started: the run is stopping".into()),
+                outputs: None,
+            },
             Err(e) => NodeResult {
                 node_index: idx,
                 address,

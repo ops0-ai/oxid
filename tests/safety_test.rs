@@ -767,10 +767,15 @@ fn an_interrupted_run_still_names_the_errored_file() {
     use std::io::{BufRead, BufReader};
     let dir = project(&format!(
         r#"{PROVIDERS}
-resource "null_resource" "a" {{}}
-resource "time_sleep" "slow" {{ create_duration = "4s" }}
+resource "time_sleep" "short" {{ create_duration = "1s" }}
+resource "null_resource" "a" {{
+  depends_on = [time_sleep.short]
+}}
+resource "time_sleep" "slow" {{ create_duration = "8s" }}
 "#
     ));
+    // `slow` is sent at once; `a`'s save fails a second later, while `slow` is in flight (nothing
+    // new is sent after it), and the interrupt then comes during `slow`.
     ok(oxid(dir.path(), &["init"]));
     let mut child = oxid_cmd(
         dir.path(),

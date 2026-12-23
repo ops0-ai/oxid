@@ -3131,6 +3131,50 @@ async fn check_pin(ws: &state::models::Workspace, apply: bool) -> Result<()> {
 
 /// After a successful apply in advance mode, under its locks: the pin moves to this run's commit
 /// (design 0008, 21.6), by compare and set from the pin it checked. A partial apply does not.
+/// A full apply with no changes in advance mode: the pin still moves to this commit, which
+/// the infrastructure now wholly matches. Under the workspace lock, as an advancing apply, and
+/// recorded as an `apply` run with the move.
+async fn advance_pin_unchanged(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    opts: &PlanOptions,
+) -> Result<()> {
+    let commit = revision::current().and_then(|c| c.revision.commit);
+    let moves = (ws.pin.as_ref())
+        .is_some_and(|p| p.advance && commit.is_some() && commit.as_ref() != Some(&p.commit));
+    if !moves || !opts.targets.is_empty() || !opts.excludes.is_empty() {
+        return Ok(());
+    }
+    let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let locks = acquire_run_locks(backend, &ws.id, &all, cli.lock_timeout).await?;
+    let moved = async {
+        // The pin as it is now, checked again: it may have moved meanwhile.
+        let ws_now = backend.get_workspace(&ws.name).await?.unwrap_or(ws.clone());
+        let (Some(pin), Some(to)) = (ws_now.pin.clone(), commit.clone()) else {
+            return Ok(());
+        };
+        if !pin.advance || pin.commit == to {
+            return Ok(());
+        }
+        check_pin(&ws_now, true).await?;
+        let record = serde_json::json!({ "from": pin.commit, "to": to });
+        let provenance = with_pin_record(run_provenance(None), record);
+        let run = begin_run(backend, &ws.id, "apply", 0, &provenance).await?;
+        let advanced = advance_pin(backend, &ws_now, opts).await;
+        let status = if advanced.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        finish_run(backend, &run, status, 0, 0, None, None).await?;
+        advanced
+    }
+    .await;
+    release_run_locks(backend, &locks).await;
+    moved
+}
+
 async fn advance_pin(
     backend: &dyn StateBackend,
     ws: &state::models::Workspace,
@@ -3363,8 +3407,9 @@ fn stale_hint(
         .collect();
     hint.push_str(&format!(
         " To apply this configuration over them anyway (taking them over, e.g. after a squash \
-         merge of the branch that wrote them), a human passes {} (or -allow-stale for every \
-         one); recorded in the run.",
+         merge of the branch that wrote them), a human passes {} once (or -allow-stale for \
+         every one), recorded in the run: those resources then record this commit, and later \
+         changes from it or its descendants need no flag.",
         only.join(" ")
     ));
     hint
@@ -4588,6 +4633,7 @@ async fn cmd_apply(
         }
         if !plan_opts.refresh_only {
             clear_dirty_marks(&*backend, &ws.id, &plan, &planned_versions).await;
+            advance_pin_unchanged(cli, &*backend, &ws, &plan_opts).await?;
         }
 
         // Still evaluate and show the outputs when no resource changes

@@ -233,8 +233,14 @@ async fn test_tree_match_of_an_older_commit_is_not_containment() {
             .await,
         Verdict::Stale("not_contained")
     );
+    // Strictly later only: the same second as the writer's run cannot be ordered after it.
     assert_eq!(
         c.contains(absent, Some(&base_tree), Some(base_time)).await,
+        Verdict::Stale("not_contained")
+    );
+    assert_eq!(
+        c.contains(absent, Some(&base_tree), Some(base_time - 1))
+            .await,
         Verdict::Contained
     );
 

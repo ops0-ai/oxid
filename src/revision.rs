@@ -28,6 +28,10 @@ pub struct Repo {
     pub top: PathBuf,
     pub shallow: bool,
     pub partial: bool,
+    /// The configuration directories and variable files, relative to `top` (21.4 step 4).
+    pub dirs: Vec<PathBuf>,
+    pub vars: Vec<PathBuf>,
+    pub yaml: bool,
 }
 
 /// How a writer's revision relates to this run's commit.
@@ -105,7 +109,12 @@ pub fn overridden() -> Vec<String> {
 /// detected one).
 pub fn stamp(address: &str, run_id: Option<&str>) -> Revision {
     with(|p| match p.keep.get(address) {
-        Some(kept) => kept.clone(),
+        // The writer it could not check stays; the run that wrote the row is recorded, so a
+        // later run must contain that run's commit too (see `guard`).
+        Some(kept) => Revision {
+            run_id: run_id.map(str::to_string).or_else(|| kept.run_id.clone()),
+            ..kept.clone()
+        },
         None => {
             let mut r = p
                 .current
@@ -255,6 +264,9 @@ pub async fn detect(
             top,
             shallow,
             partial,
+            dirs: rel_dirs,
+            vars: rel_vars,
+            yaml,
         }),
     }
 }
@@ -399,10 +411,13 @@ pub async fn resolve(config_dir: &Path, reference: &str) -> anyhow::Result<(Stri
 
 // ─── Containment (21.5) ───
 
+/// A containment question: the writer's commit, tree, run start and configuration hash.
+type CacheKey = (String, Option<String>, Option<i64>, Option<String>);
+
 /// Answers "does this run's commit contain W", each W once.
 pub struct Checker<'a> {
     current: &'a Current,
-    cache: HashMap<(String, Option<String>, Option<i64>), Verdict>,
+    cache: HashMap<CacheKey, Verdict>,
 }
 
 impl<'a> Checker<'a> {
@@ -424,7 +439,11 @@ impl<'a> Checker<'a> {
         if w.dirty != Some(false) && !own {
             return Some(Verdict::Stale("dirty_writer"));
         }
-        Some(self.contains(commit, w.tree.as_deref(), written).await)
+        let hash = w.config_hash.as_deref();
+        Some(
+            self.contains_hashed(commit, w.tree.as_deref(), written, hash)
+                .await,
+        )
     }
 
     /// Whether this run's commit contains `commit` (whose root tree is `tree`, if known), written
@@ -435,11 +454,28 @@ impl<'a> Checker<'a> {
         tree: Option<&str>,
         written: Option<i64>,
     ) -> Verdict {
-        let key = (commit.to_string(), tree.map(str::to_string), written);
+        self.contains_hashed(commit, tree, written, None).await
+    }
+
+    /// As [`Self::contains`], with the writer's configuration hash (21.4 step 6), which also
+    /// finds a squash or rebase of it after the main line moved in other directories.
+    pub async fn contains_hashed(
+        &mut self,
+        commit: &str,
+        tree: Option<&str>,
+        written: Option<i64>,
+        hash: Option<&str>,
+    ) -> Verdict {
+        let key = (
+            commit.to_string(),
+            tree.map(str::to_string),
+            written,
+            hash.map(str::to_string),
+        );
         if let Some(v) = self.cache.get(&key) {
             return *v;
         }
-        let v = contains(self.current, commit, tree, written).await;
+        let v = contains(self.current, commit, tree, written, hash).await;
         self.cache.insert(key, v);
         v
     }
@@ -450,6 +486,7 @@ async fn contains(
     w: &str,
     w_tree: Option<&str>,
     written: Option<i64>,
+    w_hash: Option<&str>,
 ) -> Verdict {
     let (Some(c), Some(repo)) = (current.revision.commit.as_deref(), &current.repo) else {
         return Verdict::Unknown("unknown_commit");
@@ -460,6 +497,10 @@ async fn contains(
     }
     let w_tree = w_tree.filter(|t| is_object_id(t));
     if w == c || (w_tree.is_some() && w_tree == current.revision.tree.as_deref()) {
+        return Verdict::Contained;
+    }
+    // Exactly W's configuration files: applying it undoes nothing W applied.
+    if w_hash.is_some() && w_hash == current.revision.config_hash.as_deref() {
         return Verdict::Contained;
     }
     let top = repo.top.as_path();
@@ -532,8 +573,9 @@ async fn contains(
                         None => (l, None),
                     })
                     .collect();
+                // Strictly later: a commit of the same second as W's run cannot be ordered after it.
                 let after = |time: Option<i64>| match (written, time) {
-                    (Some(w), Some(t)) => t >= w,
+                    (Some(w), Some(t)) => t > w,
                     _ => false,
                 };
                 let matches: Vec<Option<i64>> = (commits.iter())
@@ -554,6 +596,16 @@ async fn contains(
             None => return Verdict::Unknown("git_failed"),
         }
     }
+    // Without W: the configuration files of C's commits since W's run, by hash, find a squash
+    // or rebase of W made after the main line moved elsewhere in the repository; the same
+    // files at a commit older than W's run mean W returned them to an older state. Only on a
+    // whole history: a shallow or partial one cannot show those older commits.
+    let whole = !repo.shallow && !repo.partial;
+    if let (true, false, Some(hash), Some(written)) = (whole, exists, w_hash, written) {
+        if config_hash_match(repo, c, hash, written).await {
+            return Verdict::Contained;
+        }
+    }
     if repo.shallow {
         Verdict::Unknown("shallow")
     } else if repo.partial {
@@ -564,6 +616,102 @@ async fn contains(
         // Every ancestor of C is present: a W missing or not an ancestor is not in C.
         Verdict::Stale("not_contained")
     }
+}
+
+/// Whether a commit of C's history made after `written` has exactly the configuration files
+/// whose hash is `hash`, and none made at or before it, among the 100 newest commits that touch
+/// them; when those 100 are all newer, the older ones are unknown: no match.
+async fn config_hash_match(repo: &Repo, c: &str, hash: &str, written: i64) -> bool {
+    let mut args = vec![
+        "log".to_string(),
+        "--no-show-signature".into(),
+        "--format=%H %ct".into(),
+        "--max-count=100".into(),
+        c.to_string(),
+        "--".into(),
+    ];
+    for d in &repo.dirs {
+        args.push(match d.as_os_str().is_empty() {
+            true => ".".into(),
+            false => format!(":(literal){}", d.display()),
+        });
+    }
+    args.extend(
+        repo.vars
+            .iter()
+            .map(|v| format!(":(literal){}", v.display())),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some(log) = git_ok(&repo.top, &args).await else {
+        return false;
+    };
+    let lines: Vec<&str> = log.lines().collect();
+    let (mut newer, mut reached_older) = (false, lines.len() < 100);
+    for line in lines {
+        let Some((commit, time)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(time) = time.trim().parse::<i64>() else {
+            continue;
+        };
+        reached_older |= time <= written;
+        if !is_object_id(commit) || config_hash_at(repo, commit).await.as_deref() != Some(hash) {
+            continue;
+        }
+        match time > written {
+            true => newer = true,
+            false => return false,
+        }
+    }
+    newer && reached_older
+}
+
+/// The configuration hash (21.4 step 6) of the files committed at `commit`.
+async fn config_hash_at(repo: &Repo, commit: &str) -> Option<String> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for dir in &repo.dirs {
+        let spec = match dir.as_os_str().is_empty() {
+            true => None,
+            false => Some(format!("{}/", dir.display())),
+        };
+        let mut args = vec!["ls-tree", "-z", commit];
+        if let Some(spec) = spec.as_deref() {
+            args.extend(["--", spec]);
+        }
+        for entry in git_ok(&repo.top, &args).await?.split('\0') {
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let mut meta = meta.split(' ');
+            let (kind, blob) = (meta.nth(1), meta.next());
+            let name = Path::new(path).file_name().and_then(|n| n.to_str());
+            if let (Some("blob"), Some(blob), Some(name)) = (kind, blob, name) {
+                if is_config_file(name, repo.yaml) && is_object_id(blob) {
+                    files.push((path.to_string(), blob.to_string()));
+                }
+            }
+        }
+    }
+    for var in &repo.vars {
+        let var = var.display().to_string();
+        let out = git_ok(&repo.top, &["ls-tree", "-z", commit, "--", &var]).await?;
+        if let Some((meta, path)) = out.trim_end_matches('\0').split_once('\t') {
+            if let Some(blob) = meta.split(' ').nth(2).filter(|b| is_object_id(b)) {
+                files.push((path.to_string(), blob.to_string()));
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    let mut h = Sha256::new();
+    for (path, blob) in files {
+        let data = git_ok(&repo.top, &["cat-file", "blob", &blob]).await?;
+        h.update(path.as_bytes());
+        h.update([0]);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data.as_bytes());
+    }
+    Some(hex::encode(h.finalize()))
 }
 
 /// Why `pin` is not satisfied by this run (`None`: it is). An `apply` also needs a clean tree.
@@ -658,7 +806,31 @@ pub async fn guard(current: &Current, items: Vec<Item>) -> Outcome {
             reason,
         };
         let written = item.run.as_ref().and_then(|r| unix_seconds(&r.started_at));
-        let verdict = checker.writer(&item.writer, written).await;
+        let mut verdict = checker.writer(&item.writer, written).await;
+        // A row whose last run kept an older writer (a depth-1 update that could not check
+        // it): this configuration must contain that run's commit too, or it would undo that
+        // run's change. Not when that run applied exactly the writer's files (an uncommitted
+        // hotfix since committed: the writer is its commit).
+        let last = (item.run.as_ref().map(|r| &r.revision)).filter(|r| {
+            r.commit.is_some()
+                && r.commit != item.writer.commit
+                && (r.config_hash.is_none() || r.config_hash != item.writer.config_hash)
+        });
+        if let (Some(v), Some(last)) = (verdict, last) {
+            let last_verdict = match checker.writer(last, written).await {
+                Some(Verdict::Stale("not_contained")) => {
+                    Some(Verdict::Stale("last_change_not_contained"))
+                }
+                other => other,
+            };
+            verdict = Some(match (v, last_verdict) {
+                (Verdict::Stale(r), _) => Verdict::Stale(r),
+                (_, Some(Verdict::Stale(r))) => Verdict::Stale(r),
+                (Verdict::Unknown(r), _) => Verdict::Unknown(r),
+                (_, Some(Verdict::Unknown(r))) => Verdict::Unknown(r),
+                _ => Verdict::Contained,
+            });
+        }
         // A run without a commit never replaces a recorded writer, overridden or not.
         if verdict.is_some() && current.revision.commit.is_none() {
             out.keep.insert(item.address.clone(), item.writer.clone());
@@ -757,6 +929,11 @@ pub fn reason_text(reason: &str) -> &'static str {
         "partial_clone" => "this clone is partial; fetch the full history",
         "history_too_long" => "it is not among the last 2000 commits",
         "git_failed" => "git could not answer",
+        "last_change_not_contained" => {
+            "it was last changed by a run whose commit this configuration does not contain (a \
+             shallow clone that could not check the writer); merge or rebase onto that commit, \
+             or fetch the full history there"
+        }
         "newer_writer" => {
             "it was written (or last changed) after this configuration's commit was made, and \
              this clone is shallow, so whether this commit is older cannot be checked; fetch the \
@@ -777,7 +954,14 @@ pub fn describe(current: &Current, findings: &[Finding]) -> String {
         .map(|f| {
             let commit = f.writer.commit.as_deref().map_or("?", short);
             let run = f.writer.run_id.as_deref().unwrap_or("?");
-            let by = f.run.as_ref().map(writer_text).unwrap_or_default();
+            let mut by = f.run.as_ref().map(writer_text).unwrap_or_default();
+            // The last run's own commit, when it kept an older writer.
+            if let Some(last) = (f.run.as_ref())
+                .and_then(|r| r.revision.commit.as_deref())
+                .filter(|l| Some(*l) != f.writer.commit.as_deref())
+            {
+                by.push_str(&format!(" at commit {}, keeping the writer", short(last)));
+            }
             format!(
                 "  - {} ({}): last written{by} from commit {commit} (run {run}); {here}: {}",
                 f.address,
