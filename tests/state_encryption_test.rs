@@ -30,6 +30,15 @@ fn config() -> String {
     CONFIG.replace("COUNT_ENV", count)
 }
 
+/// After a simulated kill: unix takes the dead run's locks over at once; Windows takes no lock
+/// over early (no reliable boot identifier), so its 2 s lease (`OXID_TEST_LOCK_TTL_SECS`) must
+/// end first.
+fn killed_run_locks_expire() {
+    if cfg!(windows) {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 const CONFIG: &str = r#"
 terraform {
   required_providers {
@@ -400,9 +409,13 @@ fn key_lifecycle(db: &Db) {
     p.set_env("OXID_STATE_PASSPHRASE", PASS);
     let killed = p.run(
         &["state", "encryption", "rekey", "-auto-approve"],
-        &[("OXID_TEST_FAULT", "kill-encryption-batch:1")],
+        &[
+            ("OXID_TEST_FAULT", "kill-encryption-batch:1"),
+            ("OXID_TEST_LOCK_TTL_SECS", "2"),
+        ],
     );
     assert!(!killed.status.success());
+    killed_run_locks_expire();
     p.unset_env("OXID_STATE_OLD_PASSPHRASE");
     // Mid-rekey the new key opens everything: -lost-key refuses to drop anything.
     let out = p.fails(&[
@@ -493,9 +506,13 @@ fn enable_existing(db: &Db) {
     );
     let killed = p.run(
         &["state", "encryption", "enable", "-auto-approve"],
-        &[("OXID_TEST_FAULT", "kill-encryption-batch:1")],
+        &[
+            ("OXID_TEST_FAULT", "kill-encryption-batch:1"),
+            ("OXID_TEST_LOCK_TTL_SECS", "2"),
+        ],
     );
     assert!(!killed.status.success());
+    killed_run_locks_expire();
     p.ok(&["state", "encryption", "enable", "-auto-approve"]);
     let status = json(&p.stdout(&["state", "encryption", "status", "-json"]));
     assert_eq!(status["unmigrated_rows"], 0, "{status}");

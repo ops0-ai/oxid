@@ -43,7 +43,15 @@ fn test_functions_match_opentofu_corpus() {
         let expr_text = case["expr"].as_str().unwrap();
         // The corpus is OpenTofu on unix; on Windows Go's filepath answers with `\` (and
         // `~` is a drive path), so the path functions are checked by tests/platform_test.rs.
-        let os_paths = ["basename(", "dirname(", "pathexpand(", "abspath("];
+        // `links/` holds symlinks, which a Windows checkout makes plain files (and the
+        // dangling one above is unix only).
+        let os_paths = [
+            "basename(",
+            "dirname(",
+            "pathexpand(",
+            "abspath(",
+            "\"links",
+        ];
         if cfg!(windows) && os_paths.iter().any(|f| expr_text.contains(f)) {
             continue;
         }

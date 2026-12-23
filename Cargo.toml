@@ -175,3 +175,19 @@ rand = "0.8"
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
 prost014 = { package = "prost", version = "=0.14.6" }
 
+# Debug builds (the tests): the hash and cipher crates optimized. Importing OpenTofu-encrypted
+# state derives its key with PBKDF2-SHA512 at 600000 iterations, which unoptimized sha2 turns
+# into seconds per command (minutes per test on the Windows runner). Release is unchanged.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+
