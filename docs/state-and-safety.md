@@ -152,10 +152,11 @@ terraform {
 }
 ```
 
-- Key provider `pbkdf2` (sha256 or sha512, any key length AES accepts) with method `aes_gcm`
-  (with `aad`), plus `unencrypted` and `fallback` blocks for migrations, tried in OpenTofu's
-  order. Other key providers (`aws_kms`, `gcp_kms`, `openbao`, `external`) and `chain` are refused
-  by name; pipe the state in decrypted by tofu, never writing it to disk:
+- Method `aes_gcm` (with `aad`) with key provider `pbkdf2` (sha256 or sha512, any key length
+  AES accepts), `aws_kms`, `gcp_kms`, `openbao` or `external`, plus `unencrypted` and `fallback`
+  blocks for migrations, tried in OpenTofu's order. Other key providers (`azure_vault`), pbkdf2
+  `chain` and settings oxid does not use (aws_kms `assume_role`, `endpoints`) are refused by
+  name; pipe the state in decrypted by tofu, never writing it to disk:
   `tofu state pull | oxid import tfstate -`.
 - The passphrase is a literal or a root variable (`var.NAME`, from `-var`, `-var-file`,
   `TF_VAR_NAME` or its default). Other expressions (locals, functions) are refused naming the
@@ -170,16 +171,15 @@ terraform {
   configuration's `encryption` block, and `remote_state_data_source "name"` blocks, are not read
   for it yet.
 
-The same `encryption` block (its `state` target's `pbkdf2`, `aws_kms` or `gcp_kms` key) also
-encrypts oxid's own state: see [encryption at rest](encryption.md). `oxid state export`
-writes the state back encrypted as the block's `state` target says (pbkdf2 with aes_gcm, which
-`tofu` reads with the same configuration); `-unencrypted` writes plain text. A KMS-encrypted
-export is refused, naming `-unencrypted`.
+The same `encryption` block (its `state` target's key) also encrypts oxid's own state: see
+[encryption at rest](encryption.md). `oxid state export` writes the state back encrypted as the
+block's `state` target says (aes_gcm with any of the key providers above, which `tofu` reads
+with the same configuration); `-unencrypted` writes plain text.
 
 ### Encryption at rest
 
 New in 0.11. With `OXID_STATE_PASSPHRASE`, or OpenTofu's `encryption` block with a `pbkdf2`,
-`aws_kms` or `gcp_kms` key provider, oxid encrypts the secrets in its state on the client, on
+`aws_kms`, `gcp_kms`, `openbao` or `external` key provider, oxid encrypts the secrets in its state on the client, on
 SQLite and PostgreSQL, and fails closed when the key is missing or wrong. What it protects, the
 commands (`oxid state encryption status|enable|rotate-key|rekey|disable`) and the limits:
 [encryption at rest](encryption.md).

@@ -159,19 +159,18 @@ state {{
 
 #[test]
 fn other_key_providers_and_methods_are_refused_by_name() {
-    let body = r#"key_provider "aws_kms" "k" {
-  kms_key_id = "alias/x"
-  region     = "eu-central-1"
-  key_spec   = "AES_256"
+    let body = r#"key_provider "azure_vault" "k" {
+  vault_name = "v"
 }
-method "aes_gcm" "m" { keys = key_provider.aws_kms.k }
+method "aes_gcm" "m" { keys = key_provider.azure_vault.k }
 state { method = method.aes_gcm.m }
 "#;
     let e = decrypt_with("sha512.tfstate", body)
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("does not support the aws_kms key provider"),
+        e.contains("does not support the azure_vault key provider")
+            && e.contains("`tofu state pull | oxid import tfstate -`"),
         "{e}"
     );
     let body = "method \"external\" \"m\" {\n  encrypt_command = [\"x\"]\n}\nstate { method = method.external.m }\n";
