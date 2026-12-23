@@ -16,7 +16,9 @@ fn quiet_broken_stdout() {
             .map(String::as_str)
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or("");
-        if msg.starts_with("failed printing to stdout") && msg.contains("Broken pipe") {
+        // Windows names a closed pipe "The pipe is being closed. (os error 232)" (or 109).
+        let broken = ["Broken pipe", "(os error 232)", "(os error 109)"];
+        if msg.starts_with("failed printing to stdout") && broken.iter().any(|b| msg.contains(b)) {
             telemetry::exit(141);
         }
         default(info);
@@ -1572,6 +1574,10 @@ async fn main() -> Result<()> {
             telemetry::exit(130);
         }
     }
+    // Providers still running (an error left them up) are killed now, not at exit: on Windows
+    // tokio reads their stdout and stderr on blocking threads, which the runtime waits for as
+    // `main` returns and which end only when the provider does (it hung there before).
+    provider::transport::kill_live_providers();
     telemetry::shutdown();
     result
 }

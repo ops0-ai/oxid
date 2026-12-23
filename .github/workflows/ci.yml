@@ -137,6 +137,8 @@ jobs:
   windows:
     name: Windows (clippy and tests)
     runs-on: windows-latest
+    # A hang fails the job instead of running to the 6 h limit.
+    timeout-minutes: 90
     env:
       OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
     steps:
@@ -183,7 +185,8 @@ jobs:
 
       - name: Run tests
         # The bash scripts under tests/e2e/ and the tests that need unix tools are unix only.
-        # Every failing test in one run.
+        # Every failing test in one run; a hung test fails the step after 60 minutes.
+        timeout-minutes: 60
         run: cargo test --all-features --no-fail-fast
 
   build:

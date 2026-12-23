@@ -5182,18 +5182,23 @@ fn count_errors_match_opentofu() {
     }
 }
 
-/// Whether the Docker daemon answers.
+/// Whether a Docker daemon for Linux containers answers (the tests use Linux networks;
+/// Windows runners have a Windows-containers daemon, whose networks the provider reads
+/// differently).
 fn docker_up() -> bool {
+    use std::io::Read;
     // `docker info` hangs while the daemon is down: give it 10s.
     Command::new("docker")
-        .args(["info", "--format", "{{.ServerVersion}}"])
-        .stdout(Stdio::null())
+        .args(["info", "--format", "{{.OSType}}"])
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .is_ok_and(|mut c| {
             for _ in 0..100 {
                 if let Ok(Some(s)) = c.try_wait() {
-                    return s.success();
+                    let mut os = String::new();
+                    let _ = c.stdout.take().map(|mut o| o.read_to_string(&mut os));
+                    return s.success() && os.trim() == "linux";
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
