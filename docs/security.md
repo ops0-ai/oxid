@@ -50,6 +50,12 @@ show an auditor. Each section links to the details.
   `TF_ENCRYPTION`, the database URLs, `OXID_*PASSWORD*` and the variables a key provider reads
   are removed from their environment. A `local-exec` that needs one names it in its own
   `environment`.
+- `remote-exec` and `file` connect over SSH. A `connection` block's `password`, `private_key`
+  and `bastion_` forms are masked in output, errors and logs as run secrets, even when not marked sensitive, and
+  are never written to state or the journal. Without `host_key` the server's key is not
+  checked (as in OpenTofu); pin it with `host_key` and `bastion_host_key`. The SSH agent is
+  never forwarded to the server. See
+  [state and safety](state-and-safety.md#provisioners-run-what-the-configuration-names).
 - Logs, `TF_LOG` output and error messages mask sensitive values. Plans show what Terraform and
   OpenTofu show: a value the provider does not mark as sensitive appears in a plan diff. That
   includes the old value of an unmarked copy of a secret: after `terraform_data`'s `input` gets

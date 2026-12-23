@@ -77,6 +77,14 @@
   static `for_each` rules, its "Provider instance not present" refusal and its warnings when a
   resource or module call shares the provider's `for_each`. A child module's own `provider`
   block with `for_each` is still refused.
+- `remote-exec` and `file` provisioners now run over SSH instead of being refused, with the
+  `connection` block (the resource's, the provisioner's arguments taking precedence): password,
+  private key, certificate and SSH agent logins, a bastion host, `host_key` and
+  `bastion_host_key` pinning, `timeout` retries, `script_path`, `target_platform`, and SCP uploads
+  of files, `content` and directories with OpenTofu's trailing-slash rule. Connection passwords
+  and keys are masked as run secrets and never written to state. Invalid provisioner and
+  `connection` arguments are refused when the configuration loads, as OpenTofu validates them. WinRM connections stay refused at plan (no
+  maintained pure-Rust WinRM client), and `proxy_host` is refused at apply.
 
 ## v0.11.0 (2026-12-23)
 

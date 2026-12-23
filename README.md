@@ -70,7 +70,7 @@ where the database checks each login's scope.
 Provisioners run the commands your configuration names, for agents too: apply only
 configurations you trust ([state and safety](docs/state-and-safety.md#provisioners-run-what-the-configuration-names)).
 
-Not supported yet: `remote-exec` and `file` provisioners and override files,
+Not supported yet: override files and WinRM provisioner connections,
 among others. Run `oxid plan` on your configuration first; see
 [compatibility](docs/compatibility.md). macOS and Linux. Upgrading from 0.10:
 [read this first](docs/migrating.md#upgrading-from-oxid-010).

@@ -108,8 +108,26 @@ configuration from an untrusted source, or one an agent wrote, before it is appl
   has closed it, as OpenTofu does: a command that leaves a background process attached to its
   output (`sleep 600 &`) keeps the apply waiting. Redirect a background process's output
   (`nohup cmd >/dev/null 2>&1 &`). Ctrl-C kills the command's whole process group.
-- `remote-exec` and `file` provisioners are not supported yet: a plan that would run one is
-  refused before any change (code `unsupported`).
+- **`remote-exec` and `file` over SSH** (from 0.11.1). They connect as their `connection` block
+  says: the resource's block, with the provisioner's own arguments taking precedence one by one,
+  as in OpenTofu. Password, private key, certificate and SSH agent logins work, through one
+  bastion host. Without `host_key`, the server's key is accepted unchecked, as OpenTofu does:
+  set `host_key` (and `bastion_host_key` for the bastion) to the server's public key
+  (`ssh-ed25519 AAAA...`) to refuse any other server. A host key that does not match is retried
+  until `timeout`, then fails ("knownhosts: key mismatch"), and nothing runs on the server.
+  Output is printed as `<address> (remote-exec): ...` with the same masking and suppression as
+  `local-exec`. `password`, `private_key` and their `bastion_` forms are run secrets, marked
+  sensitive or not: masked in output, errors and logs as any secret of the run is (a value of
+  under four characters is masked only where it shows quoted). A `connection` block is evaluated
+  at apply only: its values are not written to state, history or the journal (a value written
+  literally in a `.tf` file is still in that file). The SSH agent is never forwarded to the
+  server. `script_path` is passed as one quoted argument, so it cannot add commands
+  (for `target_platform = "windows"`, one holding a character `cmd.exe` treats specially is
+  refused). Ctrl-C
+  closes the connection; a command already running on the server is not stopped.
+- **WinRM is not supported**: a plan that would run a provisioner whose `connection` has
+  `type = "winrm"` is refused before any change (code `unsupported`); a `type` that is not the
+  literal `"winrm"` (a variable) fails that provisioner when it is applied. Connecting through an HTTP proxy (`proxy_host`) is refused at apply.
 
 ### Ephemeral values
 

@@ -695,7 +695,7 @@ resource "terraform_data" "f" {
 }
 "#;
 
-// ─── Lazy refusal (3.3) ──────────────────────────────────────────────────────
+// ─── Lazy refusal (3.3): WinRM connections ───────────────────────────────────
 
 fn refusals(db: &Db) {
     // Never executed: plans and applies.
@@ -706,6 +706,10 @@ resource "terraform_data" "z" {
   count = 0
   provisioner "remote-exec" {
     inline = ["true"]
+    connection {
+      type = "winrm"
+      host = "x"
+    }
   }
 }
 resource "terraform_data" "a" {}
@@ -718,6 +722,10 @@ resource "terraform_data" "a" {}
 resource "terraform_data" "a" {
   provisioner "remote-exec" {
     inline = ["true"]
+    connection {
+      type = "winrm"
+      host = "x"
+    }
   }
 }
 "#,
@@ -728,6 +736,10 @@ resource "terraform_data" "a" {
         r#"
 resource "terraform_data" "a" {}
 resource "terraform_data" "b" {
+  connection {
+    type = "winrm"
+    host = "x"
+  }
   provisioner "file" {
     source      = "x"
     destination = "y"
@@ -735,6 +747,10 @@ resource "terraform_data" "b" {
 }
 resource "terraform_data" "c" {
   count = 2
+  connection {
+    type = "winrm"
+    host = "x"
+  }
   provisioner "remote-exec" {
     when   = destroy
     inline = ["true"]
@@ -755,6 +771,10 @@ resource "terraform_data" "c" {
 resource "terraform_data" "a" {}
 resource "terraform_data" "c" {
   count = 2
+  connection {
+    type = "winrm"
+    host = "x"
+  }
   provisioner "remote-exec" {
     when   = destroy
     inline = ["true"]
@@ -769,6 +789,10 @@ resource "terraform_data" "c" {
 resource "terraform_data" "a" {}
 resource "terraform_data" "c" {
   count = 1
+  connection {
+    type = "winrm"
+    host = "x"
+  }
   provisioner "remote-exec" {
     when   = destroy
     inline = ["true"]
@@ -778,7 +802,7 @@ resource "terraform_data" "c" {
     );
     let out = fails(p.run(&["plan"], &[]));
     assert!(
-        out.contains("terraform_data.c[1]: provisioner \"remote-exec\" (when = destroy)"),
+        out.contains("terraform_data.c[1]: provisioner \"remote-exec\" (WinRM) (when = destroy)"),
         "{out}"
     );
     let out = fails(p.run(&["plan", "-destroy"], &[]));
@@ -797,7 +821,7 @@ both!(
     test_unsupported_provisioners_refused_lazily_postgres
 );
 
-/// A `removed` block holding a `remote-exec`: refused at plan and by `oxid destroy`.
+/// A `removed` block holding a `remote-exec` over WinRM: refused at plan and by `oxid destroy`.
 fn removed_refusal(db: &Db) {
     let p = Project::new(db, r#"resource "terraform_data" "a" {}"#);
     ok(p.apply(&[]));
@@ -809,6 +833,10 @@ removed {
   provisioner "remote-exec" {
     when   = destroy
     inline = ["true"]
+    connection {
+      type = "winrm"
+      host = "x"
+    }
   }
 }
 "#,

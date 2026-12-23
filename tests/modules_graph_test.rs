@@ -1518,8 +1518,10 @@ resource "terraform_data" "b" {}
 resource "terraform_data" "c" {}
 resource "terraform_data" "d" {}
 resource "terraform_data" "a" {
-  # Its own connection may read only `self`: it has a destroy-time provisioner.
+  # Its own connection may read only `self`: it has a destroy-time provisioner. WinRM: what
+  # oxid cannot run, inherited by both provisioners below.
   connection {
+    type = "winrm"
     host = self.id
   }
   provisioner "local-exec" {
@@ -1556,8 +1558,8 @@ resource "terraform_data" "a" {
     assert_eq!(
         listed,
         [
-            ("provisioner \"remote-exec\"", Create),
-            ("provisioner \"file\"", Destroy)
+            ("provisioner \"remote-exec\" (WinRM)", Create),
+            ("provisioner \"file\" (WinRM)", Destroy)
         ]
     );
     assert!(unsupported.iter().all(|u| u.location.is_some()));
