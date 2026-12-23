@@ -1411,9 +1411,10 @@ both!(
 );
 
 /// Atlantis's merge checkout end to end: the apply runs from a local merge commit of the pull
-/// request (never pushed), which records its parents with the run; the forge then merges the
-/// branch with a merge commit. A fresh clone of main (without the local merge) changes the
-/// resource: the branch head is one of the recorded parents, so it is not refused.
+/// request (never pushed); the forge then merges the branch with a merge commit. A fresh clone
+/// of main (without the local merge) changing the resource is refused once (the branch head,
+/// made before the run with the writer's tree, cannot be told from an old state); a human's
+/// `-allow-stale-for` takes it over, and later changes need no flag.
 fn atlantis_merge_checkout(db: &Db) {
     let w = World::new(db);
     let main = old_base(&w, &[("r", "1")]);
@@ -1434,12 +1435,6 @@ fn atlantis_merge_checkout(db: &Db) {
         ],
     );
     ok(w.apply(&atlantis, &[]));
-    let parents = w.query(
-        &main,
-        "SELECT provenance_json FROM runs WHERE operation = 'apply' AND status = 'succeeded' ORDER BY started_at DESC LIMIT 1",
-    );
-    let recorded = &parents[0]["provenance_json"]["config_parents"];
-    assert_eq!(recorded.as_array().map(Vec::len), Some(2), "{recorded}");
     // The forge merges the branch after the run.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     git(&main, &["fetch", "-q", pr.to_str().unwrap(), "main:pr"]);
@@ -1450,6 +1445,15 @@ fn atlantis_merge_checkout(db: &Db) {
     let fresh = checkout(&w, &main, "fresh", &[]);
     write(&fresh, &config(&[("r", "1"), ("x", "g")]));
     commit(&fresh, "change x");
+    let t = fails(w.apply(&fresh, &[]));
+    assert!(
+        t.contains("terraform_data.x (update)") || t.contains("terraform_data.x (replace)"),
+        "{t}"
+    );
+    assert_eq!(w.refused_code(&fresh), "stale_config");
+    ok(w.apply(&fresh, &["-allow-stale-for=terraform_data.x"]));
+    write(&fresh, &config(&[("r", "1"), ("x", "h")]));
+    commit(&fresh, "change x again");
     ok(w.apply(&fresh, &[]));
 }
 both!(

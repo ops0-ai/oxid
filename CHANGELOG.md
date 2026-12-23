@@ -51,15 +51,14 @@
   hidden). Inside nested blocks they are still hidden.
 - `oxid workspace show` (and `-json`) no longer prints "Using ... backend" on stderr.
 - A saved plan is read once: the bytes checked for encryption are the bytes applied.
-- Each run records its commit's parents (`config_parents` in `provenance_json`, no schema
-  change). The stale-write guard uses them to recognize Atlantis's merge checkout when the forge
-  then merges the branch (the branch head, made before the run with the writer's tree or files,
-  is one of the local merge's recorded parents); runs recorded by 0.11.0 behave as before. A
-  squash or rebase committed in the second the writer's run started counts when the writer's
-  commit is here. Tightened: with the writer's commit here, a commit with its tree made before
-  its run is refused; without it, a shallow or partial clone gives no match; a search whose 2000
-  commits stop short of the writer's run answers `history_too_long`; partial clones are also recognized by a promisor remote; a grafts
-  file is ignored. A writer that put the configuration back to an older state is never matched.
+- The stale-write guard refuses where history cannot show the order (it never accepts more
+  than 0.11.0): with the writer's commit here, a commit with its tree made before its run
+  refuses; without it, a matching tree in a shallow or partial clone proves nothing (`shallow`,
+  `partial_clone`), and a search that reads its whole window answers `history_too_long`
+  instead of matching; git's grafts file is ignored; a partial clone
+  is also recognized by a promisor remote. Atlantis's merge checkout followed by a forge merge
+  commit, and merges in the second the writer's run started, are refused once (pass
+  `-allow-stale-for`; documented).
 - The guard reads the configuration files of many commits with two `git cat-file --batch` calls
   instead of a few calls per commit, and keeps each commit's result for the run.
 - A saved plan records what its `-allow-stale-for` let through (each address with the run that

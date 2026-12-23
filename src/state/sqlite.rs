@@ -305,8 +305,7 @@ impl StateBackend for SqliteBackend {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT started_at, actor, agent, ci_run_url, hostname, config_commit, config_dirty,
-                    config_tree, config_worktree, config_hash, provenance_json
-             FROM runs WHERE id = ?1",
+                    config_tree, config_worktree, config_hash FROM runs WHERE id = ?1",
         )?;
         let mut out = HashMap::new();
         for id in run_ids {
@@ -326,9 +325,6 @@ impl StateBackend for SqliteBackend {
                             config_hash: r.get(9)?,
                             run_id: Some(id.clone()),
                         },
-                        parents: crate::state::models::recorded_parents(
-                            r.get::<_, Option<String>>(10)?.as_deref(),
-                        ),
                     })
                 })
                 .optional()?;

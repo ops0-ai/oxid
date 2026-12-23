@@ -3337,11 +3337,6 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
     // The configuration revision, and `-allow-stale` with what it let through (design 0008, 21).
     if let Some(current) = revision::current() {
         p.revision = current.revision;
-        // Its commit's parents: with the commit itself absent later (Atlantis's local merge),
-        // they tell its branch head from an old state that came back.
-        if let (Some(parents), Some(d)) = (current.parents, details.as_object_mut()) {
-            d.insert("config_parents".into(), serde_json::json!(parents));
-        }
     }
     if TAKE_OVER.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(d) = details.as_object_mut() {
@@ -4784,10 +4779,6 @@ fn saved_plan_for(
         let id = |v: Option<String>| v.filter(|s| revision::is_object_id(s));
         planned.commit = id(planned.commit);
         planned.tree = id(planned.tree);
-        // This checkout's parents are another commit's unless it is the planned one.
-        if planned.commit != current.revision.commit {
-            current.parents = None;
-        }
         current.revision = planned;
         revision::set_current(current);
     }
