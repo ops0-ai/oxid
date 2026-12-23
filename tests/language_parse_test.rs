@@ -590,7 +590,7 @@ fn non_literal_backend_arguments_are_recorded() {
     else {
         panic!("not s3");
     };
-    assert_eq!(non_literal, ["bucket", "key", "role_arn"]);
+    assert_eq!(non_literal, ["bucket", "key", "role_arn", "assume_role"]);
     assert_eq!(region.as_deref(), Some("eu-central-1"));
     // The text is kept as before; readers refuse it by the list.
     assert_eq!(bucket, "var.bucket");

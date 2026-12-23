@@ -373,6 +373,20 @@ fn coded_diagnostic(
     address: Option<&str>,
     code: Option<&str>,
 ) {
+    coded_diagnostic_with(severity, summary, detail, address, code, None, None)
+}
+
+/// As [`coded_diagnostic`], with the error's next step and the refusal's `details` (team-trust
+/// T1: an agent reads them where it already reads the error).
+fn coded_diagnostic_with(
+    severity: &str,
+    summary: &str,
+    detail: &str,
+    address: Option<&str>,
+    code: Option<&str>,
+    next: Option<&str>,
+    details: Option<&serde_json::Value>,
+) {
     #[derive(Serialize)]
     struct Diagnostic<'a> {
         severity: &'a str,
@@ -382,6 +396,10 @@ fn coded_diagnostic(
         address: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         code: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<&'a serde_json::Value>,
     }
     let (level, word) = match severity {
         "warning" => ("warn", "Warning"),
@@ -399,6 +417,8 @@ fn coded_diagnostic(
                 detail,
                 address,
                 code,
+                next,
+                details,
             }),
         )],
     );
@@ -407,8 +427,18 @@ fn coded_diagnostic(
 /// An error as a diagnostic (see [`split_error`]), with its code.
 pub fn error(e: &anyhow::Error) {
     let (summary, detail) = split_error(&format!("{e:#}"));
-    let code = crate::agent::codes::resolve(e);
-    coded_diagnostic("error", &summary, &detail, None, Some(code));
+    let error = crate::cli_json::ErrorObject::from_error(e);
+    let details = error.details.as_ref();
+    let next = Some(error.next);
+    coded_diagnostic_with(
+        "error",
+        &summary,
+        &detail,
+        None,
+        Some(error.code),
+        next,
+        details,
+    );
 }
 
 /// A diagnostic's summary and detail from an error's text: a provider's own diagnostic

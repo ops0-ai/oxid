@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::state::models::{Pin, Revision};
+use crate::state::models::{Pin, Revision, RunWriter};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Commits of C's history the tree search reads at most (design 0008, 21.5 step 5).
@@ -50,6 +50,8 @@ struct Process {
     /// Addresses `-allow-stale` let through, for the run row.
     overridden: Vec<String>,
     allow_stale: bool,
+    /// `-allow-stale-for` addresses: only these are let through (TT-5).
+    allow_stale_for: Vec<String>,
 }
 
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
@@ -68,12 +70,22 @@ pub fn current() -> Option<Current> {
     with(|p| p.current.clone())
 }
 
-pub fn set_allow_stale(yes: bool) {
-    with(|p| p.allow_stale = yes);
+/// `-allow-stale` (every refused address) and `-allow-stale-for` (only these).
+pub fn set_allow_stale(all: bool, only: Vec<String>) {
+    with(|p| {
+        p.allow_stale = all;
+        p.allow_stale_for = only;
+    });
 }
 
+/// Whether either override was given (recorded as `runs.allow_stale`).
 pub fn allow_stale() -> bool {
-    with(|p| p.allow_stale)
+    with(|p| p.allow_stale || !p.allow_stale_for.is_empty())
+}
+
+/// Whether an override lets the refused change at `address` through.
+pub fn stale_allowed(address: &str) -> bool {
+    with(|p| p.allow_stale || p.allow_stale_for.iter().any(|a| a == address))
 }
 
 pub fn set_keep(keep: HashMap<String, Revision>) {
@@ -366,10 +378,18 @@ pub async fn resolve(config_dir: &Path, reference: &str) -> anyhow::Result<(Stri
         Some((c, t)) if is_object_id(c.trim()) && is_object_id(t.trim()) => {
             Ok((c.trim().to_string(), t.trim().to_string()))
         }
-        _ => anyhow::bail!(
-            "{reference:?} names no commit in the repository of {} (or it is not a git repository)",
-            config_dir.display()
-        ),
+        _ => {
+            let remote = match reference.contains('/') {
+                true => String::new(),
+                false => format!(", or a remote branch such as `origin/{reference}`"),
+            };
+            anyhow::bail!(
+                "{reference:?} names no commit in the repository of {} (or it is not a git \
+                 repository). A CI checkout is often detached with no local branches: pin `HEAD` \
+                 or a full commit id{remote}.",
+                config_dir.display()
+            )
+        }
     }
 }
 
@@ -378,7 +398,7 @@ pub async fn resolve(config_dir: &Path, reference: &str) -> anyhow::Result<(Stri
 /// Answers "does this run's commit contain W", each W once.
 pub struct Checker<'a> {
     current: &'a Current,
-    cache: HashMap<(String, Option<String>), Verdict>,
+    cache: HashMap<(String, Option<String>, Option<i64>), Verdict>,
 }
 
 impl<'a> Checker<'a> {
@@ -389,8 +409,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The verdict on a row's writer; `None` when it recorded no commit.
-    pub async fn writer(&mut self, w: &Revision) -> Option<Verdict> {
+    /// The verdict on a row's writer, whose run started at `written` (Unix seconds, if known);
+    /// `None` when it recorded no commit.
+    pub async fn writer(&mut self, w: &Revision, written: Option<i64>) -> Option<Verdict> {
         let commit = w.commit.as_deref()?;
         if self.current.revision.commit.is_none() {
             return Some(Verdict::Unknown("unknown_commit"));
@@ -399,22 +420,33 @@ impl<'a> Checker<'a> {
         if w.dirty != Some(false) && !own {
             return Some(Verdict::Stale("dirty_writer"));
         }
-        Some(self.contains(commit, w.tree.as_deref()).await)
+        Some(self.contains(commit, w.tree.as_deref(), written).await)
     }
 
-    /// Whether this run's commit contains `commit` (whose root tree is `tree`, if known).
-    pub async fn contains(&mut self, commit: &str, tree: Option<&str>) -> Verdict {
-        let key = (commit.to_string(), tree.map(str::to_string));
+    /// Whether this run's commit contains `commit` (whose root tree is `tree`, if known), written
+    /// by a run that started at `written`.
+    pub async fn contains(
+        &mut self,
+        commit: &str,
+        tree: Option<&str>,
+        written: Option<i64>,
+    ) -> Verdict {
+        let key = (commit.to_string(), tree.map(str::to_string), written);
         if let Some(v) = self.cache.get(&key) {
             return *v;
         }
-        let v = contains(self.current, commit, tree).await;
+        let v = contains(self.current, commit, tree, written).await;
         self.cache.insert(key, v);
         v
     }
 }
 
-async fn contains(current: &Current, w: &str, w_tree: Option<&str>) -> Verdict {
+async fn contains(
+    current: &Current,
+    w: &str,
+    w_tree: Option<&str>,
+    written: Option<i64>,
+) -> Verdict {
     let (Some(c), Some(repo)) = (current.revision.commit.as_deref(), &current.repo) else {
         return Verdict::Unknown("unknown_commit");
     };
@@ -449,22 +481,71 @@ async fn contains(current: &Current, w: &str, w_tree: Option<&str>) -> Verdict {
             _ => return Verdict::Unknown("git_failed"),
         }
     }
-    // The tree search: a commit of C's history holding exactly what W applied.
+    // The tree search: a commit of C's history holding exactly what W applied. It proves C saw
+    // W only if W's tree was new: when W returned the configuration to an earlier tree (a
+    // branch that only deletes a block, an attribute set back), any commit with that tree, an
+    // ancestor of W or a revert on another line, holds it by coincidence, and counting it
+    // would let C undo W (team-trust T0). With W here: no match counts when one of W's
+    // ancestors has its tree, and W's ancestors are left out of the walk. Without W: only a
+    // commit made at or after W's run started counts (a squash or Atlantis merge of W is made
+    // after W was applied; what W reverted to, before), and none when that time is unknown.
+    // Committer times come from the committers' clocks (21.9).
+    let reverted = match (exists, w_tree) {
+        (true, Some(w_tree)) => {
+            let limit = format!("--max-count={HISTORY_LIMIT}");
+            let parents = format!("{w}^@");
+            match git_ok(
+                top,
+                &[
+                    "log",
+                    "--no-show-signature",
+                    "--format=%T",
+                    &limit,
+                    &parents,
+                ],
+            )
+            .await
+            {
+                Some(trees) => trees.lines().any(|t| t == w_tree),
+                // A root commit has no parents to list.
+                None => false,
+            }
+        }
+        _ => false,
+    };
     let mut too_long = false;
-    if let Some(w_tree) = w_tree {
+    if let Some(w_tree) = w_tree.filter(|_| !reverted) {
         let limit = format!("--max-count={}", HISTORY_LIMIT + 1);
-        match git_ok(
-            top,
-            &["log", "--no-show-signature", "--format=%T", &limit, c],
-        )
-        .await
-        {
-            Some(trees) => {
-                let trees: Vec<&str> = trees.lines().collect();
-                if trees.contains(&w_tree) {
+        let mut args = vec!["log", "--no-show-signature", "--format=%T %ct", &limit, c];
+        if exists {
+            args.extend(["--not", w]);
+        }
+        match git_ok(top, &args).await {
+            Some(log) => {
+                let commits: Vec<(&str, Option<i64>)> = (log.lines())
+                    .map(|l| match l.split_once(' ') {
+                        Some((tree, time)) => (tree, time.trim().parse().ok()),
+                        None => (l, None),
+                    })
+                    .collect();
+                let after = |time: Option<i64>| match (written, time) {
+                    (Some(w), Some(t)) => t >= w,
+                    _ => false,
+                };
+                let matches: Vec<Option<i64>> = (commits.iter())
+                    .filter(|(tree, _)| *tree == w_tree)
+                    .map(|(_, time)| *time)
+                    .collect();
+                // Without W: a tree that C's history had more than once is an old tree that
+                // came back (a revert), not W's.
+                let found = match exists {
+                    true => !matches.is_empty(),
+                    false => matches.len() == 1 && after(matches[0]),
+                };
+                if found {
                     return Verdict::Contained;
                 }
-                too_long = trees.len() > HISTORY_LIMIT;
+                too_long = commits.len() > HISTORY_LIMIT;
             }
             None => return Verdict::Unknown("git_failed"),
         }
@@ -484,29 +565,31 @@ async fn contains(current: &Current, w: &str, w_tree: Option<&str>) -> Verdict {
 /// Why `pin` is not satisfied by this run (`None`: it is). An `apply` also needs a clean tree.
 pub async fn check_pin(current: &Current, pin: &Pin, apply: bool) -> Option<String> {
     let Some(c) = current.revision.commit.as_deref() else {
-        return Some("this configuration is not in a git repository with a commit".into());
-    };
-    if apply && current.revision.dirty != Some(false) {
         return Some(
-            "the configuration has uncommitted changes, and a pinned workspace applies only \
-             committed configuration: commit them first"
+            ", and this configuration is not in a git repository with a commit: run from a git \
+             checkout that contains it"
                 .into(),
         );
+    };
+    if apply && current.revision.dirty != Some(false) {
+        return Some(" and applies only committed configuration: commit your changes first".into());
     }
+    // A pin's commit may be squash-merged or never pushed: its tree is matched without the time
+    // rule (no run time to compare), the one-match rule still applies.
     match Checker::new(current)
-        .contains(&pin.commit, pin.tree.as_deref())
+        .contains(&pin.commit, pin.tree.as_deref(), Some(i64::MIN))
         .await
     {
         Verdict::Contained => None,
         Verdict::Stale(_) => Some(format!(
-            "this configuration's commit {} does not contain the pinned commit {}: merge or \
-             rebase onto it",
+            ", and this configuration's commit {} does not contain the pinned commit {}: merge \
+             or rebase onto it",
             short(c),
             short(&pin.commit)
         )),
         Verdict::Unknown(why) => Some(format!(
-            "whether commit {} contains the pinned commit {} cannot be checked ({}): fetch the \
-             full history",
+            ", and whether commit {} contains the pinned commit {} cannot be checked ({}): fetch \
+             the full history",
             short(c),
             short(&pin.commit),
             reason_text(why)
@@ -530,13 +613,20 @@ pub struct Item {
     pub action: &'static str,
     pub kind: Kind,
     pub writer: Revision,
+    /// The writer's run, as recorded (`StateBackend::run_writers`).
+    pub run: Option<RunWriter>,
+    /// When the row was last written (RFC 3339), by whichever run: a depth-1 update keeps an
+    /// older writer, so this can be newer than the writer's run.
+    pub last_write: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub address: String,
     pub action: &'static str,
+    pub kind: Kind,
     pub writer: Revision,
+    pub run: Option<RunWriter>,
     pub reason: &'static str,
 }
 
@@ -553,14 +643,18 @@ pub struct Outcome {
 pub async fn guard(current: &Current, items: Vec<Item>) -> Outcome {
     let mut checker = Checker::new(current);
     let mut out = Outcome::default();
+    let mut commit_time = None;
     for item in items {
         let finding = |reason| Finding {
             address: item.address.clone(),
             action: item.action,
+            kind: item.kind,
             writer: item.writer.clone(),
+            run: item.run.clone(),
             reason,
         };
-        let verdict = checker.writer(&item.writer).await;
+        let written = item.run.as_ref().and_then(|r| unix_seconds(&r.started_at));
+        let verdict = checker.writer(&item.writer, written).await;
         // A run without a commit never replaces a recorded writer, overridden or not.
         if verdict.is_some() && current.revision.commit.is_none() {
             out.keep.insert(item.address.clone(), item.writer.clone());
@@ -572,8 +666,20 @@ pub async fn guard(current: &Current, items: Vec<Item>) -> Outcome {
             // Only a missing history is warned for an update (a depth-1 CI clone), and the row
             // keeps its writer; no repository, or git failing, refuses.
             Some(Verdict::Unknown(r)) if item.kind == Kind::Update && history_missing(r) => {
-                out.warned.push(finding(r));
-                out.keep.insert(item.address.clone(), item.writer.clone());
+                // A writer that ran after this commit was made (or in the same second: the order
+                // is unknown) may hold a newer change this one would revert (an old CI job
+                // re-run in a depth-1 clone): refused.
+                if commit_time.is_none() {
+                    commit_time = Some(committed_at(current).await);
+                }
+                let last = (item.last_write.as_deref().and_then(unix_seconds)).max(written);
+                match (commit_time.flatten(), last) {
+                    (Some(c), Some(w)) if c <= w => out.refused.push(finding("newer_writer")),
+                    _ => {
+                        out.warned.push(finding(r));
+                        out.keep.insert(item.address.clone(), item.writer.clone());
+                    }
+                }
             }
             Some(Verdict::Unknown(r)) => out.refused.push(finding(r)),
         }
@@ -583,6 +689,55 @@ pub async fn guard(current: &Current, items: Vec<Item>) -> Outcome {
 
 fn history_missing(reason: &str) -> bool {
     matches!(reason, "shallow" | "partial_clone" | "history_too_long")
+}
+
+/// When this run's commit was made (its committer time, Unix seconds).
+async fn committed_at(current: &Current) -> Option<i64> {
+    let (Some(c), Some(repo)) = (current.revision.commit.as_deref(), &current.repo) else {
+        return None;
+    };
+    if !is_object_id(c) {
+        return None;
+    }
+    let args = ["show", "-s", "--no-show-signature", "--format=%ct", c];
+    git_ok(&repo.top, &args).await?.trim().parse().ok()
+}
+
+/// An RFC 3339 time as Unix seconds.
+fn unix_seconds(time: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(time)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+/// How long ago `time` (RFC 3339) was, in words.
+fn ago(time: &str) -> Option<String> {
+    let secs = chrono::Utc::now().timestamp() - unix_seconds(time)?;
+    let (n, unit) = match secs {
+        s if s < 60 => return Some("just now".into()),
+        s if s < 3600 => (s / 60, "minute"),
+        s if s < 86400 => (s / 3600, "hour"),
+        s => (s / 86400, "day"),
+    };
+    Some(format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" }))
+}
+
+/// Who wrote a row (agent, else actor), when, and the CI run, as a refusal names them.
+fn writer_text(run: &RunWriter) -> String {
+    let mut parts = Vec::new();
+    if let Some(who) = run.agent.as_deref().or(run.actor.as_deref()) {
+        parts.push(format!("by {who}"));
+    }
+    if let Some(ago) = ago(&run.started_at) {
+        parts.push(ago);
+    }
+    if let Some(url) = &run.ci_run_url {
+        parts.push(format!("in {url}"));
+    }
+    match parts.is_empty() {
+        true => String::new(),
+        false => format!(" {}", parts.join(", ")),
+    }
 }
 
 /// The first 12 characters of an id.
@@ -598,21 +753,29 @@ pub fn reason_text(reason: &str) -> &'static str {
         "partial_clone" => "this clone is partial; fetch the full history",
         "history_too_long" => "it is not among the last 2000 commits",
         "git_failed" => "git could not answer",
-        _ => "this configuration's commit is unknown (not a git repository?)",
+        "newer_writer" => {
+            "it was written (or last changed) after this configuration's commit was made, and \
+             this clone is shallow, so whether this commit is older cannot be checked; fetch the \
+             full history (e.g. `fetch-depth: 0`)"
+        }
+        _ => "oxid cannot check that it contains that commit",
     }
 }
 
 /// One line per finding, for errors and warnings.
 pub fn describe(current: &Current, findings: &[Finding]) -> String {
-    let here = current.revision.commit.as_deref().map_or("none", short);
+    let here = match current.revision.commit.as_deref() {
+        Some(c) => format!("this configuration is at {}", short(c)),
+        None => "this configuration is not in a git repository".to_string(),
+    };
     findings
         .iter()
         .map(|f| {
             let commit = f.writer.commit.as_deref().map_or("?", short);
-            let run = f.writer.run_id.as_deref().map_or("?", short);
+            let run = f.writer.run_id.as_deref().unwrap_or("?");
+            let by = f.run.as_ref().map(writer_text).unwrap_or_default();
             format!(
-                "  - {} ({}): last written by commit {commit} (run {run}); this configuration is \
-                 at {here}: {}",
+                "  - {} ({}): last written{by} from commit {commit} (run {run}); {here}: {}",
                 f.address,
                 f.action,
                 reason_text(f.reason)
@@ -632,6 +795,9 @@ pub fn details(current: &Current, findings: &[Finding]) -> serde_json::Value {
                 "action": f.action,
                 "last_commit": f.writer.commit,
                 "last_run_id": f.writer.run_id,
+                "last_writer": f.run.as_ref().and_then(|r| r.agent.clone().or(r.actor.clone())),
+                "last_written_at": f.run.as_ref().map(|r| &r.started_at),
+                "last_ci_run_url": f.run.as_ref().and_then(|r| r.ci_run_url.clone()),
                 "current_commit": current.revision.commit,
                 "reason": f.reason,
             })

@@ -960,7 +960,10 @@ fn module_state_export_round_trips() {
 
     // A provider configured in a child module: written back as it was read.
     ok(oxid(d, &["workspace", "new", "child"]));
-    std::fs::write(d.join("child.tfstate"), child_provider_state()).unwrap();
+    // Its own lineage: one state belongs in one workspace.
+    let mut child: serde_json::Value = serde_json::from_str(&child_provider_state()).unwrap();
+    child["lineage"] = "l-child".into();
+    std::fs::write(d.join("child.tfstate"), child.to_string()).unwrap();
     let env = [("OXID_WORKSPACE", "child")];
     ok(oxid_env(d, &["import", "tfstate", "child.tfstate"], &env));
     let out = oxid_env(d, &["state", "export"], &env);

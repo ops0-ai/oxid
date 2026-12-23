@@ -2,7 +2,7 @@
 //! backend type, each reading the state a workspace holds from the backend block's evaluated
 //! settings.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 pub mod azurerm;
 pub mod gcs;
@@ -26,8 +26,10 @@ pub struct Read {
     pub notes: Vec<String>,
 }
 
-/// Read the state of `workspace` from the `backend_type` backend that `settings` configure.
+/// Read the state of `workspace` from the `backend_type` backend that `settings` configure
+/// (with its environment variables, [`effective`]).
 pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> Result<Read> {
+    let settings = &effective(backend_type, settings.clone());
     match backend_type {
         "s3" => s3::read(settings, workspace).await,
         "gcs" => gcs::read(settings, workspace).await,
@@ -40,15 +42,143 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
     }
 }
 
+/// `settings` with the backend's environment variables, as OpenTofu reads them: a setting in
+/// the block (or `-backend-config`) wins. Credentials the readers find themselves (AWS's
+/// chain, Google's ADC, `TF_TOKEN_*`) are not listed here.
+pub fn effective(backend_type: &str, mut settings: Settings) -> Settings {
+    let vars: &[(&str, &str)] = match backend_type {
+        "http" => &[
+            ("address", "TF_HTTP_ADDRESS"),
+            ("username", "TF_HTTP_USERNAME"),
+            ("password", "TF_HTTP_PASSWORD"),
+        ],
+        "pg" => &[
+            ("conn_str", "PG_CONN_STR"),
+            ("schema_name", "PG_SCHEMA_NAME"),
+        ],
+        "remote" | "cloud" => &[
+            ("organization", "TF_CLOUD_ORGANIZATION"),
+            ("hostname", "TF_CLOUD_HOSTNAME"),
+        ],
+        "gcs" => &[
+            ("credentials", "GOOGLE_BACKEND_CREDENTIALS"),
+            ("credentials", "GOOGLE_CREDENTIALS"),
+            ("access_token", "GOOGLE_OAUTH_ACCESS_TOKEN"),
+            (
+                "impersonate_service_account",
+                "GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT",
+            ),
+            (
+                "impersonate_service_account",
+                "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
+            ),
+        ],
+        _ => &[],
+    };
+    for (name, var) in vars {
+        if settings.get(*name).is_none_or(|v| v.is_null()) {
+            if let Some(value) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
+                settings.insert(name.to_string(), value.into());
+            }
+        }
+    }
+    settings
+}
+
 /// The refusal of a backend type oxid does not read.
 pub(crate) fn not_supported(backend_type: &str) -> anyhow::Error {
     crate::state::error::Refused::error(
         "unsupported",
         format!(
-            "Backend type '{backend_type}' is not yet supported for remote state import.\n\
-             Supported backends: s3, local\n\
-             Workaround: export the state (terraform state pull > terraform.tfstate) and run \
-             'oxid import tfstate terraform.tfstate'"
+            "Backend type '{backend_type}' is not yet supported for remote state import \
+             (oxid reads local, s3, gcs, http, pg, remote and cloud).\n\
+             Import it through tofu instead: `TF_WORKSPACE=<workspace> tofu state pull | oxid \
+             import tfstate -`"
         ),
     )
+}
+
+/// The refusal of a setting that changes what a reader reads, or how it authenticates, and
+/// that it does not implement (design 0008, 5.1: never ignored).
+pub(crate) fn refuse_settings(
+    backend_type: &str,
+    settings: &Settings,
+    names: &[&str],
+) -> Result<()> {
+    if let Some(name) = names
+        .iter()
+        .find(|n| settings.get(**n).is_some_and(|v| !v.is_null()))
+    {
+        bail!(
+            "backend \"{backend_type}\": oxid does not read state with `{name}` set. Import it \
+             through tofu instead: `TF_WORKSPACE=<workspace> tofu state pull | oxid import \
+             tfstate -`"
+        );
+    }
+    Ok(())
+}
+
+/// A string setting, if set and not empty.
+pub(crate) fn text<'a>(settings: &'a Settings, name: &str) -> Option<&'a str> {
+    settings
+        .get(name)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// A boolean setting (`true` or `"true"`).
+pub(crate) fn flag(settings: &Settings, name: &str) -> bool {
+    match settings.get(name) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s == "true",
+        _ => false,
+    }
+}
+
+/// An HTTP client for a reader (each reader requires https where its backend does; a debug
+/// build's `OXID_TEST_CA_FILE` trusts a test CA), never following redirects (so a credential never leaves the configured host), a
+/// timeout, oxid's user agent.
+pub(crate) fn client(insecure: bool) -> Result<reqwest::Client> {
+    let b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent(concat!("oxid/", env!("CARGO_PKG_VERSION")))
+        .danger_accept_invalid_certs(insecure);
+    #[cfg(debug_assertions)]
+    let b = match std::env::var("OXID_TEST_CA_FILE") {
+        Ok(path) => b.add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(path)?)?),
+        Err(_) => b,
+    };
+    Ok(b.build()?)
+}
+
+/// `%XX` escapes decoded (a URL's user name and password).
+pub(crate) fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).copied().and_then(hex),
+            bytes.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a debug build may use plain `http://` for a backend whose URL oxid builds from a
+/// host name (remote and cloud mocks in tests); always false in release builds.
+pub(crate) fn test_plain_http() -> bool {
+    cfg!(debug_assertions) && std::env::var("OXID_TEST_PLAIN_HTTP").is_ok_and(|v| v == "1")
 }

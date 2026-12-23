@@ -1,14 +1,56 @@
-//! The `local` backend reader, for `terraform_remote_state` (design 0008, 5.1; track K1 builds
-//! it). Import refuses `local` before dispatching (`remote::fetch_remote_state`).
+//! The `local` backend reader (design 0008, 5.1): OpenTofu's layout, `path` (default
+//! `terraform.tfstate`) for `default`, `<workspace_dir>/<ws>/terraform.tfstate` for the others
+//! (`workspace_dir` default `terraform.tfstate.d`). Paths are relative to `base`.
 
-use anyhow::Result;
+use std::path::{Path, PathBuf};
 
-use super::{Read, Settings};
+use anyhow::{Context, Result};
 
-/// Not built yet: `terraform_remote_state` still reads local state itself.
-pub async fn read(_settings: &Settings, _workspace: &str) -> Result<Read> {
-    Err(crate::state::error::Refused::error(
-        "unsupported",
-        "the local backend reader is not built yet (track K1, design 0008 section 5.1)",
-    ))
+use super::{text, Read, Settings};
+
+/// The state file of `workspace`, relative to the configuration's directory.
+pub fn state_path(settings: &Settings, workspace: &str) -> PathBuf {
+    match workspace {
+        "default" => PathBuf::from(text(settings, "path").unwrap_or("terraform.tfstate")),
+        ws => Path::new(text(settings, "workspace_dir").unwrap_or("terraform.tfstate.d"))
+            .join(ws)
+            .join("terraform.tfstate"),
+    }
+}
+
+/// The non-default workspaces that have a state file, sorted.
+pub fn workspaces(settings: &Settings, base: &Path) -> Vec<String> {
+    let dir = base.join(text(settings, "workspace_dir").unwrap_or("terraform.tfstate.d"));
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("terraform.tfstate").is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Read the state of `workspace`, relative to the working directory.
+pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
+    read_in(settings, workspace, Path::new(".")).await
+}
+
+/// Read the state of `workspace` from files relative to `base`.
+pub async fn read_in(settings: &Settings, workspace: &str, base: &Path) -> Result<Read> {
+    let path = base.join(state_path(settings, workspace));
+    let source = path.display().to_string();
+    let state = match path.is_file() {
+        true => Some(
+            std::fs::read_to_string(&path).with_context(|| format!("Failed to read {source}"))?,
+        ),
+        false => None,
+    };
+    Ok(Read {
+        // An empty file (left by `tofu init -migrate-state`) holds no state.
+        state: state.filter(|s| !s.trim().is_empty()),
+        source,
+        notes: Vec::new(),
+    })
 }

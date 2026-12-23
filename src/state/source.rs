@@ -1,0 +1,140 @@
+//! Where a workspace's Terraform state came from: kept with each import and sync run as `provenance_json.state_source`,
+//! so no migration. A directory whose source does not match its workspace's is refused
+//! (`state_mismatch`) instead of planning against another project's state.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::backends::{self, Settings};
+
+/// The key in `provenance_json`.
+pub const KEY: &str = "state_source";
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    /// Where it was read from, for messages (`s3://b/k`, a file, `standard input`).
+    pub label: String,
+    /// SHA-256 of the backend settings that decide what is read ([`settings_hash`]); none for
+    /// a file or standard input, whose lineage identifies them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub lineage: Option<String>,
+    #[serde(default)]
+    pub serial: Option<u64>,
+    /// The Terraform workspace read; `terraform.workspace` evaluates to it.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// The source is a backend oxid reads (not a file or standard input).
+    #[serde(default)]
+    pub backend: bool,
+}
+
+impl Source {
+    /// The source recorded in a run's `provenance_json`, if any.
+    pub fn from_provenance(provenance: &serde_json::Value) -> Option<Source> {
+        serde_json::from_value(provenance.get(KEY)?.clone()).ok()
+    }
+}
+
+/// A tfstate's `lineage` and `serial`.
+pub fn lineage_serial(state_json: &str) -> (Option<String>, Option<u64>) {
+    #[derive(Deserialize)]
+    struct Probe {
+        lineage: Option<String>,
+        serial: Option<u64>,
+    }
+    match serde_json::from_str::<Probe>(state_json) {
+        Ok(p) => (p.lineage.filter(|l| !l.is_empty()), p.serial),
+        Err(_) => (None, None),
+    }
+}
+
+/// A hash of the settings of a `backend_type` backend that decide **what** is read for
+/// Terraform workspace `workspace` (bucket, key, address, schema, organization, ...), defaults
+/// filled in and environment variables applied; never credentials, so a changed profile, role
+/// or password keeps the source.
+pub fn settings_hash(backend_type: &str, settings: &Settings, workspace: &str) -> String {
+    let s = backends::effective(backend_type, settings.clone());
+    let text = |k: &str| backends::text(&s, k).unwrap_or("").to_string();
+    let what = match backend_type {
+        "s3" => serde_json::json!({
+            "bucket": text("bucket"),
+            "key": backends::s3::object_key(&s, workspace),
+            "region": text("region"),
+            "endpoint": (s.get("endpoints").and_then(|e| e.get("s3")))
+                .and_then(|v| v.as_str())
+                .map_or_else(|| text("endpoint"), str::to_string),
+        }),
+        "gcs" => serde_json::json!({
+            "bucket": text("bucket"),
+            "object": backends::gcs::object_name(&s, workspace),
+            "endpoint": text("storage_custom_endpoint"),
+        }),
+        "http" => serde_json::json!({ "address": without_userinfo(&text("address")) }),
+        "pg" => serde_json::json!({
+            "server": without_userinfo(&text("conn_str")),
+            "schema": backends::text(&s, "schema_name").unwrap_or(backends::pg::DEFAULT_SCHEMA),
+            "workspace": workspace,
+        }),
+        "remote" | "cloud" => serde_json::json!({
+            "hostname": backends::text(&s, "hostname").unwrap_or("app.terraform.io"),
+            "organization": text("organization"),
+            "workspace": backends::remote::workspace_name(backend_type, &s, workspace)
+                .unwrap_or_else(|_| s.get("workspaces").map(|w| w.to_string()).unwrap_or_default()),
+        }),
+        "azurerm" => serde_json::json!({
+            "account": text("storage_account_name"),
+            "container": text("container_name"),
+            "key": text("key"),
+            "workspace": workspace,
+        }),
+        _ => {
+            let mut rest = s.clone();
+            rest.retain(|k, _| !is_credential(k));
+            serde_json::json!({ "settings": rest, "workspace": workspace })
+        }
+    };
+    let canonical = serde_json::json!({ "type": backend_type, "what": what }).to_string();
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// A setting that says how to authenticate, not what to read.
+fn is_credential(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "password",
+        "secret",
+        "token",
+        "key_id",
+        "access_key",
+        "credential",
+        "profile",
+        "role",
+        "assume",
+        "impersonate",
+        "client_",
+        "sas",
+        "username",
+        "skip_",
+        "retry",
+        "lock",
+    ];
+    WORDS.iter().any(|w| name.contains(w))
+}
+
+/// A URL or connection string without its user name and password.
+fn without_userinfo(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_password(None);
+            let _ = u.set_username("");
+            u.to_string()
+        }
+        // A `key=value` connection string: its `password=` and `user=` dropped.
+        Err(_) => url
+            .split_whitespace()
+            .filter(|p| !p.starts_with("password=") && !p.starts_with("user="))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}

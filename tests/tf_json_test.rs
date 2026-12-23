@@ -655,21 +655,14 @@ fn test_tofu_files_loaded_and_override_tf() {
 
 // ─── Unsupported settings are errors, not silently ignored ───────────────────
 
-/// `terraform { cloud {} }` changes where state lives: ignoring it planned every resource as a
-/// duplicate create. Each unsupported setting must fail and name itself. (`encryption` and
+/// A setting that changes where state lives or what is planned must never be ignored (`cloud`
+/// is read for import since 0.11, as a backend). Each unsupported setting must fail and name
+/// itself. (`encryption` and
 /// `ephemeral` are parsed since 0.10: tests/language_parse_test.rs.)
 #[test]
 fn test_unsupported_settings_are_errors() {
     use oxid::hcl::parser::parse_hcl;
     let cases = [
-        (
-            r#"terraform {
-  cloud {
-    organization = "o"
-  }
-}"#,
-            "cloud",
-        ),
         (r#"terraform { experiments = [x] }"#, "experiments"),
         (
             r#"terraform {
@@ -706,7 +699,6 @@ fn test_unsupported_settings_are_errors() {
     // The same in JSON syntax, plus an unknown top-level key.
     for (src, name) in [
         (r#"{"terraform":{"encryption":{"bogus":{}}}}"#, "bogus"),
-        (r#"{"terraform":{"cloud":{"organization":"o"}}}"#, "cloud"),
         (r#"{"resorce":{}}"#, "resorce"),
     ] {
         let err = parse_tf_json(src, Path::new("main.tf.json")).expect_err(src);

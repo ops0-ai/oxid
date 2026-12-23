@@ -406,8 +406,43 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                             }
                         }
                     }
+                    "backend" | "cloud" if settings.backend.is_some() => {
+                        bail!("only one backend or cloud block is allowed in a configuration")
+                    }
                     "backend" => {
                         settings.backend = Some(parse_backend_block(inner_block));
+                        settings.backend_settings = Some(block_json(inner_block.body()));
+                    }
+                    // HCP Terraform: read for import only, as a backend (design 0008, 3.2).
+                    "cloud" => {
+                        let json = block_json(inner_block.body());
+                        let text = |k: &str| json.get(k).and_then(|v| v.as_str()).map(String::from);
+                        let ws = json.get("workspaces").and_then(|w| w.as_object());
+                        settings.cloud = Some(CloudConfig {
+                            organization: text("organization"),
+                            hostname: text("hostname"),
+                            token: text("token"),
+                            workspaces: ws.map(|w| CloudWorkspaces {
+                                name: w.get("name").and_then(|v| v.as_str()).map(String::from),
+                                tags: (w.get("tags").and_then(|t| t.as_array()))
+                                    .map(|t| {
+                                        t.iter()
+                                            .filter_map(|v| v.as_str().map(String::from))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                                project: w
+                                    .get("project")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from),
+                            }),
+                        });
+                        settings.backend = Some(BackendConfig::Other {
+                            backend_type: "cloud".to_string(),
+                            settings: Default::default(),
+                            non_literal: non_literal_args(inner_block.body()),
+                        });
+                        settings.backend_settings = Some(json);
                     }
                     // Accepted and not sent: providers get the all-null value, as before. It
                     // only feeds a provider's User-Agent.
@@ -420,8 +455,8 @@ fn parse_terraform_block(block: &hcl::Block) -> Result<TerraformSettings> {
                             parse_encryption_block(inner_block).context("terraform.encryption")?,
                         )
                     }
-                    // `cloud` changes where state is kept: ignoring it would plan against the
-                    // wrong (empty) state.
+                    // Unknown blocks may change where state is kept: ignoring one could plan
+                    // against the wrong (empty) state.
                     other => {
                         return Err(crate::state::error::Refused::error(
                             "unsupported",
@@ -648,6 +683,12 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
         }
     }
 
+    // Nested arguments written as expressions too (`endpoints { s3 = var.e }`).
+    for arg in non_literal_args(block.body()) {
+        if !non_literal.contains(&arg) {
+            non_literal.push(arg);
+        }
+    }
     match backend_type.as_str() {
         "s3" => BackendConfig::S3 {
             bucket: attrs.remove("bucket").unwrap_or_default(),
@@ -668,13 +709,57 @@ fn parse_backend_block(block: &hcl::Block) -> BackendConfig {
             path: attrs.remove("path"),
             non_literal,
         },
-        // Its settings are not kept: nothing reads them yet.
+        // Its settings are in `TerraformSettings::backend_settings`.
         _ => BackendConfig::Other {
             backend_type,
             settings: Default::default(),
-            non_literal: Vec::new(),
+            non_literal: non_literal_args(block.body()),
         },
     }
+}
+
+/// A block body's literal arguments and nested blocks as JSON (a repeated block: the last).
+fn block_json(body: &hcl::Body) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for structure in body.iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) => match hcl_expr_to_expression(&attr.expr) {
+                Ok(e @ Expression::Literal(_)) if is_literal(&e) => {
+                    if let Expression::Literal(v) = e {
+                        out.insert(attr.key.to_string(), v.to_json());
+                    }
+                }
+                _ => {}
+            },
+            hcl::Structure::Block(b) => {
+                out.insert(
+                    b.identifier().to_string(),
+                    serde_json::Value::Object(block_json(b.body())),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of a block body (nested blocks' as `block.arg`) that are expressions.
+fn non_literal_args(body: &hcl::Body) -> Vec<String> {
+    let literal = |e: &hcl::Expression| hcl_expr_to_expression(e).is_ok_and(|e| is_literal(&e));
+    let mut out = Vec::new();
+    for structure in body.iter() {
+        match structure {
+            hcl::Structure::Attribute(attr) if !literal(&attr.expr) => {
+                out.push(attr.key.to_string())
+            }
+            hcl::Structure::Attribute(_) => {}
+            hcl::Structure::Block(b) => out.extend(
+                non_literal_args(b.body())
+                    .into_iter()
+                    .map(|a| format!("{}.{a}", b.identifier())),
+            ),
+        }
+    }
+    out
 }
 
 fn parse_required_provider(name: &str, expr: &hcl::Expression) -> Result<RequiredProvider> {

@@ -3,9 +3,9 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use super::models::{
-    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, OutputValue, PendingOp, Pin,
-    ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance,
-    RunRecord, SyncResult, Workspace,
+    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, Origin, OutputValue, PendingOp,
+    Pin, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance,
+    RunRecord, RunWriter, SyncResult, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -57,6 +57,16 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
         addresses: &[String],
     ) -> Result<HashMap<String, Revision>>;
+
+    /// Who ran each of `run_ids` and when, for the stale-write guard's refusals (design 0008,
+    /// 21.5); runs not found are absent.
+    async fn run_writers(&self, run_ids: &[String]) -> Result<HashMap<String, RunWriter>>;
+
+    /// Where the workspace's state came from, as its runs recorded it.
+    async fn workspace_origin(&self, workspace_id: &str) -> Result<Origin>;
+
+    /// The id of a workspace other than `except` whose newest recorded source has `lineage`.
+    async fn workspace_with_lineage(&self, lineage: &str, except: &str) -> Result<Option<String>>;
 
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 

@@ -1111,15 +1111,16 @@ both!(
     more_json_paths_postgres
 );
 
-/// Constructs oxid refuses for now carry `unsupported`, so an agent knows not to retry.
+/// Constructs oxid refuses for now carry `unsupported`, so an agent knows not to retry. (`cloud`
+/// and `gcs` are read since 0.11: tests/backend_import_test.rs.)
 #[test]
 fn test_unsupported_constructs_carry_their_code() {
-    let cloud = project("terraform {\n  cloud {\n    organization = \"o\"\n  }\n}\n");
+    let consul = project("terraform {\n  backend \"consul\" {\n    path = \"p\"\n  }\n}\n");
     failure(
-        run(&Db::Sqlite, cloud.path(), &["init", "--json"], None),
+        run(&Db::Sqlite, consul.path(), &["init", "--json"], None),
         "unsupported",
     );
-    let backend = project("terraform {\n  backend \"gcs\" {\n    bucket = \"b\"\n  }\n}\n");
+    let backend = project("terraform {\n  backend \"consul\" {\n    path = \"p\"\n  }\n}\n");
     let _ = run(&Db::Sqlite, backend.path(), &["init"], None);
     failure(
         run(

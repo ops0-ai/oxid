@@ -1,99 +1,232 @@
-//! The `s3` backend reader (design 0008, 5.2.1; track K1 adds roles and workspaces).
+//! The `s3` backend reader (design 0008, 5.2.1): GetObject with the default AWS credential chain
+//! (`profile`), then `role_arn` / `assume_role` through STS, or `assume_role_with_web_identity`.
+//! Workspaces as OpenTofu lays them out: `key` for `default`, else
+//! `<workspace_key_prefix>/<workspace>/<key>` (prefix `env:` by default).
 
 #[cfg(feature = "aws")]
 use anyhow::Context;
 use anyhow::{bail, Result};
 
-use super::{Read, Settings};
+use super::{refuse_settings, text, Read, Settings};
 
-/// The object at `bucket`/`key`, read with the default AWS credential chain.
-// shortcut: reads `key` whatever `workspace` is, as import reads the default workspace only;
-// K1 adds `workspace_key_prefix`.
-pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
-    let text = |name: &str| settings.get(name).and_then(|v| v.as_str());
-    if let Some(role) = text("role_arn") {
-        bail!(
-            "The s3 backend assumes the role {role} (role_arn or assume_role), which oxid does \
-             not do yet: read with your own credentials, the bucket could be another account's, \
-             so it is not read.\n\
-             Import the state yourself: tofu state pull > state.tfstate, then \
-             oxid import tfstate state.tfstate"
-        );
+/// The object key of `workspace`'s state.
+pub fn object_key(settings: &Settings, workspace: &str) -> String {
+    let key = text(settings, "key").unwrap_or("");
+    match workspace {
+        "default" => key.to_string(),
+        ws => format!(
+            "{}/{ws}/{key}",
+            text(settings, "workspace_key_prefix").unwrap_or("env:")
+        ),
     }
-    let (bucket, key) = (text("bucket").unwrap_or(""), text("key").unwrap_or(""));
-    let state = fetch_s3_state(
-        bucket,
-        key,
-        text("region"),
-        text("endpoint"),
-        text("profile"),
-    )
-    .await?;
+}
+
+pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
+    refuse_settings(
+        "s3",
+        settings,
+        &[
+            "sse_customer_key",
+            "access_key",
+            "secret_key",
+            "token",
+            "shared_credentials_files",
+            "shared_config_files",
+        ],
+    )?;
+    let Some(bucket) = text(settings, "bucket") else {
+        bail!("backend \"s3\": `bucket` is not set (in the block or -backend-config)");
+    };
+    let key = object_key(settings, workspace);
+    if text(settings, "key").is_none() {
+        bail!("backend \"s3\": `key` is not set (in the block or -backend-config)");
+    }
+    let source = format!("s3://{bucket}/{key}");
+    let state = fetch(settings, bucket, &key).await?;
     Ok(Read {
-        state,
-        source: format!("s3://{bucket}/{key}"),
+        state: state.filter(|s| !s.trim().is_empty()),
+        source,
         notes: Vec::new(),
     })
 }
 
+/// A Go duration (`1h`, `15m`, `1h30m`, `900s`) in seconds.
+fn go_duration(text: &str) -> Option<u64> {
+    let (mut total, mut number) = (0u64, String::new());
+    for c in text.chars() {
+        match c {
+            '0'..='9' => number.push(c),
+            'h' | 'm' | 's' => {
+                let n: u64 = number.parse().ok()?;
+                total += n * match c {
+                    'h' => 3600,
+                    'm' => 60,
+                    _ => 1,
+                };
+                number.clear();
+            }
+            _ => return None,
+        }
+    }
+    (number.is_empty() && total > 0).then_some(total)
+}
+
 #[cfg(feature = "aws")]
-async fn fetch_s3_state(
-    bucket: &str,
-    key: &str,
-    region: Option<&str>,
-    endpoint: Option<&str>,
-    profile: Option<&str>,
-) -> Result<Option<String>> {
-    let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-
-    if let Some(r) = region {
-        config_loader = config_loader.region(aws_config::Region::new(r.to_string()));
+async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<String>> {
+    use aws_config::{BehaviorVersion, Region};
+    let endpoints = settings.get("endpoints").and_then(|e| e.as_object());
+    let endpoint = |name: &str, legacy: &str| {
+        endpoints
+            .and_then(|e| e.get(name))
+            .and_then(|v| v.as_str())
+            .or(text(settings, legacy))
+            .map(str::to_string)
+    };
+    let region = text(settings, "region").map(|r| Region::new(r.to_string()));
+    let mut loader = aws_config::defaults(BehaviorVersion::latest());
+    if let Some(r) = &region {
+        loader = loader.region(r.clone());
     }
-    if let Some(p) = profile {
-        config_loader = config_loader.profile_name(p);
+    if let Some(p) = text(settings, "profile") {
+        loader = loader.profile_name(p);
     }
-
-    let aws_config = config_loader.load().await;
-
-    let mut s3_config_builder = aws_sdk_s3::config::Builder::from(&aws_config);
-    if let Some(ep) = endpoint {
-        s3_config_builder = s3_config_builder.endpoint_url(ep);
+    let base = loader.load().await;
+    // STS, at `endpoints.sts` when given, for the role to assume.
+    let sts_config = match endpoint("sts", "sts_endpoint") {
+        Some(url) => base.to_builder().endpoint_url(url).build(),
+        None => base.clone(),
+    };
+    let assume = settings.get("assume_role").and_then(|a| a.as_object());
+    let web = (settings.get("assume_role_with_web_identity")).and_then(|a| a.as_object());
+    let role = assume
+        .and_then(|a| a.get("role_arn"))
+        .and_then(|v| v.as_str())
+        .or(text(settings, "role_arn"));
+    let mut s3 = aws_sdk_s3::config::Builder::from(&base);
+    if let Some(role) = role {
+        let as_text = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        let field = |name: &str| {
+            (assume.and_then(|a| a.get(name)))
+                .or(settings.get(name))
+                .and_then(as_text)
+                .filter(|s| !s.is_empty())
+        };
+        if field("source_identity").is_some() {
+            bail!(
+                "backend \"s3\": oxid does not assume a role with `source_identity` yet. Import \
+                 through tofu instead: `TF_WORKSPACE=<workspace> tofu state pull | oxid import \
+                 tfstate -`"
+            );
+        }
+        let mut b = aws_config::sts::AssumeRoleProvider::builder(role)
+            .session_name(field("session_name").unwrap_or("oxid".into()))
+            .configure(&sts_config);
+        if let Some(id) = field("external_id") {
+            b = b.external_id(id);
+        }
+        if let Some(policy) = field("policy") {
+            b = b.policy(policy);
+        }
+        if let Some(d) = field("duration").or(field("assume_role_duration_seconds")) {
+            let secs = go_duration(&d)
+                .or(d.parse().ok())
+                .with_context(|| format!("backend \"s3\": `duration` {d:?} is not a duration"))?;
+            b = b.session_length(std::time::Duration::from_secs(secs));
+        }
+        let tags: Vec<(String, String)> = (assume.and_then(|a| a.get("tags")))
+            .and_then(|t| t.as_object())
+            .map(|t| {
+                (t.iter())
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !tags.is_empty() {
+            b = b.tags(tags);
+        }
+        if let Some(r) = &region {
+            b = b.region(r.clone());
+        }
+        s3 = s3.credentials_provider(b.build().await);
+    } else if let Some(web) = web {
+        let field = |name: &str| {
+            web.get(name)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        if field("web_identity_token").is_some() {
+            bail!(
+                "backend \"s3\": oxid reads the web identity token from a file only: set \
+                 `web_identity_token_file` (or AWS_WEB_IDENTITY_TOKEN_FILE) instead of \
+                 `web_identity_token`"
+            );
+        }
+        let file = field("web_identity_token_file")
+            .map(str::to_string)
+            .or(std::env::var("AWS_WEB_IDENTITY_TOKEN_FILE").ok())
+            .context(
+                "backend \"s3\": assume_role_with_web_identity needs web_identity_token_file",
+            )?;
+        let role = field("role_arn")
+            .context("backend \"s3\": assume_role_with_web_identity needs role_arn")?;
+        // shortcut: the web identity provider takes no STS endpoint of its own; add one if a
+        // private STS endpoint with web identity is asked for.
+        if endpoint("sts", "sts_endpoint").is_some() {
+            bail!(
+                "backend \"s3\": oxid does not use `endpoints.sts` with \
+                 assume_role_with_web_identity yet. Import through tofu instead: \
+                 `TF_WORKSPACE=<workspace> tofu state pull | oxid import tfstate -`"
+            );
+        }
+        let provider_config = aws_config::provider_config::ProviderConfig::default()
+            .with_region(region.clone().or(base.region().cloned()));
+        let mut b = aws_config::web_identity_token::WebIdentityTokenCredentialsProvider::builder()
+            .static_configuration(aws_config::web_identity_token::StaticConfiguration {
+                web_identity_token_file: file.into(),
+                role_arn: role.to_string(),
+                session_name: field("session_name").unwrap_or("oxid").to_string(),
+            })
+            .configure(&provider_config);
+        if let Some(policy) = field("policy") {
+            b = b.policy(policy);
+        }
+        s3 = s3.credentials_provider(b.build());
     }
-
-    let client = aws_sdk_s3::Client::from_conf(s3_config_builder.build());
-
+    if let Some(url) = endpoint("s3", "endpoint") {
+        s3 = s3.endpoint_url(url);
+    }
+    if super::flag(settings, "use_path_style") || super::flag(settings, "force_path_style") {
+        s3 = s3.force_path_style(true);
+    }
+    let client = aws_sdk_s3::Client::from_conf(s3.build());
     let resp = match client.get_object().bucket(bucket).key(key).send().await {
         Ok(r) => r,
         Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_key()) => return Ok(None),
         Err(e) => {
-            return Err(e)
-                .with_context(|| format!("Failed to fetch state from s3://{bucket}/{key}"))
+            let e = aws_sdk_s3::error::DisplayErrorContext(e);
+            return Err(anyhow::anyhow!("{e}"))
+                .with_context(|| format!("Failed to fetch state from s3://{bucket}/{key}"));
         }
     };
-
     let body = resp
         .body
         .collect()
         .await
         .context("Failed to read S3 response body")?;
-
     let state_json = String::from_utf8(body.into_bytes().to_vec())
         .context("S3 state file contains invalid UTF-8")?;
-
     Ok(Some(state_json))
 }
 
 #[cfg(not(feature = "aws"))]
-async fn fetch_s3_state(
-    _bucket: &str,
-    _key: &str,
-    _region: Option<&str>,
-    _endpoint: Option<&str>,
-    _profile: Option<&str>,
-) -> Result<Option<String>> {
+async fn fetch(_settings: &Settings, _bucket: &str, _key: &str) -> Result<Option<String>> {
     bail!(
         "S3 backend support is not compiled in.\n\
-         Rebuild with: cargo build --features s3-backend\n\
-         Or download the state file manually and use: oxid import tfstate <path>"
+         Rebuild with: cargo build --features aws\n\
+         Or import through tofu: `TF_WORKSPACE=<workspace> tofu state pull | oxid import tfstate -`"
     );
 }

@@ -1,10 +1,90 @@
-//! The `pg` backend reader (design 0008, 5.2.6; track K1 builds it).
+//! The `pg` backend reader (design 0008, 5.2.6): `SELECT data FROM <schema_name>.states WHERE
+//! name = $1`, connecting with `conn_str` (or `PG_CONN_STR`, else the `PG*` variables).
+//! Workspaces are the `name` column, `default` included.
 
 use anyhow::Result;
 
 use super::{Read, Settings};
 
-/// Not read yet: refused as before.
+/// OpenTofu's default `schema_name`.
+pub const DEFAULT_SCHEMA: &str = "terraform_remote_state";
+
+#[cfg(feature = "postgres")]
+pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
+    use anyhow::Context;
+    use sqlx::{ConnectOptions, Connection};
+    let (options, source) = connect_options(settings)?;
+    let schema = super::text(settings, "schema_name").unwrap_or(DEFAULT_SCHEMA);
+    let mut conn = options
+        .disable_statement_logging()
+        .connect()
+        .await
+        .with_context(|| format!("backend \"pg\": cannot connect to {source}"))?;
+    // OpenTofu quotes the schema name as an identifier.
+    let sql = format!(
+        "SELECT data FROM {}.states WHERE name = $1",
+        quote_ident(schema)
+    );
+    let data: Option<String> = match sqlx::query_scalar(&sql)
+        .bind(workspace)
+        .fetch_optional(&mut conn)
+        .await
+    {
+        Ok(data) => data,
+        // No table yet (tofu creates it on first write): no state.
+        Err(sqlx::Error::Database(e))
+            if matches!(e.code().as_deref(), Some("42P01") | Some("3F000")) =>
+        {
+            None
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("backend \"pg\": reading {schema}.states on {source}"))
+        }
+    };
+    let _ = conn.close().await;
+    Ok(Read {
+        state: data.filter(|d| !d.trim().is_empty()),
+        source: format!("pg {source} {schema}.states name={workspace}"),
+        notes: Vec::new(),
+    })
+}
+
+#[cfg(not(feature = "postgres"))]
 pub async fn read(_settings: &Settings, _workspace: &str) -> Result<Read> {
-    Err(super::not_supported("pg"))
+    anyhow::bail!("the pg backend reader needs oxid built with the `postgres` feature")
+}
+
+/// The connection's options from `conn_str`, else the `PG*` variables, and the server it names
+/// (without credentials) for messages.
+#[cfg(feature = "postgres")]
+fn connect_options(settings: &Settings) -> Result<(sqlx::postgres::PgConnectOptions, String)> {
+    use anyhow::Context;
+    let conn_str = super::text(settings, "conn_str");
+    let options = match conn_str {
+        Some(url) => url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .context("backend \"pg\": `conn_str` is not a PostgreSQL connection string")?,
+        // As lib/pq: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE.
+        None => sqlx::postgres::PgConnectOptions::new(),
+    };
+    // lib/pq, which OpenTofu's pg backend uses, defaults to `sslmode=require`.
+    let chosen = conn_str.is_some_and(|c| c.contains("sslmode"))
+        || std::env::var("PGSSLMODE").is_ok_and(|v| !v.is_empty());
+    let options = match chosen {
+        true => options,
+        false => options.ssl_mode(sqlx::postgres::PgSslMode::Require),
+    };
+    let source = format!(
+        "{}:{}/{}",
+        options.get_host(),
+        options.get_port(),
+        options.get_database().unwrap_or("")
+    );
+    Ok((options, source))
+}
+
+/// `name` as a quoted SQL identifier.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }

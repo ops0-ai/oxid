@@ -90,7 +90,7 @@ pub const CODES: &[Code] = &[
     code(
         "unsupported",
         "ask_human",
-        "oxid does not support this yet; do not work around it.",
+        "oxid does not support this yet: the message names what works instead, when something does.",
     ),
     code(
         "sensitive_output",
@@ -172,6 +172,16 @@ pub const CODES: &[Code] = &[
         "pin_not_satisfied",
         "fix",
         "Merge the pinned commit, commit your changes, or unpin the workspace.",
+    ),
+    code(
+        "state_mismatch",
+        "fix",
+        "Import this state into a workspace of its own (OXID_WORKSPACE=<name>), or pass -adopt-lineage if its lineage changed on the Terraform side.",
+    ),
+    code(
+        "mirror_workspace",
+        "ask_human",
+        "This workspace mirrors Terraform state, or oxid owns it: a human decides to take it over (`oxid apply -take-over`) or to stop syncing.",
     ),
 ];
 

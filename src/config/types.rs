@@ -122,6 +122,10 @@ pub struct TerraformSettings {
     pub encryption: Option<EncryptionConfig>,
     /// `cloud { ... }`: HCP Terraform state, read for import only (design 0008, 3.2).
     pub cloud: Option<CloudConfig>,
+    /// The `backend` (or `cloud`) block's literal arguments and nested blocks as JSON, as the
+    /// state readers take them (design 0008, 5.1); expressions are left out (they are in the
+    /// backend's `non_literal`).
+    pub backend_settings: Option<serde_json::Map<String, serde_json::Value>>,
     /// `language { ... }` (OpenTofu 1.12): its arguments as written.
     pub language: Option<LanguageConfig>,
 }
