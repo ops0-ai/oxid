@@ -57,8 +57,10 @@ Terraform, read only); then `oxid plan` and `oxid apply` as usual. See
 only on Homebrew versions that ask for it), or binaries on the
 [releases page](https://github.com/ops0-ai/oxid/releases) (signed: see
 [verifying a release](docs/verifying-a-release.md)). The script needs `bash` and `curl` (minimal
-images such as Alpine or `debian:slim` lack them); on Linux with a glibc older than 2.31 it installs
-the static musl build.
+images such as Alpine or `debian:slim` lack them); on Linux with a glibc older than 2.28 it installs
+the static musl build. On Windows, in PowerShell:
+`irm https://raw.githubusercontent.com/ops0-ai/oxid/main/install.ps1 | iex` (see
+[Windows](docs/windows.md)).
 
 ## Status
 

@@ -134,6 +134,57 @@ jobs:
         # no cloud); the AWS and Google cases download about 1.5 GB of providers and run by hand.
         run: OXID_BIN=target/debug/oxid tests/e2e/modules_compat.sh null-label dir-template
 
+  windows:
+    name: Windows (clippy and tests)
+    runs-on: windows-latest
+    env:
+      OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: choco install protoc --no-progress -y
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-test-
+
+      - name: Start PostgreSQL
+        # No service containers on Windows runners; the job's PostgreSQL tests use it as the
+        # Linux job uses its container.
+        uses: ikalnytskyi/action-setup-postgres@v6
+        with:
+          username: oxid
+          password: oxid
+          database: oxid
+          port: 5432
+
+      - name: Create pgcrypto
+        run: psql "$env:OXID_TEST_PG_URL" -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        # The bash scripts under tests/e2e/ and the tests that need unix tools are unix only.
+        run: cargo test --all-features
+
   build:
     name: Build
     needs: [check, test]

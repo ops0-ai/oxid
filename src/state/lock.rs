@@ -200,7 +200,18 @@ fn host_id() -> &'static str {
                 String::new()
             }
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        // The boot time to the minute: clock steps can move it, which only makes a dead
+        // holder wait for its lease (another id never takes a lock over early).
+        #[cfg(windows)]
+        let boot = {
+            // SAFETY: no arguments; milliseconds since boot.
+            let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            format!("{}", now.saturating_sub(up) / 60_000)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let boot = String::new();
         if boot.is_empty() {
             // Unknown: matches no other process, so no lock is ever taken over early.
@@ -238,7 +249,28 @@ pub fn holder_is_dead_here(holder: &str) -> bool {
         let failed = unsafe { libc::kill(pid, 0) } != 0;
         failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: opens the process `pid` to read its exit code, and closes the handle.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+            if process.is_null() {
+                // No such process (access denied means it exists).
+                return std::io::Error::last_os_error().raw_os_error()
+                    == Some(ERROR_INVALID_PARAMETER as i32);
+            }
+            let mut code = 0u32;
+            // An exited process another handle keeps open.
+            let exited = GetExitCodeProcess(process, &mut code) != 0 && code != STILL_ACTIVE as u32;
+            CloseHandle(process);
+            exited
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     false
 }
 
@@ -437,6 +469,14 @@ struct Interrupts {
     int: tokio::signal::unix::Signal,
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
+    /// Ctrl-C, Ctrl-Break and closing the console; `None` where no console handler could be
+    /// set (then no console event can arrive either).
+    #[cfg(windows)]
+    console: Option<(
+        tokio::signal::windows::CtrlC,
+        tokio::signal::windows::CtrlBreak,
+        tokio::signal::windows::CtrlClose,
+    )>,
 }
 
 impl Interrupts {
@@ -449,7 +489,16 @@ impl Interrupts {
                 term: signal(SignalKind::terminate())?,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+            let console = match (ctrl_c(), ctrl_break(), ctrl_close()) {
+                (Ok(c), Ok(b), Ok(x)) => Some((c, b, x)),
+                _ => None,
+            };
+            Ok(Self { console })
+        }
+        #[cfg(not(any(unix, windows)))]
         Ok(Self {})
     }
 
@@ -459,7 +508,17 @@ impl Interrupts {
             _ = self.int.recv() => {}
             _ = self.term.recv() => {}
         }
-        #[cfg(not(unix))]
+        // Closing the console window, too: Windows ends the process a few seconds after.
+        #[cfg(windows)]
+        match &mut self.console {
+            Some((c, b, x)) => tokio::select! {
+                _ = c.recv() => {}
+                _ = b.recv() => {}
+                _ = x.recv() => {}
+            },
+            None => std::future::pending().await,
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = tokio::signal::ctrl_c().await;
     }
 }

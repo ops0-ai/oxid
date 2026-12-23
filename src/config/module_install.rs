@@ -163,6 +163,10 @@ fn write_replace(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(windows)]
+    if private {
+        crate::private_fs::owner_only(tmp.path());
+    }
     let _ = private;
     tmp.write_all(bytes)?;
     tmp.persist(path)
@@ -837,13 +841,14 @@ async fn read_capped(mut resp: reqwest::Response, cap: u64) -> Result<Vec<u8>> {
 
 // ─── Credentials ─────────────────────────────────────────────────────────────
 
-/// The `login` and `password` of `~/.netrc` (or `$NETRC`) for `host` (with its port, as
-/// go-getter matches), else of its `default` entry.
+/// The `login` and `password` of `~/.netrc` (`~/_netrc` on Windows, as go-getter reads; or
+/// `$NETRC`) for `host` (with its port, as go-getter matches), else of its `default` entry.
 fn netrc_login(host: &str) -> Option<(String, String)> {
+    let name = if cfg!(windows) { "_netrc" } else { ".netrc" };
     let path = std::env::var_os("NETRC")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| crate::svchost::home().map(|h| h.join(".netrc")))?;
+        .or_else(|| crate::svchost::home().map(|h| h.join(name)))?;
     parse_netrc(&std::fs::read_to_string(path).ok()?, host)
 }
 
@@ -1337,8 +1342,25 @@ impl Extractor<'_> {
             #[cfg(unix)]
             std::os::unix::fs::symlink(target, &path)
                 .with_context(|| format!("extracting symlink {rel}"))?;
+            // Windows makes symlinks only with Developer Mode or elevation: a copy of the
+            // file it names, which must be inside the package.
             #[cfg(not(unix))]
-            bail!("symlink {rel}: symlinks in module archives are supported on Unix only");
+            {
+                let source = path.parent().unwrap_or(self.dest).join(target);
+                let inside = source.canonicalize().ok().filter(|s| {
+                    self.dest
+                        .canonicalize()
+                        .is_ok_and(|root| s.starts_with(root) && s.is_file())
+                });
+                let Some(source) = inside else {
+                    bail!(
+                        "symlink {rel} -> {target:?}: on Windows a module archive's symlink \
+                         must name a file inside the package (it is copied)"
+                    );
+                };
+                std::fs::copy(source, &path)
+                    .with_context(|| format!("extracting symlink {rel}"))?;
+            }
         }
         // Every symlink must resolve inside the package.
         check_tree(self.dest)

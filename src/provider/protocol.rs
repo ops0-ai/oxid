@@ -1382,10 +1382,8 @@ impl ProviderConnection {
             let _ = watchdog.kill().await;
         }
         // Its whole group (what it started too), then reap it.
-        #[cfg(unix)]
         if let Some(pid) = self.child.id() {
-            // SAFETY: kill(2) on the group our unreaped child leads.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            crate::os_process::kill_group(pid);
         }
         let _ = self.child.kill().await;
         Ok(())

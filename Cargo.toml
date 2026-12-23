@@ -98,6 +98,9 @@ russh = "0.65.4"
 # TLS dial. rustls and tokio-rustls were already in Cargo.lock through reqwest and sqlx.
 rcgen = "0.14.12"
 tokio-rustls = { version = "0.26", default-features = false }
+# go-plugin's AutoMTLS server keys are P-521, which ring does not verify; in Cargo.lock
+# through pgp.
+p521 = { version = "0.13.3", default-features = false, features = ["ecdsa"] }
 
 # Provider SHA256SUMS signature verification (pure-Rust OpenPGP). 0.21.1 rather than the newest
 # 0.22.x, which was under two weeks old when adopted; bzip2 default feature not needed.
@@ -146,6 +149,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_System_Console",
     "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 

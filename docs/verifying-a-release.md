@@ -16,8 +16,8 @@ ISSUER="https://token.actions.githubusercontent.com"
 ## A binary tarball
 
 Each tarball (`oxid-linux-amd64.tar.gz`, `oxid-linux-arm64.tar.gz`, `oxid-linux-musl-amd64.tar.gz`,
-`oxid-linux-musl-arm64.tar.gz`, `oxid-darwin-amd64.tar.gz`, `oxid-darwin-arm64.tar.gz`) has, on the
-release page:
+`oxid-linux-musl-arm64.tar.gz`, `oxid-darwin-amd64.tar.gz`, `oxid-darwin-arm64.tar.gz`), and from
+0.11.1 the Windows zip (`oxid-windows-amd64.zip`, checked the same way), has, on the release page:
 
 | File | What it is |
 |---|---|

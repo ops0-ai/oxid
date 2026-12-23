@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased (0.11.1)
+
+- oxid runs natively on Windows x86_64: releases include `oxid-windows-amd64.zip` (signed and
+  attested like the other archives) and `install.ps1`, and CI builds and tests on Windows. See
+  [Windows](docs/windows.md).
+- On Windows, providers are reached over go-plugin's automatic mutual TLS on their loopback port,
+  so other local users cannot call them; a provider that does not offer TLS is refused.
+- On Windows, `local-exec` without `interpreter` runs `cmd /C`, as OpenTofu does; providers and
+  `local-exec` commands run in Job Objects, so Ctrl-C and an exit kill what they started, and
+  providers die with oxid however it ends.
+- On Windows, state, plan and log files and the working directory get an owner-only DACL (the
+  owner and SYSTEM), Ctrl-Break and closing the console stop a run as Ctrl-C does, and a lock
+  holder that exited is detected so its locks are taken over at once.
+- On Windows, the CLI configuration is read from `%APPDATA%\tofu.rc` (or `terraform.rc`) and
+  `%APPDATA%\terraform.d`, implicit provider directories include `%APPDATA%\terraform.d\plugins`,
+  module downloads read `%USERPROFILE%\_netrc`, Google application default credentials come from
+  `%APPDATA%\gcloud`, `pathexpand` falls back to `USERPROFILE`, and
+  `abspath`, `basename`, `dirname` and `path.cwd` follow Go's Windows path rules.
+- On Windows, a symlink in a module archive is extracted as a copy of the file it names.
+
 ## v0.11.0 (2026-12-23)
 
 ### Upgrading from 0.10
