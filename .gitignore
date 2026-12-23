@@ -43,3 +43,6 @@ claude-code-prompt.md
 # CDKTF Fixtures
 node_modules/
 cdktf.out/
+
+# Product requirement docs stay local
+docs/prd/
