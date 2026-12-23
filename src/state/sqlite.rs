@@ -1445,7 +1445,8 @@ impl StateBackend for SqliteBackend {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut schema = Vec::new();
-        for table in tables.into_iter().filter(|t| t != "encryption_keys") {
+        // Not `modules`: a table nothing writes since 0.2, which PostgreSQL never had.
+        for table in (tables.into_iter()).filter(|t| t != "encryption_keys" && t != "modules") {
             let columns = conn
                 .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
                 .query_map([&table], |r| r.get(0))?

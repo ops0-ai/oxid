@@ -19,6 +19,48 @@
   `GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT` are read for a `gcp_kms` key provider of
   OpenTofu-encrypted state as OpenTofu reads them, and `GOOGLE_OAUTH_ACCESS_TOKEN` is the source
   token of an impersonation (also for oxid's own gcp_kms key).
+- `oxid state pull` (and `state export`) writes each object's `dependencies` and `oxid show -json`
+  its `depends_on`, as OpenTofu 1.11.5 records them: every resource and data source the object
+  reaches through references, locals, module inputs and outputs and `depends_on`, by
+  configuration address. oxid stores none, so they come from the configuration (none without
+  it). `terraform_version` is now the OpenTofu language version oxid follows, 1.11.5 (it was
+  "1.0.0"; Terraform 1.5 reads it). oxid still does not save the data sources its own runs
+  read (only those imported from Terraform state are in it), so they are not in `show -json` or
+  the export.
+- `oxid state list` lists in OpenTofu's order: the root first, shorter module paths before
+  longer, data sources before managed resources.
+- `oxid refresh --json` lists every object the refresh read and kept in `refreshed` (it listed
+  only those whose value changed, so nearly always nothing).
+- `oxid query --schema` lists the same tables on SQLite and PostgreSQL: SQLite's unused legacy
+  `modules` table is no longer listed.
+- Plans show `id`, `name` and `tags` inside a changed object value (such as `terraform_data`'s
+  `input`) even when they are unchanged, at any depth, as OpenTofu does (they were counted as
+  hidden). Inside nested blocks they are still hidden.
+- `oxid workspace show` (and `-json`) no longer prints "Using ... backend" on stderr.
+- A saved plan is read once: the bytes checked for encryption are the bytes applied.
+- The stale-write guard recognizes Atlantis's merge checkout when the forge then merges the
+  branch with a merge commit (the writer's tree, or configuration files, at the branch head
+  before the run and at the merge after it), and a squash or rebase committed in the second the
+  writer's run started when the writer's commit is here. A writer that put the configuration
+  back to an older state is still never matched.
+- The guard reads the configuration files of many commits with two `git cat-file --batch` calls
+  instead of a few calls per commit, and keeps each commit's result for the run.
+- A saved plan records the `-allow-stale-for` addresses it was made with, and its apply lets them
+  through again (refused in agent mode).
+- The shallow-clone refusal names both fixes: rebase onto the main line, or fetch the full
+  history (`git fetch --unshallow`; in GitHub Actions `fetch-depth: 0`). In an Atlantis step, a
+  stale saved plan says to comment `atlantis plan`.
+- Atlantis: the shipped workflow deepens a shallow clone before planning, and passes the
+  comment's `-allow-stale-for=ADDRESS` flags (and nothing else) to `oxid plan`. The README covers
+  Atlantis's repo locking, `.gitignore` lines and `sslmode=disable` for local trials.
+- `plan` warns once when a `terraform_remote_state` reads the Terraform state a workspace oxid
+  manages was imported from (same backend settings, or a local file with that lineage): that
+  state is frozen as of the import.
+- `oxid state encryption status` says on PostgreSQL when 0.10's `OXID_STATE_ENCRYPTION_KEY` is no
+  longer needed, also when it is not set where status runs, and names an interrupted `rekey`
+  (finished by `rekey` again) instead of advising `enable`.
+- Docs: a plan shows the old value of an unmarked copy of a secret, as OpenTofu does
+  ([security](docs/security.md)).
 
 ## v0.11.0 (2026-12-23)
 

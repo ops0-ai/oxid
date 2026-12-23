@@ -255,6 +255,76 @@ pub fn set_config_root(root: &std::path::Path) {
     *CONFIG_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
 }
 
+/// A workspace of oxid's state imported from Terraform state and written by oxid since (not a
+/// `sync` mirror): the backend it was imported from no longer gets its changes.
+#[derive(Debug, Clone)]
+pub struct ManagedState {
+    pub workspace: String,
+    /// The backend settings' hash `init` recorded ([`crate::state::source::settings_hash`]).
+    pub hash: Option<String>,
+    /// The imported state's lineage (a local file, or standard input).
+    pub lineage: Option<String>,
+}
+
+/// The run's [`ManagedState`]s (set at plan start, as this provider has no state backend), and
+/// the workspaces already warned about.
+static MANAGED: std::sync::Mutex<(Vec<ManagedState>, Vec<String>)> =
+    std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+/// See [`MANAGED`].
+pub fn set_managed_states(managed: Vec<ManagedState>) {
+    MANAGED.lock().unwrap_or_else(|e| e.into_inner()).0 = managed;
+}
+
+/// Warns once per workspace when a read's state is one an oxid workspace was imported from: it
+/// is frozen as of that import (design 0008 A14).
+fn warn_if_frozen(
+    backend: &str,
+    settings: &std::collections::BTreeMap<String, crate::cty::Value>,
+    workspace: &str,
+    state: &str,
+    address: Option<&str>,
+) {
+    let mut managed = MANAGED.lock().unwrap_or_else(|e| e.into_inner());
+    if managed.0.is_empty() {
+        return;
+    }
+    let hash = match backend {
+        "local" => None,
+        _ => {
+            let mut json = crate::state::backends::Settings::new();
+            for (k, v) in settings {
+                if let Ok(v) = crate::executor::eval::to_json(v) {
+                    json.insert(k.clone(), v);
+                }
+            }
+            Some(crate::state::source::settings_hash(
+                backend, &json, workspace,
+            ))
+        }
+    };
+    let lineage = crate::state::source::lineage_serial(state).0;
+    let hit = (managed.0.iter()).find(|m| match &hash {
+        Some(h) => m.hash.as_ref() == Some(h),
+        None => lineage.is_some() && m.lineage == lineage,
+    });
+    let Some(name) = hit.map(|m| m.workspace.clone()) else {
+        return;
+    };
+    if managed.1.contains(&name) {
+        return;
+    }
+    managed.1.push(name.clone());
+    use colored::Colorize;
+    eprintln!(
+        "{} {} reads the Terraform state that oxid workspace \"{name}\" was imported from. oxid \
+         keeps that workspace's state now, so this state is frozen as of the import (or the last \
+         `oxid state export` pushed to it): outputs changed since are not in it.",
+        "warning:".yellow().bold(),
+        address.unwrap_or("terraform_remote_state"),
+    );
+}
+
 /// ReadDataSource of `terraform_remote_state`, as OpenTofu's `dataSourceRemoteStateRead`: the
 /// root outputs of the state the `local` or `s3` backend `config` holds for `workspace`, over
 /// `defaults`, with their types. No mark paths: as OpenTofu, a sensitive output of the remote
@@ -293,6 +363,7 @@ pub async fn read(
             "Unable to find remote state: No stored state was found for the given workspace in the given backend."
         );
     };
+    warn_if_frozen(backend, &settings, workspace, &state, address);
     let root = CONFIG_ROOT
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -1408,6 +1408,8 @@ pub struct Status {
     /// Whether `OXID_STATE_ENCRYPTION_KEY` (0.10's pgcrypto key) is still needed.
     pub pgcrypto_key_needed: bool,
     pub configured_key_provider: Option<String>,
+    /// An interrupted `rekey`: retired data keys are still there (`rekey` again finishes it).
+    pub rekey_unfinished: bool,
 }
 
 pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) -> Result<Status> {
@@ -1453,6 +1455,8 @@ pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) 
         unmigrated_rows: unmigrated,
         pgcrypto_key_needed: b.pgcrypto_outputs(&ws.id).await? > 0,
         configured_key_provider: cfg.map(|c| c.provider.describe()),
+        rekey_unfinished: current.is_some()
+            && (rows.iter()).any(|r| r.retired_at.is_some() && !meta_flag(r, "lost_key")),
     })
 }
 

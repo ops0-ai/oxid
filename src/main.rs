@@ -1717,6 +1717,10 @@ async fn cmd_show_state(cli: &Cli) -> Result<()> {
         .list_resources(&ws.id, &ResourceFilter::default())
         .await?;
     rows.sort_by_cached_key(|r| output::formatter::tofu_order(&r.address));
+    let mut dependencies = match load_selected_workspace(cli) {
+        Ok(w) => configured_dependencies(&w, &rows),
+        Err(_) => Default::default(),
+    };
     let mut resources = Vec::new();
     // Each provider's schema loaded once (it can be large), not once per resource.
     let mut schemas = std::collections::HashMap::new();
@@ -1728,7 +1732,7 @@ async fn cmd_show_state(cli: &Cli) -> Result<()> {
         let marks = marks_by_schemas(r, schemas[&source].as_ref());
         let values: serde_json::Value = serde_json::from_str(&r.attributes_json)
             .with_context(|| format!("{}: stored attributes are not JSON", r.address))?;
-        resources.push(output::formatter::resource_object(
+        let mut object = output::formatter::resource_object(
             &r.address,
             &row_provider_instance(&r.provider_source),
             instance_key(&r.address),
@@ -1736,7 +1740,9 @@ async fn cmd_show_state(cli: &Cli) -> Result<()> {
             r.status == state::models::status::TAINTED,
             Some(&values),
             &marks,
-        ));
+        );
+        object.depends_on = dependencies.remove(&r.address).unwrap_or_default();
+        resources.push(object);
     }
     let mut outputs = std::collections::BTreeMap::new();
     for o in backend.list_outputs(&ws.id, Some("")).await? {
@@ -1782,16 +1788,23 @@ fn resolve_backend_config() -> StateBackendConfig {
 }
 
 async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
+    open_backend_as(working_dir, true).await
+}
+
+/// [`open_backend`]; `announce`: print which backend on stderr (not for `workspace show`).
+async fn open_backend_as(working_dir: &str, announce: bool) -> Result<Box<dyn StateBackend>> {
     let config = resolve_backend_config();
     match config {
         StateBackendConfig::Sqlite { path } => {
             let db_path = format!("{}/{}", working_dir, path);
-            eprintln!(
-                "  {} Using {} backend ({})",
-                "→".blue(),
-                "SQLite".bold(),
-                db_path
-            );
+            if announce {
+                eprintln!(
+                    "  {} Using {} backend ({})",
+                    "→".blue(),
+                    "SQLite".bold(),
+                    db_path
+                );
+            }
             Ok(Box::new(SqliteBackend::open(&db_path)?))
         }
         #[cfg(feature = "postgres")]
@@ -1803,13 +1816,15 @@ async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
                 .split('@')
                 .next_back()
                 .unwrap_or("(hidden)");
-            eprintln!(
-                "  {} Using {} backend ({}, schema: {})",
-                "→".blue(),
-                "PostgreSQL".bold(),
-                display_host.split('?').next().unwrap_or(display_host),
-                schema
-            );
+            if announce {
+                eprintln!(
+                    "  {} Using {} backend ({}, schema: {})",
+                    "→".blue(),
+                    "PostgreSQL".bold(),
+                    display_host.split('?').next().unwrap_or(display_host),
+                    schema
+                );
+            }
             let mut backend = PostgresBackend::connect(&connection_string, &schema).await?;
             if let Ok(url) = std::env::var("OXID_QUERY_DATABASE_URL") {
                 backend = backend.with_query_url(&url);
@@ -3344,6 +3359,31 @@ fn refuse_agent_override() -> Result<()> {
 /// `apply -take-over` was given: recorded in the run.
 static TAKE_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The workspaces of this state that were imported from Terraform state and are written by
+/// oxid since (not `sync` mirrors), for `terraform_remote_state` to warn when it reads the
+/// state one of them was imported from (frozen since). Best effort: a failure warns of nothing.
+async fn note_managed_states(backend: &dyn StateBackend) {
+    let mut managed = Vec::new();
+    for ws in backend.list_workspaces().await.unwrap_or_default() {
+        let Ok((origin, Some(source))) = stored_source(backend, &ws).await else {
+            continue;
+        };
+        if origin
+            .last_write
+            .as_ref()
+            .is_some_and(|(_, op)| op == "sync")
+        {
+            continue;
+        }
+        managed.push(executor::builtin_provider::ManagedState {
+            workspace: ws.name,
+            hash: source.hash,
+            lineage: source.lineage,
+        });
+    }
+    executor::builtin_provider::set_managed_states(managed);
+}
+
 /// This run's configuration revision (design 0008, 21.4), made current for the run.
 async fn detect_revision(cli: &Cli, workspace: &config::types::WorkspaceConfig) {
     let config = Path::new(&cli.config);
@@ -4028,6 +4068,11 @@ fn replan_advice(opts: &PlanOptions, plan_file: Option<&str>, auto_approve: bool
             if auto_approve { " -auto-approve" } else { "" }
         ),
     };
+    // An Atlantis workflow step (it sets these for each step): plans are made by a comment.
+    if std::env::var_os("PULL_NUM").is_some() && std::env::var_os("PLANFILE").is_some() {
+        return "Plan again: comment `atlantis plan` on the pull request, then `atlantis apply`."
+            .to_string();
+    }
     format!(
         "Plan again: run {run}, with the same -var, -var-file, -c and -w options as before. Pull \
          first if your checkout may be older than the change that made this plan stale: a plan \
@@ -4091,6 +4136,7 @@ async fn cmd_plan(
     check_pending(cli, &*backend, &ws.id, None, true).await?;
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
     detect_revision(cli, &workspace).await;
+    note_managed_states(&*backend).await;
     // Destroy and refresh-only plans are not checked (design 0008, 21.7).
     let pinned = match destroy || opts.refresh_only {
         true => Ok(()),
@@ -4171,6 +4217,7 @@ async fn cmd_plan(
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
             revision: revision::current().map(|c| c.revision),
             secrets: Vec::new(),
+            allow_stale_for: revision::allow_stale_for(),
             plan: &plan,
             sha256: String::new(),
         };
@@ -4364,6 +4411,10 @@ struct SavedPlan<P> {
     /// sensitive outputs): what it must seal at rest. Only in a file that is itself encrypted.
     #[serde(default)]
     secrets: Vec<String>,
+    /// The `-allow-stale-for` addresses it was made with: apply lets them through again, as
+    /// Terraform carries a plan's options (not `-allow-stale`, which names no address).
+    #[serde(default)]
+    allow_stale_for: Vec<String>,
     plan: P,
     /// The file's SHA-256, from `read_plan_file`: not part of the body it covers.
     #[serde(skip)]
@@ -4543,7 +4594,20 @@ fn read_plan_file(
     path: &str,
     origin: &mut Option<PlanOrigin>,
 ) -> Result<SavedPlan<executor::engine::PlanSummary>> {
-    let data = std::fs::read(path).context(format!("Failed to read plan file: {}", path))?;
+    read_plan_bytes(path, read_plan_data(path)?, origin)
+}
+
+fn read_plan_data(path: &str) -> Result<Vec<u8>> {
+    std::fs::read(path).context(format!("Failed to read plan file: {}", path))
+}
+
+/// [`read_plan_file`] of the file's bytes as read once (`data`), so what is checked is what is
+/// applied.
+fn read_plan_bytes(
+    path: &str,
+    data: Vec<u8>,
+    origin: &mut Option<PlanOrigin>,
+) -> Result<SavedPlan<executor::engine::PlanSummary>> {
     let data = state::crypto::open_file(state::crypto::FileKind::Plan, data)?;
     // Parse errors are not shown: serde's messages can quote values, which may be secrets.
     let file: PlanFile = serde_json::from_slice(&data).map_err(|_| {
@@ -4621,13 +4685,18 @@ fn read_plan_file(
 /// and lock file. Row versions are checked later, under the locks, as for any plan.
 fn saved_plan_for(
     path: &str,
+    // The file's bytes, read once
+    data: Vec<u8>,
     // `digests` of the configuration loaded for this apply
     (config_sha256, lock_sha256): (String, Option<String>),
     ws: &state::models::Workspace,
     workspace: &config::types::WorkspaceConfig,
     origin: &mut Option<PlanOrigin>,
 ) -> Result<(executor::engine::PlanSummary, PlanOptions)> {
-    let saved = read_plan_file(path, origin)?;
+    let saved = read_plan_bytes(path, data, origin)?;
+    revision::allow_stale_also_for(&saved.allow_stale_for);
+    // An agent may not apply a human's override (a plan file is whoever wrote it's word).
+    refuse_agent_override()?;
     let opts = PlanOptions {
         targets: saved.targets.clone(),
         excludes: saved.excludes.clone(),
@@ -4812,6 +4881,7 @@ async fn cmd_apply(
     }
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
     detect_revision(cli, &workspace).await;
+    note_managed_states(&*backend).await;
     if plan_file.is_none() && !opts.refresh_only {
         if let Err(e) = check_pin(&ws, true).await {
             return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
@@ -4831,10 +4901,13 @@ async fn cmd_apply(
     let (plan, plan_opts, origin) = match (plan_file, here) {
         (Some(path), Some(here)) => {
             let mut origin = None;
+            // Read once: the bytes checked below are the bytes applied.
+            let data = match read_plan_data(path) {
+                Ok(d) => d,
+                Err(e) => return Err(record_refusal(&*backend, &ws.id, operation, None, e).await),
+            };
             // An encrypted workspace's plans are written sealed: a plain one was swapped in.
-            let sealed = std::fs::read(path)
-                .map(|d| state::crypto::file_envelope(&d).is_some())
-                .unwrap_or(true);
+            let sealed = state::crypto::file_envelope(&data).is_some();
             if !sealed && state::keys::read_keys(&*backend, &ws.id).await?.is_some() {
                 let e = state::error::Refused::error(
                     "plan_file_invalid",
@@ -4847,7 +4920,7 @@ async fn cmd_apply(
                 );
                 return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
             }
-            match saved_plan_for(path, here, &ws, &workspace, &mut origin) {
+            match saved_plan_for(path, data, here, &ws, &workspace, &mut origin) {
                 Ok((plan, saved)) => (plan, saved, origin),
                 Err(e) => {
                     return Err(
@@ -5355,14 +5428,24 @@ fn failure_message(results: &[dag::walker::NodeResult]) -> Option<String> {
     (!failures.is_empty()).then(|| run_error_message(&failures.join("\n")))
 }
 
-/// `refresh --json`'s payload: what the refresh-only plan wrote (only `refresh` enables it).
+/// `refresh --json`'s payload (only `refresh` enables it): every stored object the
+/// refresh-only plan read again, kept or reported gone, as OpenTofu refreshes each one.
 fn emit_refreshed(plan: &executor::engine::PlanSummary) {
     let (gone, refreshed): (Vec<_>, Vec<_>) = (plan.changes.iter())
-        .filter(|c| c.refreshed)
+        .filter(|c| {
+            c.prior_state.is_some()
+                && matches!(c.action, executor::engine::ResourceAction::NoOp)
+                && !executor::engine::is_data_address(&c.address)
+        })
         .partition(|c| c.refreshed_gone);
+    let sorted = |cs: Vec<&executor::engine::PlannedChange>| {
+        let mut a: Vec<String> = cs.iter().map(|c| c.address.clone()).collect();
+        a.sort_by_cached_key(|a| output::formatter::tofu_order(a));
+        a
+    };
     cli_json::emit(cli_json::Refresh {
-        refreshed: refreshed.iter().map(|c| c.address.clone()).collect(),
-        removed: gone.iter().map(|c| c.address.clone()).collect(),
+        refreshed: sorted(refreshed),
+        removed: sorted(gone),
     });
 }
 
@@ -6773,6 +6856,65 @@ async fn locked_schema(
     }
 }
 
+/// What each stored instance depends on, by address, as OpenTofu records it with the object
+/// (state's `dependencies`, `show -json`'s `depends_on`): every resource and data source it
+/// reaches through references and `depends_on` (also through locals, variables and module
+/// inputs and outputs), by configuration address (`module.a.aws_vpc.main`), sorted. oxid
+/// stores none, so they come from `workspace`'s graph; none when it cannot be built.
+fn configured_dependencies(
+    workspace: &config::types::WorkspaceConfig,
+    rows: &[ResourceState],
+) -> std::collections::HashMap<String, Vec<String>> {
+    use dag::resource_graph::{edges_in, DagNode, DependencyEdge};
+    let Ok(built) = executor::engine::state_graph(workspace, rows, false) else {
+        return Default::default();
+    };
+    let graph = &built.graph;
+    let config_address = |n: &DagNode| {
+        let a = config::address::Address::parse(n.address()).ok()?;
+        let base = match a.mode {
+            config::address::Mode::Data => format!("data.{}.{}", a.type_, a.name),
+            config::address::Mode::Managed => format!("{}.{}", a.type_, a.name),
+        };
+        Some(
+            match executor::eval::config_path(&a.module_instance()).as_str() {
+                "" => base,
+                m => format!("{m}.{base}"),
+            },
+        )
+    };
+    let mut out = std::collections::HashMap::new();
+    for r in rows {
+        let Some(&start) = built.nodes.get(&r.address) else {
+            continue;
+        };
+        let (mut stack, mut seen) = (vec![start], std::collections::HashSet::from([start]));
+        let mut deps = std::collections::BTreeSet::new();
+        while let Some(n) = stack.pop() {
+            for (m, kind) in edges_in(graph, n) {
+                // Ordering only, or the provider's configuration: not a dependency OpenTofu saves.
+                if matches!(kind, DependencyEdge::Ordering | DependencyEdge::ProviderDep)
+                    || !seen.insert(m)
+                {
+                    continue;
+                }
+                if matches!(
+                    graph[m],
+                    DagNode::Resource { .. } | DagNode::DataSource { .. }
+                ) {
+                    deps.extend(config_address(&graph[m]));
+                }
+                stack.push(m);
+            }
+        }
+        deps.remove(&config_address(&graph[start]).unwrap_or_default());
+        if !deps.is_empty() {
+            out.insert(r.address.clone(), deps.into_iter().collect());
+        }
+    }
+    out
+}
+
 /// The workspace's state as Terraform state JSON (`oxid state export`).
 async fn export_tfstate(
     cli: &Cli,
@@ -6978,9 +7120,14 @@ async fn export_tfstate(
             .with_context(|| format!("{}: writing its dynamic values", r.address))?;
         r.attributes_json = attributes.to_string();
     }
+    let dependencies = match &config {
+        Ok((w, _)) => configured_dependencies(w, &resources),
+        Err(_) => Default::default(),
+    };
     // Deposed objects too: Terraform or OpenTofu then destroys them.
     let tfstate =
         state::models::TfState::export(&ws, &resources, &outputs, &paths, &sensitive_outputs)?
+            .with_dependencies(&dependencies)
             .with_deposed(&deposed)?;
     report_pending(cli, &[]); // errored-objects files: objects missing from this state
 
@@ -7070,9 +7217,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 ResourceFilter::default()
             };
 
-            let resources = backend.list_resources(&ws.id, &resource_filter).await?;
+            let mut resources = backend.list_resources(&ws.id, &resource_filter).await?;
             report_crashes(cli, &*backend, &ws.id).await?;
-            // One address per line, as `tofu state list`.
+            // One address per line, in `tofu state list`'s order.
+            resources.sort_by_cached_key(|r| output::formatter::tofu_order(&r.address));
             let within = |a: &str, prefix: &str| {
                 a.strip_prefix(prefix)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
@@ -7699,6 +7847,10 @@ async fn cmd_encryption(
                         .unwrap_or_default()
                 );
                 match st.unmigrated_rows {
+                    _ if st.rekey_unfinished => println!(
+                        "  A rekey was interrupted: run `oxid state encryption rekey` again to \
+                         finish it."
+                    ),
                     Some(0) => println!("  Every stored value is encrypted as the mode says."),
                     Some(n) => println!(
                         "  {n} row(s) not yet encrypted: run `oxid state encryption enable`."
@@ -7716,8 +7868,12 @@ async fn cmd_encryption(
             }
             if st.pgcrypto_key_needed {
                 eprintln!("  OXID_STATE_ENCRYPTION_KEY is still needed: sensitive outputs are under pgcrypto.");
-            } else if std::env::var("OXID_STATE_ENCRYPTION_KEY").is_ok() && st.enabled {
-                eprintln!("  OXID_STATE_ENCRYPTION_KEY is no longer needed for this workspace: remove it from CI.");
+            } else if st.enabled
+                && (std::env::var("OXID_STATE_ENCRYPTION_KEY").is_ok()
+                    || !matches!(resolve_backend_config(), StateBackendConfig::Sqlite { .. }))
+            {
+                // Said on PostgreSQL also without it set here: CI may still set it.
+                eprintln!("  OXID_STATE_ENCRYPTION_KEY (0.10's pgcrypto key) is not needed while this workspace is encrypted: remove it from CI if it is still set.");
             }
         }
         EncryptionCommands::Enable { mode, auto_approve } => {
@@ -8919,7 +9075,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
         let mut pin = None;
         if exists {
             let read = async {
-                let backend = open_backend(&cli.working_dir).await?;
+                let backend = open_backend_as(&cli.working_dir, false).await?;
                 match backend.migrate(true).await?.is_empty() {
                     true => Ok(backend.get_workspace(&workspace).await?.and_then(|w| w.pin)),
                     false => anyhow::Ok(None),

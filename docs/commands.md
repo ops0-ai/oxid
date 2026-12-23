@@ -646,7 +646,7 @@ document on standard output, everything else going to standard error:
 | Command | Document (besides `"format_version": "1"`) |
 |---|---|
 | `init` | `providers: [{source, status, path}]` (`status`: `installed`, `local`, `cached` or `dev_override`), `imported_state: {source, imported, skipped}` or null |
-| `refresh` | `refreshed: [address]`, `removed: [address]` (objects the provider reported gone) |
+| `refresh` | `refreshed: [address]` (every object read again and kept), `removed: [address]` (objects the provider reported gone) |
 | `taint`, `untaint` | `address`, `tainted` (null: not in state, with `-allow-missing`), `changed` |
 | `import tfstate [PATH\|-]` | `imported`, `skipped`, `warnings` |
 | `import ADDRESS ID`, `import resource` | `address`, `id` |

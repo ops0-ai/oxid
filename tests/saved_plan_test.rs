@@ -127,6 +127,14 @@ fn saved_plans_apply_once_and_only_while_current(env: &[(&str, &str)]) {
     );
     // Refused before the plan is shown.
     assert!(!stale.contains("execution plan"), "{stale}");
+    // In an Atlantis workflow step (PULL_NUM and PLANFILE set), a plan is made by a comment.
+    let atlantis: Vec<(&str, &str)> = env
+        .iter()
+        .copied()
+        .chain([("PULL_NUM", "7"), ("PLANFILE", "p2")])
+        .collect();
+    let stale = fails(oxid_env(d, &["apply", "p2"], &atlantis), "changed in state");
+    assert!(stale.contains("comment `atlantis plan`"), "{stale}");
 
     // A targeted saved plan names its targets in the command to plan again.
     std::fs::write(d.join("main.tf"), CONFIG.replace("\"one\"", "\"two\"")).unwrap();

@@ -489,6 +489,18 @@ fn addresses(rows: &[ResourceState]) -> Vec<&str> {
     rows.iter().map(|r| r.address.as_str()).collect()
 }
 
+/// `ROWS` in `tofu state list`'s order (1.11.5, the same state): the root first, shorter
+/// module paths before longer, data sources before managed resources.
+const TOFU_LIST_ORDER: [&str; 7] = [
+    "null_resource.x",
+    "module.a.data.null_data_source.d",
+    "module.a.null_resource.x",
+    "module.b.null_resource.x",
+    "module.c[0].null_resource.x",
+    "module.d[\"k\"].null_resource.y[\"k\"]",
+    "module.d[\"k\"].module.e.null_resource.x",
+];
+
 /// The addresses `oxid state list` prints.
 fn listed(out: &str) -> Vec<String> {
     // One address per line (stdout); oxid's notes (stderr) are indented.
@@ -571,8 +583,7 @@ impl Drop for Held {
 fn state_list_filters_by_module_path() {
     let dir = imported();
     let all = ok(oxid(dir.path(), &["state", "list"]));
-    let want: Vec<&str> = ROWS.iter().map(|r| r.0).collect();
-    assert_eq!(listed(&all), want);
+    assert_eq!(listed(&all), TOFU_LIST_ORDER);
     let a = ok(oxid(
         dir.path(),
         &["state", "list", "--filter", "module=module.a"],
@@ -933,8 +944,7 @@ fn module_state_export_round_trips() {
         &again,
     ));
     let out = ok(oxid_env(d, &["state", "list"], &again));
-    let want: Vec<&str> = ROWS.iter().map(|r| r.0).collect();
-    assert_eq!(listed(&out), want);
+    assert_eq!(listed(&out), TOFU_LIST_ORDER);
 
     // The root-only configuration deletes the managed module rows, as OpenTofu plans them
     // for a removed module call (design 0002, T6).

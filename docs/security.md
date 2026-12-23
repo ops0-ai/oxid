@@ -51,7 +51,12 @@ show an auditor. Each section links to the details.
   are removed from their environment. A `local-exec` that needs one names it in its own
   `environment`.
 - Logs, `TF_LOG` output and error messages mask sensitive values. Plans show what Terraform and
-  OpenTofu show: a value the provider does not mark as sensitive appears in a plan diff.
+  OpenTofu show: a value the provider does not mark as sensitive appears in a plan diff. That
+  includes the old value of an unmarked copy of a secret: after `terraform_data`'s `input` gets
+  a sensitive variable, its `output` is stored unmarked, so changing the variable shows the old
+  secret in `output`'s diff (`- p = "old" ... -> (known after apply)`), as OpenTofu 1.11.5 does.
+  Rotating a secret through such a copy prints the old one in the plan: keep plans of such
+  changes out of shared CI logs.
 - Releases are signed, with provenance and an SBOM: see [Verifying a release](verifying-a-release.md).
 
 ## Evidence for an auditor

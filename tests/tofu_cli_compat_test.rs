@@ -249,7 +249,13 @@ fn validate_json_in_tofu_format() {
 fn workspace_show_select_or_create_and_tf_workspace() {
     let dir = project();
     let d = &dir.path().join("sub");
-    assert_eq!(stdout(&ok(oxid(d, &["workspace", "show"]))), "default\n");
+    let o = ok(oxid(d, &["workspace", "show"]));
+    assert_eq!(stdout(&o), "default\n");
+    // Nothing on stderr either (no "Using ... backend" line), as tofu and oxid 0.10.
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "");
+    // With -json the name goes to stderr (stdout is the document), and nothing else.
+    let o = ok(oxid(d, &["workspace", "show", "-json"]));
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "default\n");
     ok(oxid(d, &["workspace", "select", "-or-create", "dev"]));
     assert_eq!(stdout(&ok(oxid(d, &["workspace", "show"]))), "dev\n");
     ok(oxid(d, &["workspace", "select", "-or-create=true", "dev"]));
@@ -535,4 +541,184 @@ fn watch_keeps_unknown_events_behind_tf_log_provider() {
     };
     assert!(!watch(("TF_LOG", "DEBUG")).contains(canary));
     assert!(watch(("TF_LOG_PROVIDER", "DEBUG")).contains(canary));
+}
+
+/// A `terraform_remote_state` that reads the Terraform state a workspace oxid manages was
+/// imported from (frozen since) warns once, naming the workspace; another state does not.
+#[test]
+fn remote_state_of_an_imported_workspace_warns_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let state = |lineage: &str| {
+        format!(
+            r#"{{"version":4,"terraform_version":"1.11.5","serial":3,"lineage":"{lineage}","outputs":{{"v":{{"value":"hi","type":"string"}}}},"resources":[{{"mode":"managed","type":"terraform_data","name":"a","provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[{{"schema_version":0,"attributes":{{"id":"i","input":null,"output":null,"triggers_replace":null}},"sensitive_attributes":[]}}]}}]}}"#
+        )
+    };
+    std::fs::write(d.join("terraform.tfstate"), state("frozen-lineage")).unwrap();
+    std::fs::write(d.join("other.tfstate"), state("another-lineage")).unwrap();
+    let read = |name: &str, path: &str| {
+        format!(
+            "data \"terraform_remote_state\" \"{name}\" {{\n  backend = \"local\"\n  config  = \
+             {{ path = \"{path}\" }}\n}}\n"
+        )
+    };
+    std::fs::write(
+        d.join("main.tf"),
+        format!(
+            "resource \"terraform_data\" \"a\" {{}}\n{}{}{}output \"v\" {{\n  value = \
+             [data.terraform_remote_state.x.outputs.v, data.terraform_remote_state.y.outputs.v, \
+             data.terraform_remote_state.z.outputs.v]\n}}\n",
+            read("x", "terraform.tfstate"),
+            read("y", "terraform.tfstate"),
+            read("z", "other.tfstate"),
+        ),
+    )
+    .unwrap();
+    ok(oxid(d, &["init"]));
+    let t = text(&ok(oxid(d, &["plan"])));
+    let needle = "reads the Terraform state that oxid workspace \"default\" was imported from";
+    assert_eq!(t.matches(needle).count(), 1, "{t}");
+    assert!(
+        t.contains("data.terraform_remote_state.x reads")
+            || t.contains("data.terraform_remote_state.y reads"),
+        "{t}"
+    );
+    // Another state (another lineage) alone: no warning.
+    std::fs::write(
+        d.join("main.tf"),
+        format!(
+            "resource \"terraform_data\" \"a\" {{}}\n{}output \"v\" {{\n  value = \
+             data.terraform_remote_state.z.outputs.v\n}}\n",
+            read("z", "other.tfstate"),
+        ),
+    )
+    .unwrap();
+    let t = text(&ok(oxid(d, &["plan"])));
+    assert!(!t.contains("was imported from"), "{t}");
+}
+
+/// Inside a changed object, `id`, `name` and `tags` are shown even when unchanged, at any
+/// depth, as `tofu plan` 1.11.5 shows this update (its text, copied).
+#[test]
+fn plan_shows_unchanged_id_name_and_tags_inside_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("main.tf"),
+        "variable \"name\" {\n  default = \"qa\"\n}\nresource \"terraform_data\" \"o\" {\n  \
+         input = { id = \"i\", name = \"n\", tags = [\"a\"], tags_all = { a = \"b\" }, \
+         other = [1], x = var.name, m = { tags = \"t\", y = var.name, id = 3 } }\n}\n",
+    )
+    .unwrap();
+    ok(oxid(d, &["init"]));
+    ok(oxid(d, &["apply", "-auto-approve"]));
+    let plan = stdout(&ok(oxid(d, &["plan", "-var=name=qb"])));
+    let tofu = r#"      ~ input  = {
+            id       = "i"
+          ~ m        = {
+                id   = 3
+                tags = "t"
+              ~ y    = "qa" -> "qb"
+            }
+            name     = "n"
+            tags     = [
+                "a",
+            ]
+          ~ x        = "qa" -> "qb"
+            # (2 unchanged attributes hidden)
+        }
+"#;
+    assert!(plan.contains(tofu), "{plan}");
+}
+
+/// What each object depends on, as `tofu state pull` (`dependencies`) and `tofu show -json`
+/// (`depends_on`) 1.11.5 give it for this configuration: every resource and data source reached
+/// through references, locals, module inputs and outputs and `depends_on`, by configuration
+/// address, sorted. And `terraform_version` is the OpenTofu language version oxid follows.
+#[test]
+fn state_pull_and_show_json_give_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::create_dir(d.join("mod")).unwrap();
+    std::fs::write(
+        d.join("other.tfstate"),
+        r#"{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"o","outputs":{"v":{"value":"hi","type":"string"}},"resources":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("main.tf"),
+        r#"
+resource "terraform_data" "a" { input = "x" }
+resource "terraform_data" "b" { input = terraform_data.a.output }
+locals { l = terraform_data.b.output }
+resource "terraform_data" "c" { input = local.l }
+module "m" {
+  source = "./mod"
+  in     = terraform_data.c.output
+}
+resource "terraform_data" "d" { input = module.m.out }
+resource "terraform_data" "e" { depends_on = [module.m] }
+data "terraform_remote_state" "o" {
+  backend = "local"
+  config  = { path = "other.tfstate" }
+}
+resource "terraform_data" "f" { input = data.terraform_remote_state.o.outputs.v }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("mod/main.tf"),
+        "variable \"in\" {}\nresource \"terraform_data\" \"x\" { input = var.in }\n\
+         resource \"terraform_data\" \"free\" {}\noutput \"out\" { value = terraform_data.x.output }\n",
+    )
+    .unwrap();
+    ok(oxid(d, &["init"]));
+    ok(oxid(d, &["apply", "-auto-approve"]));
+    let want = serde_json::json!({
+        "terraform_data.a": null,
+        "terraform_data.b": ["terraform_data.a"],
+        "terraform_data.c": ["terraform_data.a", "terraform_data.b"],
+        "terraform_data.d": [
+            "module.m.terraform_data.x", "terraform_data.a", "terraform_data.b", "terraform_data.c"
+        ],
+        "terraform_data.e": [
+            "module.m.terraform_data.free", "module.m.terraform_data.x", "terraform_data.a",
+            "terraform_data.b", "terraform_data.c"
+        ],
+        "terraform_data.f": ["data.terraform_remote_state.o"],
+        "module.m.terraform_data.free": null,
+        "module.m.terraform_data.x": ["terraform_data.a", "terraform_data.b", "terraform_data.c"],
+    });
+    let state: serde_json::Value =
+        serde_json::from_slice(&ok(oxid(d, &["state", "pull"])).stdout).unwrap();
+    assert_eq!(state["terraform_version"], "1.11.5");
+    let mut pulled = serde_json::Map::new();
+    for r in state["resources"].as_array().unwrap() {
+        let base = format!(
+            "{}.{}",
+            r["type"].as_str().unwrap(),
+            r["name"].as_str().unwrap()
+        );
+        let address = match r["module"].as_str() {
+            Some(m) => format!("{m}.{base}"),
+            None => base,
+        };
+        pulled.insert(address, r["instances"][0]["dependencies"].clone());
+    }
+    assert_eq!(serde_json::Value::Object(pulled), want);
+    let shown: serde_json::Value =
+        serde_json::from_slice(&ok(oxid(d, &["show", "-json"])).stdout).unwrap();
+    let root = &shown["values"]["root_module"];
+    let mut objects = root["resources"].as_array().unwrap().clone();
+    objects.extend(
+        (root["child_modules"][0]["resources"].as_array())
+            .unwrap()
+            .clone(),
+    );
+    let mut depends_on = serde_json::Map::new();
+    for r in objects {
+        let address = r["address"].as_str().unwrap().to_string();
+        depends_on.insert(address, r.get("depends_on").cloned().unwrap_or_default());
+    }
+    assert_eq!(serde_json::Value::Object(depends_on), want);
 }

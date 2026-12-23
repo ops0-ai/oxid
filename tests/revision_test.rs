@@ -306,3 +306,193 @@ async fn test_a_coincidental_revert_and_a_merge_are_not_containment() {
         Verdict::Stale("not_contained")
     );
 }
+
+/// `git` with its author and committer dates at Unix second `at`.
+fn git_at(dir: &Path, at: i64, args: &[&str]) -> String {
+    let date = format!("@{at} +0000");
+    let o = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// All of `dir` committed at second `at`; the commit.
+fn commit_at(dir: &Path, at: i64, message: &str) -> String {
+    git(dir, &["add", "-A"]);
+    git_at(dir, at, &["commit", "-q", "-m", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A second well before now, so the runs' and commits' times are all given here.
+fn t0() -> i64 {
+    chrono::Utc::now().timestamp() - 100_000
+}
+
+/// The writer `w`'s revision as its run records it: checked out, detected, checked back out.
+async fn writer_at(p: &Path, w: &str, back: &str) -> Revision {
+    git(p, &["checkout", "-q", w]);
+    let r = detect(p, &[], &[], false).await.revision;
+    git(p, &["checkout", "-q", back]);
+    r
+}
+
+/// A squash of the writer's branch committed in the same second its run started, after the main
+/// line moved outside the configuration: contained when the writer's commit is here (it is not
+/// one of the writer's ancestors, so it came after); without it the second cannot be ordered.
+#[tokio::test]
+async fn test_same_second_squash_after_main_moved() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    git(p, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(p.join("feat.tf"), "resource \"terraform_data\" \"f\" {}\n").unwrap();
+    let w = commit_at(p, t + 10, "feat");
+    git(p, &["checkout", "-q", "main"]);
+    std::fs::create_dir(p.join("docs")).unwrap();
+    std::fs::write(p.join("docs/notes"), "moved\n").unwrap();
+    commit_at(p, t + 15, "docs");
+    let written = t + 20; // the writer's run started
+    git(p, &["merge", "-q", "--squash", "feat"]);
+    git_at(p, written, &["commit", "-q", "-m", "squash"]);
+    // The main line changes its configuration after: only the squash can match the writer.
+    std::fs::write(p.join("later.tf"), "resource \"terraform_data\" \"l\" {}\n").unwrap();
+    commit_at(p, t + 30, "later");
+    let wr = writer_at(p, &w, "main").await;
+    let current = detect(p, &[], &[], false).await;
+    let mut c = Checker::new(&current);
+    let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+    assert_eq!(
+        c.contains_hashed(&w, tree, Some(written), hash).await,
+        Verdict::Contained
+    );
+    // One second later is not the same second: contained before this fix too.
+    assert_eq!(
+        c.contains_hashed(&w, tree, Some(written - 1), hash).await,
+        Verdict::Contained
+    );
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        c.contains_hashed(absent, tree, Some(written), hash).await,
+        Verdict::Stale("not_contained")
+    );
+}
+
+/// A writer that returned the configuration files to an older commit's in the same second its
+/// run started (and that commit too): still refused, the files being an old state that came back.
+#[tokio::test]
+async fn test_same_second_revert_refused() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    let old = git(p, &["rev-parse", "HEAD"]);
+    std::fs::write(p.join("main.tf"), "resource \"terraform_data\" \"b\" {}\n").unwrap();
+    let changed = commit_at(p, t, "b");
+    // The writer sets main.tf back to the old commit's, with a file outside the configuration
+    // (so its tree is no ancestor's), all in the second its run starts.
+    git(p, &["checkout", "-q", "-b", "w"]);
+    git(p, &["checkout", "-q", &old, "--", "main.tf"]);
+    std::fs::create_dir(p.join("docs")).unwrap();
+    std::fs::write(p.join("docs/notes"), "w\n").unwrap();
+    let w = commit_at(p, t, "back to a");
+    git(p, &["checkout", "-q", "main"]);
+    std::fs::write(p.join("other.txt"), "later\n").unwrap();
+    commit_at(p, t + 5, "outside the configuration");
+    let wr = writer_at(p, &w, "main").await;
+    let current = detect(p, &[], &[], false).await;
+    assert_ne!(current.revision.config_hash, wr.config_hash);
+    assert_eq!(
+        git(p, &["rev-parse", "HEAD~1"]),
+        changed,
+        "main is at the change w reverted"
+    );
+    let mut c = Checker::new(&current);
+    let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+    assert_eq!(
+        c.contains_hashed(&w, tree, Some(t), hash).await,
+        Verdict::Stale("not_contained")
+    );
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        c.contains_hashed(absent, tree, Some(t), hash).await,
+        Verdict::Stale("not_contained")
+    );
+}
+
+/// Atlantis's merge checkout: the writer is its local merge of the pull request's branch (never
+/// pushed, so absent here), then the forge merges the branch with a merge commit. The main
+/// line then holds the writer's tree twice, at the branch head (before the run) and at the
+/// forge's merge (after), with nothing else in between: contained. Also when the main line
+/// moved outside the configuration before the forge's merge (matched by the files' hash).
+#[tokio::test]
+async fn test_atlantis_merge_checkout() {
+    for moved in [false, true] {
+        let d = repo();
+        let p = d.path();
+        let t = t0();
+        git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+        git(p, &["checkout", "-q", "-b", "pr"]);
+        std::fs::write(p.join("pr.tf"), "resource \"terraform_data\" \"p\" {}\n").unwrap();
+        let head = commit_at(p, t + 10, "pr");
+        // Atlantis's merge of pr into main (main has not moved: its tree is pr's).
+        git(p, &["checkout", "-q", "main"]);
+        git_at(
+            p,
+            t + 20,
+            &["merge", "-q", "--no-ff", "-m", "atlantis-merge", "pr"],
+        );
+        let atlantis = git(p, &["rev-parse", "HEAD"]);
+        let wr = detect(p, &[], &[], false).await.revision;
+        assert_eq!(
+            wr.tree.as_deref().unwrap(),
+            git(p, &["rev-parse", &format!("{head}^{{tree}}")])
+        );
+        git(p, &["reset", "-q", "--hard", "HEAD~1"]);
+        let written = t + 21; // its run
+        if moved {
+            std::fs::create_dir(p.join("docs")).unwrap();
+            std::fs::write(p.join("docs/notes"), "moved\n").unwrap();
+            commit_at(p, t + 22, "docs");
+        }
+        git_at(
+            p,
+            t + 24,
+            &["merge", "-q", "--no-ff", "-m", "forge merge", "pr"],
+        );
+        // The main line changes its configuration after: only the history can match the writer.
+        std::fs::write(p.join("later.tf"), "resource \"terraform_data\" \"l\" {}\n").unwrap();
+        commit_at(p, t + 30, "later");
+        // The local merge commit is gone (Atlantis never pushes it).
+        git(p, &["reflog", "expire", "--expire=now", "--all"]);
+        git(p, &["gc", "-q", "--prune=now"]);
+        assert!(Command::new("git")
+            .current_dir(p)
+            .args(["cat-file", "-e", &format!("{atlantis}^{{commit}}")])
+            .status()
+            .map(|s| !s.success())
+            .unwrap());
+        let current = detect(p, &[], &[], false).await;
+        let mut c = Checker::new(&current);
+        let (tree, hash) = (wr.tree.as_deref(), wr.config_hash.as_deref());
+        assert_eq!(
+            c.contains_hashed(&atlantis, tree, Some(written), hash)
+                .await,
+            Verdict::Contained,
+            "moved: {moved}"
+        );
+    }
+}

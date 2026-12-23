@@ -1124,6 +1124,13 @@ fn diff_as(old: &serde_json::Value, new: &serde_json::Value, depth: usize, maps:
             let mut lines = Vec::new();
             for k in &keys {
                 match (o.get(*k), n.get(*k)) {
+                    // An object's `id`, `name` and `tags` are shown unchanged, at any depth
+                    // (OpenTofu 1.11.5); a map's elements are not.
+                    // shortcut: nested blocks come here as maps, so theirs stay hidden; tell
+                    // blocks from maps (`change.blocks`) to show them as OpenTofu does.
+                    (Some(a), Some(b)) if a == b && important(k) && !maps => {
+                        lines.push((' ', key(k), render(a, ' ', depth + 1)))
+                    }
                     (Some(a), Some(b)) if a == b => {}
                     (Some(a), Some(b)) => lines.push(('~', key(k), diff(a, b, depth + 1))),
                     (None, Some(b)) => lines.push(('+', key(k), render(b, '+', depth + 1))),
@@ -1377,6 +1384,7 @@ pub fn resource_object(
         values: values
             .map(|v| omit_unknowns(&plain(v)))
             .filter(|v| v.as_object().is_none_or(|m| !m.is_empty())),
+        depends_on: Vec::new(),
     }
 }
 
