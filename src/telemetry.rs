@@ -763,10 +763,12 @@ mod otel {
                 .body(body)
                 .send()
                 .map_err(|e| {
-                    if e.is_timeout() {
-                        "timeout"
-                    } else if e.is_connect() {
+                    // A connect that times out (Windows retries a refused SYN for a while)
+                    // is a connect failure.
+                    if e.is_connect() {
                         "connect"
+                    } else if e.is_timeout() {
+                        "timeout"
                     } else {
                         "invalid response"
                     }
