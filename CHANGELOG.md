@@ -98,6 +98,11 @@
   and keys are masked as run secrets and never written to state. Invalid provisioner and
   `connection` arguments are refused when the configuration loads, as OpenTofu validates them. WinRM connections stay refused at plan (no
   maintained pure-Rust WinRM client), and `proxy_host` is refused at apply.
+  refuses them. One whose configuration is not known yet, or whose dependencies have changes
+  pending, is opened at apply only. A root provider configuration may read one (opened before
+  that provider is configured, in dependency order, a cycle refused; opened again with the
+  provider configured again for the apply; closed when the providers stop or on Ctrl-C). They
+  were refused when a plan expanded one to instances.
 
 ## v0.11.0 (2026-12-23)
 

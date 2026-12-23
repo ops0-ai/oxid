@@ -26,7 +26,12 @@ pub struct EphemeralHandles {
     open: Mutex<Vec<Handle>>,
     /// The results of the open instances, by address.
     values: DashMap<String, Value>,
+    /// See [`EphemeralHandles::set_planned`].
+    planned: std::sync::atomic::AtomicBool,
 }
+
+/// How long a close may take, as OpenTofu waits.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct Handle {
     address: String,
@@ -34,6 +39,8 @@ struct Handle {
     type_name: String,
     private: Arc<Mutex<Option<Vec<u8>>>>,
     renew: Option<tokio::task::JoinHandle<()>>,
+    /// Held while a renew is in flight.
+    renewing: Arc<tokio::sync::Mutex<()>>,
     /// Why a renew failed, reported when the handle closes.
     renew_failed: Arc<Mutex<Option<String>>>,
     /// Read by a provider's configuration: open until the providers stop.
@@ -159,22 +166,33 @@ impl EphemeralHandles {
         let typed =
             super::eval::typed_state(&opened.result, Some(&ty), marks.iter().map(String::as_str))
                 .mark(Marks::EPHEMERAL);
-        super::eval::note_marked(&typed);
-        // What the provider made (not what the configuration gave it) no state may hold.
-        let (mut made, mut given) = (Vec::new(), Vec::new());
-        super::eval::value_string_leaves(&typed, &mut made);
+        // Marks keep every part out of state, plans and outputs (as OpenTofu relies on). The
+        // secrets among them (sensitive or write-only attributes the provider made, not what
+        // the configuration gave it) are also masked in logs and scanned for as a backstop:
+        // an id, a name or an ARN is not, as such a string may well be in some state too.
+        let mut secret = Vec::new();
+        if let Value::Object(attrs) = typed.unmarked() {
+            for name in marks.iter().chain(&write_only_names(block)) {
+                if let Some(v) = attrs.get(name) {
+                    super::eval::value_string_leaves(v, &mut secret);
+                }
+            }
+        }
+        let mut given = Vec::new();
         super::eval::value_string_leaves(&configured, &mut given);
-        let given: HashSet<String> = given.into_iter().collect();
-        made.retain(|s| !given.contains(s));
-        super::journal::scan_also(&made);
+        secret.retain(|s| !given.contains(s));
+        super::eval::note_run_ephemerals(&secret);
+        super::journal::scan_also(&secret);
 
         let private = Arc::new(Mutex::new(opened.private));
         let renew_failed = Arc::new(Mutex::new(None));
+        let renewing = Arc::new(tokio::sync::Mutex::new(()));
         let renew = opened.renew_at.map(|at| {
-            let (pm, private, failed) = (
+            let (pm, private, failed, renewing) = (
                 Arc::clone(pm),
                 Arc::clone(&private),
                 Arc::clone(&renew_failed),
+                Arc::clone(&renewing),
             );
             let (address, source, type_name) = (
                 address.to_string(),
@@ -186,14 +204,14 @@ impl EphemeralHandles {
                 loop {
                     let wait = at.duration_since(SystemTime::now()).unwrap_or_default();
                     tokio::time::sleep(wait).await;
+                    // Held for the call: a close waits for a renew in flight.
+                    let _renewing = renewing.lock().await;
                     println!("{address}: {}", "Renewing...".cyan());
                     let current = lock(&private).clone();
                     match pm.renew_ephemeral(&source, &type_name, current).await {
                         Ok((next, new_private)) => {
                             println!("{address}: {}", "Renew complete".green());
-                            if new_private.is_some() {
-                                *lock(&private) = new_private;
-                            }
+                            *lock(&private) = new_private;
                             match next {
                                 Some(next) => at = next,
                                 None => return,
@@ -215,6 +233,7 @@ impl EphemeralHandles {
             type_name: type_name.to_string(),
             private,
             renew,
+            renewing,
             renew_failed,
             held,
         });
@@ -222,63 +241,123 @@ impl EphemeralHandles {
         Ok(typed)
     }
 
-    /// Close what the plan or apply walk opened, last opened first (what a provider's
-    /// configuration read stays open). The first failure (of a renew or a close) is returned.
-    pub async fn close_walk(&self, pm: &ProviderManager) -> Result<()> {
-        self.close(pm, false).await
+    /// Close what the plan or apply walk opened (what a provider's configuration read stays
+    /// open). The first failure (of a renew or a close), with the instance's address.
+    pub async fn close_walk(&self, pm: &ProviderManager) -> Option<(String, anyhow::Error)> {
+        self.close(pm, false).await.into_iter().next()
     }
 
     /// Close everything still open, before the providers stop.
     pub async fn close_all(&self, pm: &ProviderManager) -> Result<()> {
-        self.close(pm, true).await
+        match self.close(pm, true).await.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    async fn close(&self, pm: &ProviderManager, all: bool) -> Result<()> {
-        let closing: Vec<Handle> = {
-            let mut open = lock(&self.open);
-            let (closing, kept) = std::mem::take(&mut *open)
-                .into_iter()
-                .partition(|h| all || !h.held);
-            *open = kept;
-            closing
-        };
-        let mut first: Option<anyhow::Error> = None;
-        for h in closing.into_iter().rev() {
-            self.values.remove(&h.address);
-            if let Some(task) = h.renew {
-                // Debug builds: the renew the fault asked for is waited for.
-                if super::test_fault("ephemeral-renew", &h.address) {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
-                } else {
-                    task.abort();
+    /// Whether anything is open (what [`Self::close_all`] would close).
+    pub fn any_open(&self) -> bool {
+        !lock(&self.open).is_empty()
+    }
+
+    /// Mark that a plan opened what provider configurations read: an apply in this process
+    /// opens it again (see [`Self::take_planned`]).
+    pub fn set_planned(&self) {
+        self.planned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a plan opened instances since the last call.
+    pub fn take_planned(&self) -> bool {
+        self.planned
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Close the instances (all, or those not `held`) in parallel, each within OpenTofu's 10
+    /// seconds, after any renew in flight. A handle leaves the list only once its close is
+    /// done, so a close cut short (a dropped future) leaves it for the next one.
+    async fn close(&self, pm: &ProviderManager, all: bool) -> Vec<(String, anyhow::Error)> {
+        type Closing = (
+            String,
+            String,
+            String,
+            Arc<Mutex<Option<Vec<u8>>>>,
+            Option<tokio::task::JoinHandle<()>>,
+            Arc<tokio::sync::Mutex<()>>,
+            Arc<Mutex<Option<String>>>,
+        );
+        let closing: Vec<Closing> = (lock(&self.open).iter_mut())
+            .filter(|h| all || !h.held)
+            .map(|h| {
+                (
+                    h.address.clone(),
+                    h.source.clone(),
+                    h.type_name.clone(),
+                    Arc::clone(&h.private),
+                    h.renew.take(),
+                    Arc::clone(&h.renewing),
+                    Arc::clone(&h.renew_failed),
+                )
+            })
+            .collect();
+        let close_one =
+            |(address, source, type_name, private, renew, renewing, failed): Closing| async move {
+                if let Some(task) = renew {
+                    // Debug builds: the renew the fault asked for is waited for.
+                    if super::test_fault("ephemeral-renew", &address) {
+                        let _ = tokio::time::timeout(CLOSE_TIMEOUT, task).await;
+                    } else {
+                        let _in_flight = renewing.lock().await;
+                        task.abort();
+                    }
                 }
-            }
-            let failed = lock(&h.renew_failed).take();
-            println!("{}: {}", h.address, "Closing...".cyan());
-            let start = Instant::now();
-            let private = lock(&h.private).clone();
-            let closed = pm.close_ephemeral(&h.source, &h.type_name, private).await;
-            let error = match closed {
-                Ok(()) => {
-                    println!(
-                        "{}: {} after {}s",
-                        h.address,
-                        "Close complete".green(),
-                        start.elapsed().as_secs()
-                    );
-                    failed.map(|f| anyhow::anyhow!(f))
-                }
-                Err(e) => Some(e.context(format!(
-                    "{}: closing the ephemeral resource failed",
-                    h.address
-                ))),
+                println!("{address}: {}", "Closing...".cyan());
+                let start = Instant::now();
+                let private = lock(&private).clone();
+                let closed = tokio::time::timeout(
+                    CLOSE_TIMEOUT,
+                    pm.close_ephemeral(&source, &type_name, private),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the provider did not answer in time")));
+                let error = match closed {
+                    Ok(()) => {
+                        let after = start.elapsed().as_secs();
+                        println!("{address}: {} after {after}s", "Close complete".green());
+                        lock(&failed).take().map(|f| anyhow::anyhow!(f))
+                    }
+                    Err(e) => {
+                        Some(e.context(format!("{address}: closing the ephemeral resource failed")))
+                    }
+                };
+                (address, error)
             };
-            if let Some(e) = error {
+        let done = futures::future::join_all(closing.into_iter().map(close_one)).await;
+        let closed: HashSet<&str> = done.iter().map(|(a, _)| a.as_str()).collect();
+        lock(&self.open).retain(|h| !closed.contains(h.address.as_str()));
+        for a in &closed {
+            self.values.remove(*a);
+        }
+        let mut errors = Vec::new();
+        for (address, e) in done {
+            if let Some(e) = e {
                 tracing::warn!("{e:#}");
-                first.get_or_insert(e);
+                errors.push((address, e));
             }
         }
-        first.map_or(Ok(()), Err)
+        errors
+    }
+
+    /// Close everything still open now, from synchronous code (a `Drop`): on a multi-threaded
+    /// runtime only, which every command runs on.
+    pub fn close_all_blocking(&self, pm: &ProviderManager) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if !self.any_open() || rt.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return;
+        }
+        let _ = tokio::task::block_in_place(|| rt.block_on(self.close_all(pm)));
     }
 
     /// Open the root module's ephemeral instances the configurations of `providers` read (and
@@ -320,9 +399,23 @@ impl EphemeralHandles {
                     Some(k) => format!("{base}{}", resource_graph::key_text(k)),
                     None => base.clone(),
                 };
-                let at = ctx.clone().with_node_instance(e, false, key.as_ref());
+                let at = (ctx.clone()).with_node_instance(e, "ephemeral.", key.as_ref());
+                // `provider = aws.by[each.key]`: the instance this one selects.
+                let own_key = (e.provider_ref.as_deref())
+                    .and_then(|p| resource_graph::split_provider_key(p).1);
+                let source = match own_key {
+                    Some(k) => resource_graph::keyed_instance(&source, k, &at)
+                        .with_context(|| address.clone())?,
+                    None => source.clone(),
+                };
                 let ids = (address.as_str(), source.as_str(), e.resource_type.as_str());
                 let v = self.open(pm, ids, e, &at, false, true).await?;
+                anyhow::ensure!(
+                    v.is_wholly_known(),
+                    "{address}: a provider's configuration reads it, so oxid opens it before any \
+                     resource is planned, but its configuration is not known then (it reads a \
+                     managed resource or a data source); give it values known before planning"
+                );
                 states.insert(address, v);
             }
         }
@@ -363,4 +456,82 @@ pub fn reads_ephemeral(
     provider: &crate::config::types::ProviderConfig,
 ) -> bool {
     !resource_graph::ephemeral_references(ws, provider.config.values()).is_empty()
+}
+
+/// The names of the write-only attributes of the schema block `block`.
+fn write_only_names(block: Option<&serde_json::Value>) -> Vec<String> {
+    let attrs = block
+        .and_then(|b| b.get("attributes"))
+        .and_then(|a| a.as_array());
+    (attrs.into_iter().flatten())
+        .filter(|a| a.get("write_only").and_then(|w| w.as_bool()) == Some(true))
+        .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(String::from))
+        .collect()
+}
+
+/// The provider instances (as resources name them) whose ephemeral resources the configuration
+/// of `provider` reads, directly or through other ephemeral resources.
+pub fn providers_read(
+    ws: &WorkspaceConfig,
+    provider: &crate::config::types::ProviderConfig,
+) -> Vec<String> {
+    let (mut ordered, mut visiting) = (Vec::new(), HashSet::new());
+    for base in resource_graph::ephemeral_references(ws, provider.config.values()) {
+        order(ws, &base, &mut visiting, &mut ordered);
+    }
+    let provider_map = super::engine::build_provider_map(ws);
+    // shortcut: unkeyed (a `for_each` provider's block), so ordering a provider behind an
+    // ephemeral read through a keyed instance can refuse as a cycle; key it per instance if seen.
+    (ordered.into_iter())
+        .map(|e| resource_graph::resolve_provider_source(e, &provider_map))
+        .collect()
+}
+
+/// On Ctrl-C or SIGTERM before a run holds its locks (a plan, the apply prompt; a run that
+/// holds them stops through its own handling, then closes), close what is open, stop the
+/// providers and exit 130, as OpenTofu closes ephemeral resources when interrupted. A second
+/// interrupt exits at once.
+pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManager>) {
+    #[cfg(unix)]
+    {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut int), Ok(mut term)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return;
+        };
+        rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = int.recv() => {}
+                    _ = term.recv() => {}
+                }
+                if crate::stdout::is_run_started() {
+                    continue;
+                }
+                let closing = async {
+                    if handles.any_open() {
+                        eprintln!("\nInterrupt received: closing the ephemeral resources open.");
+                        let _ = handles.close_all(&pm).await;
+                    }
+                    let _ = pm.stop_all().await;
+                };
+                tokio::select! {
+                    _ = closing => {}
+                    _ = int.recv() => {}
+                    _ = term.recv() => {}
+                }
+                // shortcut: telemetry (the binary's) is not flushed on this exit; route it
+                // through `telemetry::exit` if interrupted plans must export their spans.
+                #[allow(clippy::disallowed_methods)]
+                std::process::exit(130);
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = (handles, pm);
 }

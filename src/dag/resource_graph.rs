@@ -1875,6 +1875,34 @@ pub fn data_waits(graph: &ResourceGraph) -> HashMap<NodeIndex, Arc<Vec<NodeIndex
     out
 }
 
+/// The managed resource instances each ephemeral instance depends on directly (by reference or
+/// `depends_on`; a fan-out barrier stands for its instances): a change pending to one of them
+/// defers its opening to apply, as OpenTofu's `depsPending`.
+pub fn ephemeral_waits(graph: &ResourceGraph) -> HashMap<NodeIndex, Arc<Vec<NodeIndex>>> {
+    let mut out = HashMap::new();
+    for e in graph.node_indices() {
+        if !matches!(graph[e], DagNode::Ephemeral { .. }) {
+            continue;
+        }
+        let mut deps = Vec::new();
+        for s in graph.neighbors_directed(e, petgraph::Direction::Incoming) {
+            match &graph[s] {
+                DagNode::Barrier { .. } => deps.extend(
+                    graph
+                        .neighbors_directed(s, petgraph::Direction::Incoming)
+                        .filter(|&i| matches!(graph[i], DagNode::Resource { .. })),
+                ),
+                DagNode::Resource { .. } => deps.push(s),
+                _ => {}
+            }
+        }
+        if !deps.is_empty() {
+            out.insert(e, Arc::new(deps));
+        }
+    }
+    out
+}
+
 /// The resources and data sources of a graph by class (as configured: module path without
 /// keys, mode, type, name), and what [`data_waits`] computed so far, shared.
 struct WaitsIndex<'g> {

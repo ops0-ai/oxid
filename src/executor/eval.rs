@@ -768,19 +768,19 @@ impl EvalContext {
     /// The whole `for_each` is evaluated once per resource and scope (see
     /// [`EvalScope::for_each_values`]).
     pub fn with_instance(self, resource: &ResourceConfig, index: Option<&ResourceIndex>) -> Self {
-        self.with_node_instance(resource, false, index)
+        self.with_node_instance(resource, "", index)
     }
 
-    /// [`Self::with_instance`] for a resource (`data`: a data source).
+    /// [`Self::with_instance`] for a resource of the address mode `mode` (`""`, `"data."` or
+    /// `"ephemeral."`).
     pub fn with_node_instance(
         self,
         resource: &ResourceConfig,
-        data: bool,
+        mode: &str,
         index: Option<&ResourceIndex>,
     ) -> Self {
         let fresh = match (index, &resource.for_each) {
             (Some(ResourceIndex::ForEach(k, v)), Some(e)) if !v.is_wholly_known() => {
-                let mode = if data { "data." } else { "" };
                 let base = format!("{mode}{}.{}", resource.resource_type, resource.name);
                 let cached = lock_map(&self.scope.for_each_values).get(&base).cloned();
                 let all = cached.or_else(|| {

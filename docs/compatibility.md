@@ -106,15 +106,18 @@ read only), state import from `gcs`, `http`, `pg`, `azurerm` (from 0.11.1) and a
 state with a `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key ([encryption at rest](encryption.md)).
 
 From 0.11.1, `ephemeral` resource blocks work, as in OpenTofu 1.11: with `count`, `for_each`,
-`enabled`, `depends_on`, `provider` and conditions. Plan opens every instance and apply opens
-them again (a saved plan's apply too), each closed when the run ends, also after an error or
-Ctrl-C, and renewed when the provider asks. Their results are ephemeral: allowed in provider
-configuration, other ephemeral resources, write-only attributes, locals, ephemeral outputs and
-`local-exec`, and refused elsewhere with OpenTofu's error. A provider configuration in the root
-module may read one; it is opened before that provider is configured and kept open until the
-providers stop. A destroy and a `-refresh-only` plan open only what provider configuration
-reads. Not yet: the JSON UI's open and close messages, and child module provider
-configurations that read an ephemeral resource.
+`enabled`, `depends_on`, `provider` and conditions. Plan opens every instance (one whose
+configuration is not known yet, or whose dependencies have changes pending, is unknown until
+apply) and apply opens them again (a saved plan's apply too), each closed when the run ends,
+also after an error or Ctrl-C, and renewed when the provider asks. Their results are
+ephemeral: allowed in provider configuration, other ephemeral resources, write-only
+attributes, locals, ephemeral outputs and `local-exec`, and refused elsewhere with OpenTofu's
+error. A provider configuration in the root module may read one: it is opened before that
+provider is configured (from variables, locals and other ephemeral resources, not from
+managed resources or data sources), kept open until the providers stop, and opened again,
+with the provider configured again, for the apply. A destroy opens only what provider
+configuration reads. Not yet: the JSON UI's open and close messages, and child module
+provider configurations that read an ephemeral resource.
 
 Azure (`azurerm`, `azapi`) has not been tested live. The `azurerm` backend reader is tested
 against the Azurite storage emulator and local stand-ins for Azure AD.

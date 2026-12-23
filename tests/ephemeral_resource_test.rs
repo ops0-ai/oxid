@@ -205,8 +205,8 @@ fn refused_where_opentofu_refuses() {
 }
 
 /// A provider configured from an ephemeral value (tls's proxy password): the instance is
-/// opened before the provider is configured and stays open until the providers stop (the one
-/// open instance serves the plan and apply walks too); its value is stored nowhere.
+/// opened before the provider is configured and stays open until the providers stop, opened
+/// again for the apply (the one open instance serves each walk too); stored nowhere.
 fn provider_configuration(db: &Db) {
     let config = format!(
         r#"{PROVIDERS}
@@ -235,12 +235,12 @@ resource "terraform_data" "w" {{
     let p = Project::new(db, &config);
     let t = p.apply();
     assert!(t.contains("Apply complete! Resources: 2 added"), "{t}");
-    // Opened once for the run, closed at its end.
-    assert_eq!(
-        t.matches("ephemeral.random_password.p: Opening...").count(),
-        1,
-        "{t}"
-    );
+    // Opened for the plan and again for the apply (the provider configured again, as
+    // OpenTofu does), each closed.
+    for line in ["Opening...", "Close complete"] {
+        let line = format!("ephemeral.random_password.p: {line}");
+        assert_eq!(t.matches(&line).count(), 2, "{t}");
+    }
     opened_and_closed(&t, "ephemeral.random_password.p");
     let state = p.query("SELECT attributes_json FROM resources").concat();
     absent("the state", state.as_bytes(), &secrets(&p));
@@ -304,4 +304,201 @@ fn renewed_at_renew_at() {
     );
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("renewing the ephemeral resource failed"), "{t}");
+}
+
+/// An ephemeral result's strings that are no secret (a public key, as an id or an ARN would
+/// be) may be in state: here the apply's public key reaches `b` through a file. Only the
+/// sensitive and write-only parts are scanned for; `plan -out` and its apply succeed.
+fn non_secret_strings_may_be_stored(db: &Db) {
+    let config = format!(
+        r#"{PROVIDERS}
+ephemeral "tls_private_key" "k" {{
+  algorithm = "ED25519"
+}}
+resource "terraform_data" "a" {{
+  provisioner "local-exec" {{
+    command     = "printf '%s' \"$PUB\" > pub.txt"
+    environment = {{ PUB = ephemeral.tls_private_key.k.public_key_openssh }}
+  }}
+}}
+resource "terraform_data" "b" {{
+  input = terraform_data.a.id != "" ? file("${{path.module}}/pub.txt") : ""
+}}
+"#
+    );
+    let p = Project::new(db, &config);
+    ok(p.run(&["plan", "-out", "p.bin"]));
+    let t = ok(p.run(&["apply", "p.bin"]));
+    assert!(t.contains("Apply complete! Resources: 2 added"), "{t}");
+    let key = std::fs::read_to_string(p.path().join("pub.txt")).unwrap();
+    assert!(key.starts_with("ssh-ed25519 "), "{key}");
+    // Stored (a dynamic value, with its type).
+    let stored = p.attr("terraform_data.b", "input").to_string();
+    assert!(stored.contains(key.trim_end()), "{stored}");
+}
+both!(
+    non_secret_strings_may_be_stored,
+    non_secret_strings_may_be_stored_sqlite,
+    non_secret_strings_may_be_stored_postgres
+);
+
+const HELD: &str = r#"
+ephemeral "random_password" "p" {
+  length  = 24
+  special = false
+}
+provider "tls" {
+  proxy {
+    url      = "http://proxy.invalid:3128"
+    password = ephemeral.random_password.p.result
+  }
+}
+"#;
+
+/// What a provider configuration read is closed when the plan fails too (no `shutdown` on
+/// that path: the engine closes it when dropped).
+#[test]
+fn held_instances_closed_when_the_plan_fails() {
+    let config = format!(
+        r#"{PROVIDERS}{HELD}
+resource "terraform_data" "x" {{
+  lifecycle {{
+    precondition {{
+      condition     = false
+      error_message = "stop here"
+    }}
+  }}
+}}
+"#
+    );
+    let p = Project::new(&Db::Sqlite, &config);
+    for args in [&["plan"][..], &["apply", "-auto-approve"]] {
+        let o = p.run(args);
+        let t = text(&o);
+        assert!(!o.status.success(), "{t}");
+        assert!(t.contains("stop here"), "{t}");
+        opened_and_closed(&t, "ephemeral.random_password.p");
+    }
+}
+
+/// Ctrl-C at the apply prompt (before the run holds its locks) closes what is open, here what
+/// the provider configuration read, and exits 130.
+#[test]
+fn interrupt_at_the_prompt_closes() {
+    use std::io::Read;
+    let config = format!("{PROVIDERS}{HELD}\nresource \"terraform_data\" \"x\" {{}}\n");
+    let p = Project::new(&Db::Sqlite, &config);
+    let mut child = (p.cmd(&["apply"]))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let reader = {
+        let seen = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        })
+    };
+    let start = std::time::Instant::now();
+    while !seen.lock().unwrap().contains("Enter a value:") {
+        assert!(start.elapsed().as_secs() < 120, "{}", seen.lock().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // SAFETY: kill(2) on our own child.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let t = seen.lock().unwrap().clone();
+    assert_eq!(status.code(), Some(130), "{t}");
+    // Opened again for this run's provider configuration, closed by the interrupt.
+    assert!(
+        t.contains("ephemeral.random_password.p: Close complete"),
+        "{t}"
+    );
+}
+
+/// Provider configurations that read ephemeral resources: a provider reading one of its own
+/// is a cycle; one whose ephemeral resource reads a managed resource is refused clearly (it
+/// would configure the provider with an unknown value).
+#[test]
+fn provider_configuration_refusals() {
+    let cases = [
+        (
+            r#"ephemeral "tls_private_key" "k" {
+  algorithm = "ED25519"
+}
+provider "tls" {
+  proxy {
+    url      = "http://proxy.invalid:3128"
+    password = ephemeral.tls_private_key.k.private_key_openssh
+  }
+}"#,
+            "Cycle: provider[\"tls\"]",
+        ),
+        (
+            r#"resource "terraform_data" "t" {
+  input = "x"
+}
+ephemeral "random_password" "p" {
+  length  = 24
+  special = terraform_data.t.output == "x"
+}
+provider "tls" {
+  proxy {
+    url      = "http://proxy.invalid:3128"
+    password = ephemeral.random_password.p.result
+  }
+}"#,
+            "ephemeral.random_password.p: a provider's configuration reads it",
+        ),
+    ];
+    for (extra, error) in cases {
+        let p = Project::new(&Db::Sqlite, &format!("{PROVIDERS}\n{extra}\n"));
+        let o = p.run(&["plan"]);
+        let t = text(&o);
+        assert!(!o.status.success(), "{t}");
+        assert!(t.contains(error), "no `{error}` in:\n{t}");
+    }
+}
+
+/// As OpenTofu: an ephemeral resource whose dependency has a change pending is not opened
+/// during plan (it is unknown), only during apply.
+#[test]
+fn deferred_while_a_dependency_changes() {
+    let config = format!(
+        r#"{PROVIDERS}
+resource "terraform_data" "t" {{
+  input = "x"
+}}
+ephemeral "random_password" "p" {{
+  length     = 16
+  depends_on = [terraform_data.t]
+}}
+"#
+    );
+    let p = Project::new(&Db::Sqlite, &config);
+    let (t, code) = p.plan_code(&[]);
+    assert_eq!(code, 2, "{t}");
+    assert!(
+        !t.contains("ephemeral.random_password.p: Opening..."),
+        "{t}"
+    );
+    let t = p.apply();
+    // Once: during apply only.
+    let opened = t.matches("ephemeral.random_password.p: Opening...").count();
+    assert_eq!(opened, 1, "{t}");
+    // Nothing pending now: opened during plan.
+    let (t, code) = p.plan_code(&[]);
+    assert_eq!(code, 0, "{t}");
+    opened_and_closed(&t, "ephemeral.random_password.p");
 }
