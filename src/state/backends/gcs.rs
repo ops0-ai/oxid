@@ -79,3 +79,61 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
         notes: Vec::new(),
     })
 }
+
+/// The Terraform workspaces other than `default` with state in this bucket: the
+/// `<prefix>/<workspace>.tfstate` objects.
+pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
+    let Some(bucket) = text(settings, "bucket") else {
+        return Ok(Vec::new());
+    };
+    let prefix = text(settings, "prefix").unwrap_or("").trim_matches('/');
+    let prefix = match prefix.is_empty() {
+        true => String::new(),
+        false => format!("{prefix}/"),
+    };
+    let base = text(settings, "storage_custom_endpoint")
+        .unwrap_or("https://storage.googleapis.com/storage/v1/")
+        .trim_end_matches('/')
+        .to_string();
+    let mut url = reqwest::Url::parse(&format!("{base}/b/"))
+        .context("backend \"gcs\": `storage_custom_endpoint` is not a URL")?;
+    if url.scheme() != "https" && !super::test_plain_http() {
+        bail!("backend \"gcs\": `storage_custom_endpoint` must be an https URL");
+    }
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("backend \"gcs\": bad endpoint"))?
+        .pop_if_empty()
+        .extend([bucket, "o"]);
+    url.query_pairs_mut()
+        .append_pair("prefix", &prefix)
+        .append_pair("fields", "items(name),nextPageToken");
+    let token = crate::cloud_auth::gcp::access_token(settings, &[READ_SCOPE]).await?;
+    let client = super::client(false)?;
+    let (mut out, mut page) = (Vec::new(), None::<String>);
+    loop {
+        let mut u = url.clone();
+        if let Some(t) = &page {
+            u.query_pairs_mut().append_pair("pageToken", t);
+        }
+        let resp: serde_json::Value = client
+            .get(u)
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        for item in resp["items"].as_array().into_iter().flatten() {
+            let name = item["name"].as_str().and_then(|n| n.strip_prefix(&prefix));
+            if let Some(ws) = name.and_then(|n| n.strip_suffix(".tfstate")) {
+                if ws != "default" && !ws.contains('/') {
+                    out.push(ws.to_string());
+                }
+            }
+        }
+        match resp["nextPageToken"].as_str() {
+            Some(t) => page = Some(t.to_string()),
+            None => return Ok(out),
+        }
+    }
+}

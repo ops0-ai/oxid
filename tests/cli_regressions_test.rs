@@ -1431,7 +1431,9 @@ resource "random_password" "p" {{ length = 16 }}
     }
     std::fs::write(&file, serde_json::to_string(&state).unwrap()).unwrap();
     ok(oxid(dir.path(), &["workspace", "new", "b"]));
-    ok(oxid(dir.path(), &["import", "tfstate", "tf15.tfstate"]));
+    // A copy of default's objects, on purpose.
+    let args = ["import", "tfstate", "-allow-shared-objects", "tf15.tfstate"];
+    ok(oxid(dir.path(), &args));
     let shown = ok(oxid(dir.path(), &["state", "show", "random_password.p"]));
     assert!(!shown.contains(&password), "{shown}");
     let history = ok(oxid(dir.path(), &["history", "random_password.p"]));
@@ -7060,7 +7062,8 @@ fn terraform_remote_state_reads_local_state_outputs() {
     assert_eq!(out["keys"]["value"], serde_json::json!(["k"]));
     assert_eq!(out["s"]["sensitive"], true);
 
-    // Without `sensitive = true` the secret is refused, as any sensitive value in an output.
+    // As OpenTofu: the remote state's sensitive output is read unmarked, so a plain output
+    // may show it.
     std::fs::write(
         dir.path().join("main.tf.json"),
         r#"{"data":{"terraform_remote_state":{"p":{"backend":"local","config":{"path":"other.tfstate"}}}},
@@ -7070,10 +7073,9 @@ fn terraform_remote_state_reads_local_state_outputs() {
     let o = oxid(dir.path(), &["plan"]);
     let t = text(&o);
     assert!(
-        !o.status.success() && t.contains("Output refers to sensitive values"),
+        o.status.success() && !t.contains("Output refers to sensitive values"),
         "{t}"
     );
-    assert!(!t.contains("hunter2"), "{t}");
 }
 
 /// `skip_destroy` of each stored instance, by address.

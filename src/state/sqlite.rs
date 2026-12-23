@@ -1015,25 +1015,29 @@ impl StateBackend for SqliteBackend {
 
     // ─── Outputs ────────────────────────────────────────────────────────────
 
-    async fn set_output(
+    async fn set_output_typed(
         &self,
         workspace_id: &str,
         module_path: &str,
         name: &str,
         value: &str,
         sensitive: bool,
+        output_type: Option<&str>,
         fence: Option<&str>,
     ) -> Result<()> {
         let k = keys::write_keys(self, workspace_id).await?;
-        // The type an import stored is kept while the value stays the same (compared in plain
-        // text: sealed values never compare equal).
-        let kept_type = self
-            .get_output(workspace_id, module_path, name)
-            .await
-            .ok()
-            .flatten()
-            .filter(|o| o.output_value == value)
-            .and_then(|o| o.output_type);
+        // Without one given, the type an import stored is kept while the value stays the
+        // same (compared in plain text: sealed values never compare equal).
+        let kept_type = match output_type {
+            Some(t) => Some(t.to_string()),
+            None => self
+                .get_output(workspace_id, module_path, name)
+                .await
+                .ok()
+                .flatten()
+                .filter(|o| o.output_value == value)
+                .and_then(|o| o.output_type),
+        };
         let value = &crypto::seal_output(k.as_deref(), module_path, name, value, sensitive, &[])?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut guard = self.conn.lock().unwrap();

@@ -73,6 +73,29 @@ fn go_duration(text: &str) -> Option<u64> {
 
 #[cfg(feature = "aws")]
 async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<String>> {
+    let client = client(settings).await?;
+    let resp = match client.get_object().bucket(bucket).key(key).send().await {
+        Ok(r) => r,
+        Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_key()) => return Ok(None),
+        Err(e) => {
+            let e = aws_sdk_s3::error::DisplayErrorContext(e);
+            return Err(anyhow::anyhow!("{e}"))
+                .with_context(|| format!("Failed to fetch state from s3://{bucket}/{key}"));
+        }
+    };
+    let body = resp
+        .body
+        .collect()
+        .await
+        .context("Failed to read S3 response body")?;
+    let state_json = String::from_utf8(body.into_bytes().to_vec())
+        .context("S3 state file contains invalid UTF-8")?;
+    Ok(Some(state_json))
+}
+
+/// An S3 client as the backend settings configure it (region, profile, roles, endpoints).
+#[cfg(feature = "aws")]
+async fn client(settings: &Settings) -> Result<aws_sdk_s3::Client> {
     use aws_config::{BehaviorVersion, Region};
     let endpoints = settings.get("endpoints").and_then(|e| e.as_object());
     let endpoint = |name: &str, legacy: &str| {
@@ -202,24 +225,46 @@ async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<St
     if super::flag(settings, "use_path_style") || super::flag(settings, "force_path_style") {
         s3 = s3.force_path_style(true);
     }
-    let client = aws_sdk_s3::Client::from_conf(s3.build());
-    let resp = match client.get_object().bucket(bucket).key(key).send().await {
-        Ok(r) => r,
-        Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_key()) => return Ok(None),
-        Err(e) => {
-            let e = aws_sdk_s3::error::DisplayErrorContext(e);
-            return Err(anyhow::anyhow!("{e}"))
-                .with_context(|| format!("Failed to fetch state from s3://{bucket}/{key}"));
-        }
+    Ok(aws_sdk_s3::Client::from_conf(s3.build()))
+}
+
+/// The Terraform workspaces other than `default` with state in this bucket: the
+/// `<workspace_key_prefix>/<workspace>/<key>` objects.
+#[cfg(feature = "aws")]
+pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
+    let (Some(bucket), Some(key)) = (text(settings, "bucket"), text(settings, "key")) else {
+        return Ok(Vec::new());
     };
-    let body = resp
-        .body
-        .collect()
-        .await
-        .context("Failed to read S3 response body")?;
-    let state_json = String::from_utf8(body.into_bytes().to_vec())
-        .context("S3 state file contains invalid UTF-8")?;
-    Ok(Some(state_json))
+    let prefix = format!(
+        "{}/",
+        text(settings, "workspace_key_prefix").unwrap_or("env:")
+    );
+    let client = client(settings).await?;
+    let mut pages = client
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(&prefix)
+        .into_paginator()
+        .send();
+    let mut out = Vec::new();
+    while let Some(page) = pages.next().await {
+        let page =
+            page.map_err(|e| anyhow::anyhow!("{}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+        for o in page.contents() {
+            let name = o.key().and_then(|k| k.strip_prefix(&prefix));
+            if let Some(ws) = name.and_then(|n| n.strip_suffix(&format!("/{key}"))) {
+                if !ws.contains('/') {
+                    out.push(ws.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "aws"))]
+pub async fn workspaces(_settings: &Settings) -> Result<Vec<String>> {
+    Ok(Vec::new())
 }
 
 #[cfg(not(feature = "aws"))]

@@ -45,8 +45,8 @@ async fn test_remote_state_reads_typed_outputs_over_defaults() {
         json!({"extra": 1, "l": [1, "a"], "m": {"k": "v"}, "s": "hello", "secret": "hunter2"})
     );
     assert_eq!(state["backend"], "local");
-    // Sensitive outputs are marked (OpenTofu leaves them unmarked).
-    assert_eq!(marks, vec![r#"outputs["secret"]"#.to_string()]);
+    // As OpenTofu: a sensitive output is read unmarked, so a plain output may show it.
+    assert!(marks.is_empty(), "{marks:?}");
 }
 
 #[tokio::test]
@@ -94,14 +94,21 @@ async fn test_remote_state_refuses_missing_state_and_bad_config() {
     assert!(e.contains("the gcs backend is not supported yet"), "{e}");
     let e = err(json!({"backend": "s3", "config": {"bucket": "b"}})).await;
     assert!(e.contains("\"key\" is required"), "{e}");
-    let e = err(
-        json!({"backend": "s3", "config": {"bucket": "b", "key": "k", "use_path_style": true}}),
-    )
-    .await;
+    let e =
+        err(json!({"backend": "s3", "config": {"bucket": "b", "key": "k", "access_key": "AKID"}}))
+            .await;
     assert!(
-        e.contains("s3 backend setting \"use_path_style\" is not supported yet"),
+        e.contains("s3 backend setting \"access_key\" is not supported yet"),
         "{e}"
     );
+    // A role is the s3 backend reader's, as for `init` (here: an STS that is not there).
+    let e = err(json!({"backend": "s3", "config": {
+        "bucket": "b", "key": "k", "region": "eu-central-1",
+        "assume_role": {"role_arn": "arn:aws:iam::111122223333:role/r"},
+        "endpoints": {"s3": "http://127.0.0.1:9", "sts": "http://127.0.0.1:9"},
+    }}))
+    .await;
+    assert!(!e.contains("not supported"), "{e}");
 }
 
 /// L-11: a backend setting given as an expression is refused before anything is fetched (the

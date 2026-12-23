@@ -1131,7 +1131,7 @@ END $f$;
 -- `new_serial`, and its lineage `new_lineage` when given. A whole-workspace write: a scoped
 -- login needs a whole-workspace scope and its own running run.
 CREATE OR REPLACE FUNCTION @S@.oxid_adopt_lineage(ws text, run_id text, holder text,
-    new_lineage text, new_serial bigint) RETURNS void
+    new_lineage text, new_serial bigint, fresh boolean) RETURNS void
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 #variable_conflict error
 DECLARE
@@ -1145,9 +1145,20 @@ BEGIN
   IF scoped THEN
     PERFORM @S@.oxid__fence(ws, holder, ARRAY['__workspace__'], scoped);
   END IF;
+  -- `fresh` (the import into an empty workspace, in its transaction): the state's serial, as
+  -- SQLite stores it, not the count of rows the import wrote. Its rows are the workspace's
+  -- only ones and no plan has seen them, so they start at version 1 (versions stay at or
+  -- below the serial, so they never repeat).
+  IF fresh THEN
+    UPDATE @S@.resources r SET version = 1 WHERE r.workspace_id = ws;
+  END IF;
   UPDATE @S@.workspaces w
   SET lineage = COALESCE(NULLIF(new_lineage, ''), w.lineage),
-      serial = GREATEST(w.serial, new_serial), updated_at = clock_timestamp()
+      serial = CASE WHEN fresh THEN GREATEST(new_serial,
+                 CASE WHEN EXISTS (SELECT 1 FROM @S@.resources r WHERE r.workspace_id = ws)
+                      THEN 1 ELSE 0 END)
+               ELSE GREATEST(w.serial, new_serial) END,
+      updated_at = clock_timestamp()
   WHERE w.id = ws;
 END $f$;
 

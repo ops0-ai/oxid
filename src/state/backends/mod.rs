@@ -30,7 +30,7 @@ pub struct Read {
 /// (with its environment variables, [`effective`]).
 pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> Result<Read> {
     let settings = &effective(backend_type, settings.clone());
-    match backend_type {
+    let read = match backend_type {
         "s3" => s3::read(settings, workspace).await,
         "gcs" => gcs::read(settings, workspace).await,
         "azurerm" => azurerm::read(settings, workspace).await,
@@ -39,6 +39,38 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
         "pg" => pg::read(settings, workspace).await,
         "local" => local::read(settings, workspace).await,
         other => Err(not_supported(other)),
+    };
+    read.map_err(|e| name_workspace(e, workspace))
+}
+
+/// The Terraform workspaces other than `default` that hold state in the `backend_type`
+/// backend (s3, gcs and pg; none for the others, or when listing fails).
+pub async fn workspaces(backend_type: &str, settings: &Settings) -> Vec<String> {
+    let settings = &effective(backend_type, settings.clone());
+    let listed = match backend_type {
+        "s3" => s3::workspaces(settings).await,
+        "gcs" => gcs::workspaces(settings).await,
+        "pg" => pg::workspaces(settings).await,
+        _ => Ok(Vec::new()),
+    };
+    listed.unwrap_or_else(|e| {
+        tracing::debug!(error = %format!("{e:#}"), "Listing the Terraform workspaces failed");
+        Vec::new()
+    })
+}
+
+/// A reader's refusal with its `TF_WORKSPACE=<workspace>` fix naming `workspace` (the readers
+/// write the placeholder; here the workspace is known). Its code is kept.
+fn name_workspace(e: anyhow::Error, workspace: &str) -> anyhow::Error {
+    const PLACEHOLDER: &str = "TF_WORKSPACE=<workspace>";
+    let text = format!("{e:#}");
+    if !text.contains(PLACEHOLDER) {
+        return e;
+    }
+    let text = text.replace(PLACEHOLDER, &format!("TF_WORKSPACE={workspace}"));
+    match e.downcast_ref::<crate::state::error::Refused>() {
+        Some(r) => crate::state::error::Refused::error(r.code, text),
+        None => anyhow::anyhow!(text),
     }
 }
 

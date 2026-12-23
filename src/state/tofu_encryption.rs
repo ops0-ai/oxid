@@ -20,8 +20,8 @@ pub const ENV: &str = "TF_ENCRYPTION";
 /// The only payload version OpenTofu writes and reads.
 const VERSION: &str = "v0";
 
-const HINT: &str = "Export it decrypted (tofu state pull > plain.tfstate, with the encryption \
-                    configured) and import that: oxid import tfstate plain.tfstate";
+const HINT: &str = "Pipe it in decrypted, with the encryption configured for tofu, never \
+                    writing it to disk: `tofu state pull | oxid import tfstate -`";
 
 /// Which block of the `encryption` configuration reads the state.
 #[derive(Debug, Clone, Copy)]

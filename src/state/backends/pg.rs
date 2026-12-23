@@ -50,6 +50,28 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
     })
 }
 
+/// The Terraform workspaces other than `default` with state: the other `name`s.
+#[cfg(feature = "postgres")]
+pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
+    use sqlx::{ConnectOptions, Connection};
+    let (options, _) = connect_options(settings)?;
+    let schema = super::text(settings, "schema_name").unwrap_or(DEFAULT_SCHEMA);
+    let mut conn = options.disable_statement_logging().connect().await?;
+    let sql = format!(
+        "SELECT name FROM {}.states WHERE name <> 'default' AND COALESCE(data, '') <> '' \
+         ORDER BY name",
+        quote_ident(schema)
+    );
+    let names = sqlx::query_scalar(&sql).fetch_all(&mut conn).await;
+    let _ = conn.close().await;
+    Ok(names.unwrap_or_default())
+}
+
+#[cfg(not(feature = "postgres"))]
+pub async fn workspaces(_settings: &Settings) -> Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
 #[cfg(not(feature = "postgres"))]
 pub async fn read(_settings: &Settings, _workspace: &str) -> Result<Read> {
     anyhow::bail!("the pg backend reader needs oxid built with the `postgres` feature")

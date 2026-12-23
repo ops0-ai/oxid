@@ -915,8 +915,8 @@ fn module_state_export_round_trips() {
         assert_eq!(marks.as_array().unwrap().is_empty(), !root_x, "{r:#}");
     }
 
-    // Imported again (a copy with a new lineage: one state belongs in one workspace): the same
-    // rows.
+    // Imported again (a copy with a new lineage, its objects shared on purpose: one state
+    // belongs in one workspace): the same rows.
     ok(oxid(d, &["workspace", "new", "again"]));
     let mut copy = state.clone();
     copy["lineage"] = serde_json::json!("copy-of-l");
@@ -924,7 +924,12 @@ fn module_state_export_round_trips() {
     let again = [("OXID_WORKSPACE", "again")];
     ok(oxid_env(
         d,
-        &["import", "tfstate", "exported.tfstate"],
+        &[
+            "import",
+            "tfstate",
+            "-allow-shared-objects",
+            "exported.tfstate",
+        ],
         &again,
     ));
     let out = ok(oxid_env(d, &["state", "list"], &again));
@@ -968,7 +973,14 @@ fn module_state_export_round_trips() {
     child["lineage"] = "l-child".into();
     std::fs::write(d.join("child.tfstate"), child.to_string()).unwrap();
     let env = [("OXID_WORKSPACE", "child")];
-    ok(oxid_env(d, &["import", "tfstate", "child.tfstate"], &env));
+    // Its objects are default's too, on purpose.
+    let args = [
+        "import",
+        "tfstate",
+        "-allow-shared-objects",
+        "child.tfstate",
+    ];
+    ok(oxid_env(d, &args, &env));
     let out = oxid_env(d, &["state", "export"], &env);
     let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     // Its schema is the same provider's: no warning that it cannot be loaded.
