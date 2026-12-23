@@ -61,19 +61,10 @@ pub fn enabled() -> bool {
 
 /// Turn the JSON UI on: stdout carries its messages only, starting with the version message.
 pub fn start() -> Result<()> {
-    use std::os::fd::FromRawFd;
-    std::io::stdout().flush()?;
-    let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
-    // SAFETY: dup/dup2 on the process's own standard output; `saved` is a new descriptor
-    // owned by the File below.
-    let saved = unsafe { libc::dup(1) };
-    if saved < 0 || unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&devnull), 1) } < 0 {
-        bail!(
-            "cannot redirect stdout: {}",
-            std::io::Error::last_os_error()
-        );
+    match crate::os_process::redirect_stdout(true) {
+        Ok(saved) => start_to(saved),
+        Err(e) => bail!("cannot redirect stdout: {e}"),
     }
-    start_to(unsafe { std::fs::File::from_raw_fd(saved) })
 }
 
 /// Turn the JSON UI on, writing its messages to `out` (stdout is left as it is): [`start`]

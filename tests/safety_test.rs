@@ -316,7 +316,8 @@ fn apply_killed_after(dir: &Path, address: &str) -> String {
 
 /// An in-place update is journaled like a create: killed after the provider applied it but
 /// before its outcome was saved, the next run reports it (before, nothing recorded it, and
-/// state silently kept the old attributes).
+/// state silently kept the old attributes). Unix only: the kill faults are SIGKILL.
+#[cfg(unix)]
 #[test]
 fn kill_9_after_an_update_is_reported() {
     let config = |d: &str| {

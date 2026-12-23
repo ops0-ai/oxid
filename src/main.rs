@@ -4500,32 +4500,21 @@ async fn record_plan_run(
 }
 
 /// Sends stdout to stderr until dropped: every print, including the engine's progress lines.
-struct StdoutToStderr(libc::c_int);
+struct StdoutToStderr(Option<std::fs::File>);
 
 impl StdoutToStderr {
     fn new() -> Result<Self> {
-        use std::io::Write;
-        std::io::stdout().flush()?;
-        // SAFETY: dup/dup2 on the process's own standard descriptors.
-        let saved = unsafe { libc::dup(1) };
-        if saved < 0 || unsafe { libc::dup2(2, 1) } < 0 {
-            bail!(
-                "cannot redirect stdout: {}",
-                std::io::Error::last_os_error()
-            );
+        match os_process::redirect_stdout(false) {
+            Ok(saved) => Ok(Self(Some(saved))),
+            Err(e) => bail!("cannot redirect stdout: {e}"),
         }
-        Ok(Self(saved))
     }
 }
 
 impl Drop for StdoutToStderr {
     fn drop(&mut self) {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        // SAFETY: restores the descriptor saved in `new`.
-        unsafe {
-            libc::dup2(self.0, 1);
-            libc::close(self.0);
+        if let Some(saved) = self.0.take() {
+            os_process::restore_stdout(saved);
         }
     }
 }

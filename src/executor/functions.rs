@@ -1653,26 +1653,52 @@ fn clean(path: &str) -> String {
     }
 }
 
+/// Path separators: Go's `filepath` also takes `\\` on Windows.
+const SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+
 fn basename(path: &str) -> String {
     if path.is_empty() {
         return ".".into();
     }
-    let trimmed = path.trim_end_matches('/');
+    let trimmed = path.trim_end_matches(SEPARATORS);
     if trimmed.is_empty() {
-        return "/".into();
+        return std::path::MAIN_SEPARATOR_STR.into();
     }
-    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+    trimmed
+        .rsplit(SEPARATORS)
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
 }
 
 fn dirname(path: &str) -> String {
-    match path.rfind('/') {
-        Some(i) => clean(&path[..=i]),
+    match path.rfind(SEPARATORS) {
+        Some(i) => to_native(clean(&to_slash(&path[..=i]))),
         None => ".".into(),
     }
 }
 
+/// A cleaned `/` path in the platform's form, as Go's `filepath.Clean` returns it: `\\` on
+/// Windows.
+fn to_native(path: String) -> String {
+    match cfg!(windows) {
+        true => path.replace('/', "\\"),
+        false => path,
+    }
+}
+
+/// `path` with the platform's separator as `/` (Go's `filepath.ToSlash`).
+fn to_slash(path: &str) -> String {
+    path.replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 fn home() -> Result<String> {
-    std::env::var("HOME").map_err(|_| anyhow!("failed to expand ~: $HOME is not set"))
+    // Windows: go-homedir's `HOME`, then `USERPROFILE`.
+    let home = match cfg!(windows) {
+        true => crate::svchost::home().map(|h| to_slash(&h.to_string_lossy())),
+        false => std::env::var("HOME").ok(),
+    };
+    home.ok_or_else(|| anyhow!("failed to expand ~: $HOME is not set"))
 }
 
 /// go-homedir's `Expand`.
@@ -1683,7 +1709,11 @@ fn expand_home(path: &str) -> Result<String> {
     if path.len() > 1 && !path[1..].starts_with(['/', '\\']) {
         bail!("cannot expand user-specific home dir");
     }
-    Ok(clean(&format!("{}/{}", home()?, &path[1..])))
+    Ok(to_native(clean(&format!(
+        "{}/{}",
+        home()?,
+        to_slash(&path[1..])
+    ))))
 }
 
 /// A path a file function reads: `~` expanded, relative to the working directory, cleaned.
@@ -1732,10 +1762,16 @@ fn fileexists(path: &str) -> Result<Json> {
 }
 
 fn abspath(path: &str) -> Result<String> {
-    if path.starts_with('/') {
-        return Ok(clean(path));
+    // Go's `filepath.Abs` (GetFullPathNameW), in `/` form as OpenTofu returns it.
+    #[cfg(windows)]
+    return Ok(to_slash(&std::path::absolute(path)?.to_string_lossy()));
+    #[cfg(not(windows))]
+    {
+        if path.starts_with('/') {
+            return Ok(clean(path));
+        }
+        Ok(clean(&format!("{}/{path}", go_getwd()?)))
     }
-    Ok(clean(&format!("{}/{path}", go_getwd()?)))
 }
 
 /// Go's `os.Getwd`: `$PWD` when it is absolute and names the same directory as `.` (so a
@@ -1756,7 +1792,8 @@ pub(crate) fn go_getwd() -> Result<String> {
         #[cfg(not(unix))]
         let _ = pwd;
     }
-    Ok(std::env::current_dir()?.to_string_lossy().into_owned())
+    // `/` form on Windows, as OpenTofu's `path.cwd` (filepath.ToSlash).
+    Ok(to_slash(&std::env::current_dir()?.to_string_lossy()))
 }
 
 /// A doublestar glob as a regex over `/`-separated relative paths.

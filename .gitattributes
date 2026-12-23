@@ -1,3 +1,5 @@
+# LF everywhere, also in Windows checkouts (golden fixtures, heredocs and scripts are compared byte for byte)
+* text=auto eol=lf
 
 # Use bd merge for beads JSONL files
 .beads/issues.jsonl merge=beads

@@ -3531,6 +3531,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "p521 0.13.3",
  "pbkdf2 0.12.2",
  "petgraph 0.6.5",
  "pgp",

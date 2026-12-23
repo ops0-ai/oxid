@@ -134,9 +134,57 @@ jobs:
             ${{ matrix.artifact }}.tar.gz
             ${{ matrix.artifact }}.tar.gz.sha256
 
+  # Windows (x86_64): a zip of oxid.exe and its .sha256, signed and attested like the tarballs
+  # (attest-windows below). The C runtime is linked in, so no Visual C++ redistributable is
+  # needed.
+  build-windows:
+    name: Build x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: choco install protoc --no-progress -y
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-
+
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package binary
+        shell: pwsh
+        run: |
+          $zip = "oxid-windows-amd64.zip"
+          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/oxid.exe -DestinationPath $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          [IO.File]::WriteAllText("$zip.sha256", "$hash  $zip`n")
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxid-windows-amd64
+          path: |
+            oxid-windows-amd64.zip
+            oxid-windows-amd64.zip.sha256
+
   release:
     name: Create Release
-    needs: [build, build-gnu]
+    needs: [build, build-gnu, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -182,6 +230,12 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
           \`\`\`
 
+          On Windows (PowerShell):
+
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/ops0-ai/oxid/main/install.ps1 | iex
+          \`\`\`
+
           Or with Homebrew (macOS and Linux):
 
           \`\`\`bash
@@ -198,6 +252,7 @@ jobs:
           | Alpine / musl (ARM64) | [oxid-linux-musl-arm64.tar.gz](https://github.com/ops0-ai/oxid/releases/download/${VERSION}/oxid-linux-musl-arm64.tar.gz) |
           | macOS (Apple Silicon) | [oxid-darwin-arm64.tar.gz](https://github.com/ops0-ai/oxid/releases/download/${VERSION}/oxid-darwin-arm64.tar.gz) |
           | macOS (Intel) | [oxid-darwin-amd64.tar.gz](https://github.com/ops0-ai/oxid/releases/download/${VERSION}/oxid-darwin-amd64.tar.gz) |
+          | Windows (x86_64) | [oxid-windows-amd64.zip](https://github.com/ops0-ai/oxid/releases/download/${VERSION}/oxid-windows-amd64.zip) |
 
           ### Verify
 
@@ -215,6 +270,7 @@ jobs:
           prerelease: ${{ contains(steps.version.outputs.VERSION, '-') }}
           files: |
             artifacts/**/*.tar.gz
+            artifacts/**/*.zip
             artifacts/**/*.sha256
 
   homebrew:
@@ -351,3 +407,58 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" --clobber \
             artifacts/${{ matrix.artifact }}.tar.gz.sigstore.json \
             artifacts/${{ matrix.artifact }}.cdx.json
+
+  # The Windows zip's signature, provenance and SBOM, as `attest` does for each tarball.
+  attest-windows:
+    name: Sign and attest oxid-windows-amd64
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the zip
+        uses: actions/download-artifact@v4
+        with:
+          name: oxid-windows-amd64
+          path: artifacts
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx@0.5.10
+
+      - name: SBOM (CycloneDX, the crates built for this target)
+        run: |
+          cargo cyclonedx -f json --spec-version 1.5 --no-build-deps \
+            --target x86_64-pc-windows-msvc --override-filename oxid-windows-amd64.cdx
+          mv oxid-windows-amd64.cdx.json artifacts/
+
+      - uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign the zip (keyless, GitHub OIDC)
+        run: |
+          f=artifacts/oxid-windows-amd64.zip
+          cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: artifacts/oxid-windows-amd64.zip
+
+      - name: Attest the SBOM
+        uses: actions/attest@v4
+        with:
+          subject-path: artifacts/oxid-windows-amd64.zip
+          sbom-path: artifacts/oxid-windows-amd64.cdx.json
+
+      - name: Add the signature and the SBOM to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            artifacts/oxid-windows-amd64.zip.sigstore.json \
+            artifacts/oxid-windows-amd64.cdx.json

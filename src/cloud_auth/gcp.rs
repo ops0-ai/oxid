@@ -83,6 +83,11 @@ fn adc_file() -> Result<Option<Value>> {
     }
     let dir = match std::env::var_os("CLOUDSDK_CONFIG").filter(|p| !p.is_empty()) {
         Some(d) => std::path::PathBuf::from(d),
+        // gcloud's configuration directory: `%APPDATA%\gcloud` on Windows.
+        None if cfg!(windows) => match crate::svchost::app_data() {
+            Some(d) => d.join("gcloud"),
+            None => return Ok(None),
+        },
         None => match crate::svchost::home() {
             Some(h) => h.join(".config").join("gcloud"),
             None => return Ok(None),
