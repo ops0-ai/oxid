@@ -57,7 +57,9 @@
   promisor remote) proves nothing, and files matched in a full window of the commits that
   touch the configuration count for nothing; each then gets the verdict 0.11.0 gives when
   nothing matches (a full window or a promisor-only clone: refused); git's grafts file is
-  ignored. Atlantis's merge checkout followed by a forge merge
+  ignored. Without the writer's commit in a clone that is not shallow (partial ones included,
+  which hold every commit), a change nothing matches is refused (`not_contained`) instead of
+  warned for an update as `history_too_long` or `partial_clone`. Atlantis's merge checkout followed by a forge merge
   commit, and merges in the second the writer's run started, are refused once (pass
   `-allow-stale-for`; documented).
 - The guard reads the configuration files of many commits with two `git cat-file --batch` calls

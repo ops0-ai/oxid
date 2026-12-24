@@ -713,7 +713,8 @@ async fn test_a_present_writer_is_not_matched_by_an_older_parallel_commit() {
 
 /// Re-review 3, a3: more commits than the history limit since the run, all with the writer's
 /// files (a revert of its change on the main line, then unrelated commits), hide whether an
-/// older commit has them: unknown, never contained.
+/// older commit has them: no match. In this full clone the missing writer is no ancestor
+/// either: not contained (0.11.0 said `history_too_long`, which only warned for an update).
 #[tokio::test]
 async fn test_a_cut_window_is_unknown() {
     let d = repo();
@@ -776,7 +777,7 @@ async fn test_a_cut_window_is_unknown() {
             wr.config_hash.as_deref()
         )
         .await,
-        Verdict::Unknown("history_too_long")
+        Verdict::Stale("not_contained")
     );
 }
 
@@ -1116,8 +1117,9 @@ async fn guard_update(
 /// A writer on a branch since deleted (absent here) added x.tf; the main line then changed its
 /// configuration otherwise: no commit here has the writer's tree or files, so 0.11.0 says not
 /// contained. A clone with only a promisor remote (git 2.50's partial clone mark) says the
-/// same, and the update is refused (not warned, as a partial clone's would be). Shallow and
-/// `extensions.partialClone` clones keep 0.11.0's verdict (warned for an update).
+/// same, and the update is refused. So does a clone with `extensions.partialClone`: it holds
+/// every commit, so a missing writer is no ancestor (0.11.0 warned there). A shallow clone
+/// keeps 0.11.0's verdict (warned for an update): its missing writer may be an ancestor.
 #[tokio::test]
 async fn test_guard_on_an_update_in_promisor_shallow_and_partial_clones() {
     let d = repo();
@@ -1151,12 +1153,13 @@ async fn test_guard_on_an_update_in_promisor_shallow_and_partial_clones() {
         (vec!["not_contained"], vec![])
     );
     git(p, &["config", "--unset", "remote.origin.promisor"]);
-    // extensions.partialClone: 0.11.0's partial_clone, warned.
+    // extensions.partialClone: every commit is here, refused.
     git(p, &["config", "extensions.partialClone", "origin"]);
     let current = detect(p, &[], &[], false).await;
+    assert!(current.repo.as_ref().unwrap().partial);
     assert_eq!(
         guard_update(&current, &wr, written).await,
-        (vec![], vec!["partial_clone"])
+        (vec!["not_contained"], vec![])
     );
     git(p, &["config", "--unset", "extensions.partialClone"]);
     // A depth-1 clone: 0.11.0's shallow, warned.

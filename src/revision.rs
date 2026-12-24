@@ -708,6 +708,11 @@ async fn contains(
     }
     if repo.shallow {
         Verdict::Unknown("shallow")
+    } else if !exists {
+        // Every commit is here (a partial clone leaves out blobs or trees, never commits): a W
+        // that is missing is no ancestor of C, however long its history (0.11.0 said
+        // `partial_clone` or `history_too_long` here, which only warned for an update).
+        Verdict::Stale("not_contained")
     } else if repo.partial {
         Verdict::Unknown("partial_clone")
     } else if too_long {
