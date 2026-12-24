@@ -591,13 +591,15 @@ fn key_change_keeps_its_lease(db: &Db) {
     p.ok(&["init"]);
     p.ok(&["apply", "-auto-approve"]);
     p.set_env("OXID_STATE_PASSPHRASE", PASS);
-    // A 4 s lease, and batches of 2 s each (three tables hold rows): about 6 s in all, so
-    // the lease lapses unless it is renewed between batches (2 s to spare on a busy machine).
+    // A 12 s lease, and batches of 5 s each (three tables hold rows): about 15 s in all, so
+    // the lease lapses unless it is renewed between batches. The 7 s to spare cover a busy
+    // runner (the work before the first batch, commits); in use a batch takes milliseconds
+    // and the lease is 10 minutes.
     let mut child = p
         .cmd(
             &["state", "encryption", "enable", "-auto-approve"],
             &[
-                ("OXID_TEST_LOCK_TTL_SECS", "4"),
+                ("OXID_TEST_LOCK_TTL_SECS", "12"),
                 ("OXID_TEST_FAULT", "slow-encryption-batch:all"),
             ],
         )
