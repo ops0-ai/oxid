@@ -416,7 +416,7 @@ fn select<'c>(cfg: &'c EncryptionConfig, target: Target) -> (Option<&'c Encrypti
 /// `target`, else only when its method or a fallback is `unencrypted` (never under
 /// `enforced`, which forbids that method).
 pub fn check_plain(cfg: &EncryptionConfig, target: Target) -> Result<()> {
-    let (Some(first), _) = select(cfg, target) else {
+    let (Some(first), what) = select(cfg, target) else {
         return Ok(());
     };
     refuse_unencrypted_when_enforced(first)?;
@@ -430,11 +430,13 @@ pub fn check_plain(cfg: &EncryptionConfig, target: Target) -> Result<()> {
         at = t.fallback.as_deref();
     }
     bail!(
-        "The state is in plain text, and the encryption configuration reads it without an \
-         `unencrypted` method: refused, as tofu does (encountered unencrypted payload without \
-         unencrypted method configured).\n\
-         To migrate plain state, add `method \"unencrypted\" \"migrate\" {{}}` as a `fallback` \
-         of the target (not with `enforced = true`)."
+        "The state is in plain text, and the encryption configuration reads it with {what} \
+         that has no `unencrypted` method: refused, as tofu does (encountered unencrypted \
+         payload without unencrypted method configured).\n\
+         To migrate plain state, as in tofu: declare `method \"unencrypted\" \"migrate\" {{}}`, \
+         add `fallback {{ method = method.unencrypted.migrate }}` to that block (without \
+         `enforced = true`), run the import, then remove the fallback (and set \
+         `enforced = true` if you want it)."
     )
 }
 
