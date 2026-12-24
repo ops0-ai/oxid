@@ -1093,7 +1093,11 @@ pub async fn batch_done(n: usize) -> anyhow::Result<()> {
 fn batch_fault(n: usize) {
     // A slow batch that waits on nothing (the lease test): 5 s without yielding.
     if crate::executor::test_fault("slow-encryption-batch", "all") {
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        // Debug-only fault: how long each batch blocks (`OXID_TEST_BATCH_SECS`, default 5).
+        let secs = std::env::var("OXID_TEST_BATCH_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        std::thread::sleep(std::time::Duration::from_secs(secs.unwrap_or(5)));
     }
     if crate::executor::test_fault("kill-encryption-batch", &n.to_string()) {
         eprintln!("killed after encryption batch {n} (OXID_TEST_FAULT)");
