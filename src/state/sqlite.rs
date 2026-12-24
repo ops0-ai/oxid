@@ -1915,17 +1915,22 @@ impl StateBackend for SqliteBackend {
         ] {
             let mut after = String::new();
             loop {
-                let mut conn = self.conn.lock().unwrap();
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let last = reseal_batch(&tx, table, ws, &after, plan, &mut report)?;
+                // The connection is held for the batch only, not across the wait after it.
+                let last = {
+                    let mut conn = self.conn.lock().unwrap();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let last = reseal_batch(&tx, table, ws, &after, plan, &mut report)?;
+                    if last.is_some() && !plan.dry_run {
+                        tx.commit()?;
+                    }
+                    last
+                };
                 let Some(last) = last else {
                     break;
                 };
                 after = last;
                 if !plan.dry_run {
-                    tx.commit()?;
                     batch += 1;
-                    drop(conn);
                     crypto::batch_done(batch).await?;
                 }
             }
