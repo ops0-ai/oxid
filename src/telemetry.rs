@@ -41,7 +41,7 @@ pub fn init(cli: &Options) {
     let text = fmt::layer()
         .with_target(false)
         .with_ansi(!cli.no_color)
-        .with_writer(std::io::stderr);
+        .with_writer(Masking(std::io::stderr));
     let (console_layer, console_filter): (BoxedLayer, EnvFilter) = match (tf_log, &tf_log_path) {
         _ if cli.verbose => (
             text.boxed(),
@@ -50,7 +50,7 @@ pub fn init(cli: &Options) {
         (Some((level, true)), None) => (
             fmt::layer()
                 .event_format(Hclog)
-                .with_writer(std::io::stderr)
+                .with_writer(Masking(std::io::stderr))
                 .boxed(),
             scoped_filter(level, provider),
         ),
@@ -68,9 +68,9 @@ pub fn init(cli: &Options) {
     let mut tf_log_file = None;
     if let (Some((level, json)), Some(path)) = (tf_log, tf_log_path) {
         // Unlike `--log-file`, a file that cannot be opened never fails the run.
-        match private_fs::open_append(std::path::Path::new(&path)) {
+        match private_fs::open_log(std::path::Path::new(&path)) {
             Ok(f) => {
-                let writer = std::sync::Mutex::new(f);
+                let writer = Masking(std::sync::Mutex::new(f));
                 let layer = match json {
                     true => fmt::layer().event_format(Hclog).with_writer(writer).boxed(),
                     false => fmt::layer().with_ansi(false).with_writer(writer).boxed(),
@@ -95,7 +95,7 @@ pub fn init(cli: &Options) {
 
         // Owner-only: logs can hold resource values.
         let file_appender = private_fs::create_dir(log_dir)
-            .and_then(|_| private_fs::open_append(&log_dir.join(log_name)))
+            .and_then(|_| private_fs::open_log(&log_dir.join(log_name)))
             .map(std::sync::Mutex::new)
             .unwrap_or_else(|e| {
                 eprintln!("Error: cannot open log file {log_path}: {e}");
@@ -108,7 +108,7 @@ pub fn init(cli: &Options) {
             .with_thread_ids(false)
             .with_file(false)
             .with_line_number(false)
-            .with_writer(file_appender);
+            .with_writer(Masking(file_appender));
 
         let file_filter = EnvFilter::new("info");
 
@@ -134,6 +134,35 @@ pub fn init(cli: &Options) {
     }
     layers.extend(otel_layers);
     tracing_subscriber::registry().with(layers).init();
+}
+
+/// A log writer that masks each event with the run's secrets
+/// ([`crate::executor::eval::mask_run_secrets`]) as it is written: what any target logs, provider
+/// output at DEBUG included, reaches no log or terminal unmasked.
+struct Masking<M>(M);
+
+impl<'a, M: tracing_subscriber::fmt::MakeWriter<'a>> tracing_subscriber::fmt::MakeWriter<'a>
+    for Masking<M>
+{
+    type Writer = Masked<M::Writer>;
+    fn make_writer(&'a self) -> Self::Writer {
+        Masked(self.0.make_writer())
+    }
+}
+
+/// One event's writer (see [`Masking`]): the formatter writes an event in one call.
+struct Masked<W>(W);
+
+impl<W: std::io::Write> std::io::Write for Masked<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let masked = crate::executor::eval::mask_run_secrets(&text);
+        self.0.write_all(masked.as_bytes())?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// The level `var` (`TF_LOG` or `TF_LOG_PROVIDER`) asks for, and whether it asks for JSON

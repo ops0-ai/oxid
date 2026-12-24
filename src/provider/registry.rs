@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use colored::Colorize;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -25,8 +25,8 @@ pub const HASHICORP_SIGNING_KEY: &str = include_str!("hashicorp_signing_key.asc"
 const HASHICORP_REGISTRY: &str = "registry.terraform.io";
 
 /// The one subkey of [`HASHICORP_SIGNING_KEY`] accepted for signatures: its current signing
-/// subkey (created 2021-04-21; its 2030-03-01 expiry is not enforced, as the pgp crate does not
-/// check it). The key also holds an encryption-only
+/// subkey (created 2021-04-21; it expires 2030-03-01, which is enforced). The key also holds an
+/// encryption-only
 /// subkey (E091 216D ... 2379 BA9A) and a signing subkey that expired 2022-04-20
 /// (B36C BA91 ... 7685 B676); neither may sign. Update this with the key when HashiCorp
 /// rotates its signing subkey.
@@ -141,20 +141,28 @@ pub fn scaled_timeout(timeout: Duration) -> Duration {
     timeout
 }
 
-/// The body of `resp`; fails when the transfer stalls (see [`HTTP_LOW_SPEED_TIME`]).
-async fn read_body(resp: reqwest::Response) -> Result<Vec<u8>> {
-    read_body_capped(resp, usize::MAX).await
-}
+/// Caps of [`read_body_capped`]: a JSON document (registry, mirror, cloud API answers)...
+pub(crate) const MAX_JSON: usize = 16 << 20;
+/// ...a credential or key answer (OAuth tokens, KMS and OpenBao responses)...
+pub(crate) const MAX_TOKEN: usize = 1 << 20;
+/// ...and a provider archive or a state file, the largest oxid reads whole.
+pub(crate) const MAX_LARGE: usize = 2 << 30;
 
-/// [`read_body`], failing once the body passes `cap` bytes.
-async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+/// The body of `resp`, refused once it passes `cap` bytes (at once when its Content-Length
+/// says so): a hostile or broken server cannot exhaust memory. Fails when the transfer stalls
+/// (see [`HTTP_LOW_SPEED_TIME`]).
+pub(crate) async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    let too_large = || anyhow!("the response is larger than {} MiB", cap >> 20);
     let length = resp.content_length();
+    if length.is_some_and(|l| l > cap as u64) {
+        return Err(too_large());
+    }
     let mut body = Vec::new();
     let (mut since, mut got) = (std::time::Instant::now(), 0);
     let window = scaled_timeout(HTTP_LOW_SPEED_TIME).as_secs_f64();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
         if body.len().saturating_add(chunk.len()) > cap {
-            bail!("the response is larger than {} MiB", cap >> 20);
+            return Err(too_large());
         }
         got += chunk.len();
         body.extend_from_slice(&chunk);
@@ -169,6 +177,49 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec
         }
     }
     Ok(body)
+}
+
+/// [`read_body_capped`] as text (invalid UTF-8 replaced, as reqwest's `text()`).
+pub(crate) async fn read_text_capped(resp: reqwest::Response, cap: usize) -> Result<String> {
+    let body = read_body_capped(resp, cap).await?;
+    Ok(String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into()))
+}
+
+/// [`read_body_capped`] as JSON; a parse error names only where it is (it may hold a secret).
+pub(crate) async fn read_json_capped(
+    resp: reqwest::Response,
+    cap: usize,
+) -> Result<serde_json::Value> {
+    let body = read_body_capped(resp, cap).await?;
+    serde_json::from_slice(&body)
+        .map_err(|e| crate::state::models::json_error("the response is not JSON", &e))
+}
+
+/// A registry host as oxid compares and records it: lowercase, without a trailing dot or the
+/// default port (`registry.terraform.io.:443` is `registry.terraform.io`), so no spelling of
+/// the public registry escapes the pinned HashiCorp key.
+pub fn normalize_host(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix(":443").unwrap_or(&host);
+    host.trim_end_matches('.').to_string()
+}
+
+/// Whether [`SKIP_SIGNATURE_ENV`] asks to skip signature checks; refused in CI and in agent
+/// mode, where no one is there to have chosen it.
+pub(crate) fn skip_signature() -> Result<bool> {
+    if std::env::var(SKIP_SIGNATURE_ENV).as_deref() != Ok("1") {
+        return Ok(false);
+    }
+    let ci = crate::provenance::current().provenance.ci_system.is_some()
+        || std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
+    if ci || crate::agent::mode::agent_mode() {
+        bail!(
+            "{SKIP_SIGNATURE_ENV}=1 is refused in CI and in agent mode: provider signatures \
+             are always checked there. Unset it, or install the provider from a local directory \
+             (`oxid init -plugin-dir`)."
+        );
+    }
+    Ok(true)
 }
 
 /// Debug builds only: the provider installer tests' local servers, over `http://`
@@ -243,7 +294,7 @@ impl RegistryClient {
     pub fn for_host(&self, host: &str) -> Self {
         Self {
             http: self.http.clone(),
-            host: host.to_string(),
+            host: normalize_host(host),
             base_url: None,
             lock_file: self.lock_file.clone(),
             upgrade: self.upgrade,
@@ -316,7 +367,7 @@ impl RegistryClient {
             .map_err(|e| e.without_url())
             .with_context(|| format!("The provider mirror at {shown} failed"))?;
         // An index or version document is small.
-        read_body_capped(resp, 16 << 20)
+        read_body_capped(resp, MAX_JSON)
             .await
             .map(Some)
             .with_context(|| format!("Failed to read {shown}"))
@@ -337,7 +388,7 @@ impl RegistryClient {
     /// Whether `namespace` providers from this registry must be signed with the pinned
     /// [`HASHICORP_SIGNING_KEY`]: `hashicorp/*` from registry.terraform.io.
     pub fn pins_hashicorp_key(&self, namespace: &str) -> bool {
-        self.host.eq_ignore_ascii_case(HASHICORP_REGISTRY)
+        normalize_host(&self.host) == HASHICORP_REGISTRY
             && namespace.eq_ignore_ascii_case("hashicorp")
     }
 
@@ -419,7 +470,7 @@ impl RegistryClient {
             );
         }
 
-        let resp: VersionsResponse = read_body(response)
+        let resp: VersionsResponse = read_body_capped(response, MAX_JSON)
             .await
             .and_then(|b| Ok(serde_json::from_slice(&b)?))
             .with_context(|| format!("Failed to read the registry response from {url}"))?;
@@ -632,7 +683,7 @@ impl RegistryClient {
             );
         }
 
-        let resp: DownloadResponse = read_body(response)
+        let resp: DownloadResponse = read_body_capped(response, MAX_JSON)
             .await
             .and_then(|b| Ok(serde_json::from_slice(&b)?))
             .with_context(|| format!("Failed to read the download response from {url}"))?;
@@ -666,10 +717,20 @@ impl RegistryClient {
         })
     }
 
-    /// GET `url` (a download: no credentials), failing on a stall or a non-2xx answer.
-    pub(crate) async fn fetch(&self, url: &str, what: &str) -> Result<Vec<u8>> {
+    /// GET `url` (a download: no credentials), failing on a stall, a non-2xx answer or a
+    /// body over `cap` bytes.
+    pub(crate) async fn fetch(&self, url: &str, what: &str, cap: usize) -> Result<Vec<u8>> {
         // Without the query: a mirror's download URL may be pre-signed.
         let shown = crate::state::error::redact_url(url);
+        // A plain http download could be swapped on the way (checksums of mirror packages are
+        // the mirror's own).
+        // Debug builds: the installer tests' loopback servers too.
+        let loopback = cfg!(debug_assertions)
+            && reqwest::Url::parse(url)
+                .is_ok_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+        if !url.starts_with("https://") && !allow_local() && !loopback {
+            bail!("Refusing to download {what} from {shown}: only https URLs are allowed");
+        }
         let resp = self
             .http
             .get(url)
@@ -678,7 +739,7 @@ impl RegistryClient {
             .and_then(|r| r.error_for_status())
             .map_err(|e| e.without_url())
             .with_context(|| format!("Failed to download {what} from {shown}"))?;
-        read_body(resp)
+        read_body_capped(resp, cap)
             .await
             .with_context(|| format!("Failed to read {what} from {shown}"))
     }
@@ -730,10 +791,14 @@ impl RegistryClient {
         }
 
         // Everything is verified in memory before a single byte touches the cache.
-        let zip_bytes = self.fetch(&source.download_url, "provider archive").await?;
-        let sums_bytes = self.fetch(&source.shasums_url, "SHA256SUMS").await?;
+        let zip_bytes = self
+            .fetch(&source.download_url, "provider archive", MAX_LARGE)
+            .await?;
+        let sums_bytes = self
+            .fetch(&source.shasums_url, "SHA256SUMS", MAX_JSON)
+            .await?;
 
-        let skip_signature = std::env::var(SKIP_SIGNATURE_ENV).as_deref() == Ok("1");
+        let skip_signature = skip_signature()?;
         let official = self.pins_hashicorp_key(&source.namespace);
         if skip_signature {
             eprintln!(
@@ -748,7 +813,11 @@ impl RegistryClient {
             );
         } else {
             let sig_bytes = self
-                .fetch(&source.shasums_signature_url, "SHA256SUMS signature")
+                .fetch(
+                    &source.shasums_signature_url,
+                    "SHA256SUMS signature",
+                    MAX_TOKEN,
+                )
                 .await?;
             // Official providers: HashiCorp's key built into oxid, never one the registry
             // sends (a compromised registry would send its own). Others: the registry's keys.
@@ -1060,8 +1129,35 @@ pub fn verify_hashicorp_signature(data: &[u8], signature: &[u8]) -> Result<()> {
         .context("the built-in HashiCorp key lacks its signing subkey")?;
     sub.verify_bindings(&key.primary_key)
         .context("HashiCorp's signing subkey is not bound to its key")?;
+    may_sign(sub).context("HashiCorp's signing subkey")?;
     sig.verify(&sub.key, data)
         .context("signature is not made by HashiCorp's signing subkey")?;
+    Ok(())
+}
+
+/// Whether the subkey `sub` (its binding verified) may sign today: its newest binding flags it
+/// for signing, has not expired, and no revocation was made for it.
+fn may_sign(sub: &pgp::composed::SignedPublicSubKey) -> Result<()> {
+    use pgp::packet::SignatureType;
+    use pgp::types::KeyDetails;
+    let of = |t| sub.signatures.iter().filter(move |s| s.typ() == Some(t));
+    if of(SignatureType::SubkeyRevocation).next().is_some() {
+        bail!("the key is revoked");
+    }
+    let binding = of(SignatureType::SubkeyBinding)
+        .max_by_key(|s| s.created().map(|t| t.as_secs()))
+        .context("the key has no binding signature")?;
+    if !binding.key_flags().sign() {
+        bail!("the key is not for signing");
+    }
+    // Zero is no expiry.
+    if let Some(valid) = binding.key_expiration_time().filter(|d| d.as_secs() > 0) {
+        let expires = u64::from(sub.key.created_at().as_secs()) + u64::from(valid.as_secs());
+        let now = pgp::types::Timestamp::now().as_secs();
+        if expires <= u64::from(now) {
+            bail!("the key expired");
+        }
+    }
     Ok(())
 }
 
@@ -1103,11 +1199,19 @@ pub fn verify_detached_signature(
         let Ok((key, _)) = SignedPublicKey::from_string(armor) else {
             continue;
         };
+        // shortcut: a revoked primary key is refused, its expiry is not read (the self
+        // signatures of its user ids would have to be weighed); subkeys are checked fully.
+        if !key.details.revocation_signatures.is_empty() {
+            continue;
+        }
         if sig.verify(&key.primary_key, data).is_ok() {
             return Ok(());
         }
         for sub in &key.public_subkeys {
-            if sub.verify_bindings(&key.primary_key).is_ok() && sig.verify(&sub.key, data).is_ok() {
+            if sub.verify_bindings(&key.primary_key).is_ok()
+                && may_sign(sub).is_ok()
+                && sig.verify(&sub.key, data).is_ok()
+            {
                 return Ok(());
             }
         }
@@ -1119,31 +1223,56 @@ pub fn verify_detached_signature(
 /// Every entry is extracted so the directory hashes to the zip's `h1:` ([`package_h1`]). Only
 /// plain, unique file names are accepted, so entries like `../x` or `a/b` cannot escape
 /// (zip-slip) and none can pose as oxid's own `.oxid*` files.
+/// The most a provider archive may unpack to (the largest providers are under 1 GiB), and
+/// the most entries it may hold: a zip bomb fails, not the disk.
+const MAX_UNPACKED: u64 = 4 << 30;
+const MAX_ARCHIVE_ENTRIES: usize = 1000;
+
 pub fn extract_provider_archive(archive: &[u8], dest_dir: &Path) -> Result<PathBuf> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))
         .context("Provider archive is not a valid zip")?;
 
     let mut binary_path = None;
     let mut seen = std::collections::HashSet::new();
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        bail!("Refusing provider archive: more than {MAX_ARCHIVE_ENTRIES} entries");
+    }
+    let mut left = MAX_UNPACKED;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let name = entry.name()?.to_string();
+        // One plain file name: no path, drive (`C:x`), stream (`x:y`) or device name (`NUL`,
+        // which Windows opens whatever the directory); duplicates compared as Windows and
+        // macOS do, ignoring case.
+        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit());
         let unsafe_name = !entry.is_file()
             || name.is_empty()
             || name == "."
             || name == ".."
-            || name.contains(['/', '\\', '\n'])
+            || !(name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._+_-".contains(&b))
+            || device
             || name.starts_with(OXID_FILE_PREFIX)
-            || !seen.insert(name.clone());
+            || !seen.insert(name.to_ascii_lowercase());
         if unsafe_name {
             bail!("Refusing provider archive: unsafe entry name '{}'", name);
         }
         let out_path = dest_dir.join(&name);
         let mut outfile = std::fs::File::create(&out_path)
             .with_context(|| format!("Failed to create {}", out_path.display()))?;
-        std::io::copy(&mut entry, &mut outfile)
+        let written = std::io::copy(&mut std::io::Read::take(&mut entry, left + 1), &mut outfile)
             .with_context(|| format!("Failed to extract {}", name))?;
+        if written > left {
+            bail!(
+                "Refusing provider archive: it unpacks to more than {} MiB",
+                MAX_UNPACKED >> 20
+            );
+        }
+        left -= written;
 
         // Provider binaries are named terraform-provider-<type>_v<version>
         if name.starts_with("terraform-provider-") {

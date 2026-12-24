@@ -3712,6 +3712,7 @@ fn state_and_log_files_are_owner_only() {
         }
     }
 
+    // A database others may read is a warning; the user's own log file is made 0600 (#171).
     for path in [".oxid/oxid.db", "logs/oxid.log"] {
         std::fs::set_permissions(
             dir.path().join(path),
@@ -3720,13 +3721,16 @@ fn state_and_log_files_are_owner_only() {
         .unwrap();
     }
     let out = ok(oxid(dir.path(), &["plan", "--log-file", "logs/oxid.log"]));
-    for path in [".oxid/oxid.db", "logs/oxid.log"] {
-        assert!(
-            out.contains(&format!("{path} is readable by other users")),
-            "{path}: {out}"
-        );
-        assert_eq!(mode(path), 0o644, "{path} left as it was");
-    }
+    assert!(
+        out.contains(".oxid/oxid.db is readable by other users"),
+        "{out}"
+    );
+    assert_eq!(mode(".oxid/oxid.db"), 0o644, "the database left as it was");
+    assert!(
+        out.contains("was readable by other users (mode 644); it is now 0600"),
+        "{out}"
+    );
+    assert_eq!(mode("logs/oxid.log"), 0o600, "{out}");
 }
 
 /// Global options work before or after the subcommand, `-name` spelling included.

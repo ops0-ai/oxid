@@ -1,5 +1,5 @@
 //! Windows support (design 0008, section 7): providers reached over go-plugin's AutoMTLS (on
-//! every platform here, through the debug switch `OXID_TEST_AUTOMTLS`), and on Windows the
+//! every platform since 0.11.2), and on Windows the
 //! `cmd /C` default of `local-exec`, owner-only state files and the home directory of the
 //! path functions. Uses the real hashicorp/null provider (downloaded on first use).
 
@@ -19,14 +19,14 @@ terraform {
 resource "null_resource" "a" {}
 "#;
 
-/// With AutoMTLS asked for, oxid sends its certificate, the provider answers with its own in
-/// the handshake, and every call goes over mutual TLS (before, oxid never asked, so a
-/// Windows provider was called in plaintext on a loopback port any local user can reach).
+/// oxid sends its certificate, the provider answers with its own in the handshake, and every
+/// call goes over mutual TLS, on every platform (#98: before, only on Windows, so a unix
+/// socket another local user could reach was called in plaintext).
 #[test]
 fn providers_are_called_over_mutual_tls() {
     let p = Project::new(&Db::Sqlite, NULL);
     ok(p.run(&["init"], &[]));
-    let env = [("OXID_TEST_AUTOMTLS", "1"), ("TF_LOG", "info")];
+    let env = [("TF_LOG", "info")];
     let out = ok(p.run(&["apply", "--auto-approve"], &env));
     assert!(out.contains("(mutual TLS)"), "{out}");
     assert!(out.contains("1 added"), "{out}");

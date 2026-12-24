@@ -2052,9 +2052,49 @@ fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Value>
         ctx.module_level(),
         ctx.scope.absolute(&format!("local.{name}")),
     )?;
-    let v = eval_expr(expr, &child).with_context(|| format!("in local.{}", name))?;
+    // Each local of a chain is a level of recursion: deep chains continue on a fresh stack.
+    let v = match child.local_stack.len() % LOCALS_PER_STACK == 16 {
+        true => on_fresh_stack(|| eval_expr(expr, &child)),
+        false => eval_expr(expr, &child),
+    };
+    let v = v.with_context(|| format!("in local.{}", name))?;
     cache(ctx, name, &v);
     Ok(v)
+}
+
+/// The most locals, module variables and outputs evaluated inside one another (OpenTofu has
+/// no limit; this bounds the threads and memory a chain takes).
+const MAX_LOCAL_CHAIN: usize = 4096;
+
+/// The levels of a chain of locals evaluated on one thread's stack (see [`on_fresh_stack`]):
+/// one level takes some 10 KiB in a debug build.
+const LOCALS_PER_STACK: usize = 256;
+
+/// `f` on a new thread with a 32 MiB stack, carrying this thread's evaluation state
+/// ([`MARKED_SEEN`], [`TEMPLATE_DEPTH`]) there and back.
+fn on_fresh_stack(f: impl FnOnce() -> Result<Value> + Send) -> Result<Value> {
+    use std::cell::Cell;
+    let (seen, depth) = (MARKED_SEEN.with(Cell::get), TEMPLATE_DEPTH.with(Cell::get));
+    let joined = std::thread::scope(|s| {
+        let thread = std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn_scoped(s, move || {
+                MARKED_SEEN.with(|c| c.set(seen));
+                TEMPLATE_DEPTH.with(|d| d.set(depth));
+                (f(), MARKED_SEEN.with(Cell::get))
+            });
+        thread.map(|t| t.join())
+    });
+    match joined {
+        Ok(Ok((v, seen))) => {
+            MARKED_SEEN.with(|c| c.set(seen));
+            v
+        }
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(e) => Err(anyhow::anyhow!(
+            "cannot start a thread to evaluate a long chain of local values: {e}"
+        )),
+    }
 }
 
 /// The value `key` names in `ctx`'s cache (see [`EvalContext::locals`]).
@@ -2081,6 +2121,12 @@ fn enter(mut ctx: EvalContext, address: String) -> Result<EvalContext> {
         return Err(invalid_reference(format!(
             "cycle in local values: {} -> {address}",
             ctx.local_stack.join(" -> ")
+        )));
+    }
+    if ctx.local_stack.len() >= MAX_LOCAL_CHAIN {
+        return Err(unsupported(format!(
+            "{address}: a chain of more than {MAX_LOCAL_CHAIN} local values, module variables \
+             and outputs, each reading the next, is not supported"
         )));
     }
     let in_modules = ctx.local_stack.iter().filter(|a| a.starts_with("module."));

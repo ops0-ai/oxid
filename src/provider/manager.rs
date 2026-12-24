@@ -69,7 +69,8 @@ pub struct ProviderManager {
     cache: ProviderCache,
     registry: RegistryClient,
     /// Running, configured provider instances keyed by `host/namespace/type[.alias]`.
-    connections: Arc<RwLock<HashMap<String, ProviderConnection>>>,
+    /// Each RPC clones its connection out: no lock is held while a provider answers.
+    connections: Arc<RwLock<HashMap<String, Arc<ProviderConnection>>>>,
     /// Schemas by provider binary, shared by all instances (aliases) of that binary.
     schemas: std::sync::Mutex<HashMap<PathBuf, Arc<ProviderSchema>>>,
     /// Packages verified by this process, keyed by `source@constraint`: hashed once per run.
@@ -247,6 +248,7 @@ impl ProviderManager {
             _ => self.registry.host(),
         };
         // Aliases are case-sensitive in Terraform; the registry address is not.
+        let host = crate::provider::registry::normalize_host(host);
         let base = format!("{}/{}/{}", host, namespace, provider_type).to_ascii_lowercase();
         let key = instance_source(&base, alias);
         // A child module's own configuration is its own instance.
@@ -322,8 +324,11 @@ impl ProviderManager {
         // (e.g. registry.opentofu.org).
         let (host_registry, host_cache);
         let (registry, cache) = match source.split('/').collect::<Vec<_>>()[..] {
-            [host, _, _] if !host.eq_ignore_ascii_case(self.registry.host()) => {
-                let host = host.to_ascii_lowercase();
+            [host, _, _]
+                if crate::provider::registry::normalize_host(host)
+                    != crate::provider::registry::normalize_host(self.registry.host()) =>
+            {
+                let host = crate::provider::registry::normalize_host(host);
                 // It becomes a URL host and a cache path component.
                 let valid = !host.is_empty()
                     && !host.starts_with('.')
@@ -363,7 +368,7 @@ impl ProviderManager {
         // too, once per working directory: oxid's record of the check is kept there.)
         // With signature checks explicitly skipped nothing is pinned, so the cache is used as is.
         let needs_pin = registry.pins_hashicorp_key(&namespace)
-            && std::env::var(crate::provider::registry::SKIP_SIGNATURE_ENV).as_deref() != Ok("1");
+            && !crate::provider::registry::skip_signature()?;
         // Hashing a cached package reads the whole binary: keep it off the async workers.
         let lookup = |version: Option<String>| {
             let caches: Vec<ProviderCache> =
@@ -612,7 +617,13 @@ impl ProviderManager {
                             version = %version,
                             "Installing provider from a network mirror"
                         );
-                        let bytes = registry.fetch(archive.as_str(), "provider archive").await?;
+                        let bytes = registry
+                            .fetch(
+                                archive.as_str(),
+                                "provider archive",
+                                super::registry::MAX_LARGE,
+                            )
+                            .await?;
                         let (lock_file, upgrade, readonly) =
                             (lock_file.to_path_buf(), self.upgrade, self.readonly);
                         let (address, v) = (address.clone(), version.clone());
@@ -721,7 +732,9 @@ impl ProviderManager {
                 .with_context(|| format!("Failed to configure provider {}", key))?;
         }
         // A concurrent start of the same instance may have won; dropping ours kills it.
-        self.connections.write().await.entry(key).or_insert(conn);
+        (self.connections.write().await)
+            .entry(key)
+            .or_insert(Arc::new(conn));
         Ok(())
     }
 
@@ -733,7 +746,7 @@ impl ProviderManager {
         version_constraint: &str,
     ) -> Result<Arc<ProviderSchema>> {
         let provider = self.ensure_provider(source, version_constraint).await?;
-        let mut conn = ProviderConnection::start(&provider.binary)
+        let conn = ProviderConnection::start(&provider.binary)
             .await
             .with_context(|| format!("Failed to start provider {}", source))?;
         let schema = self.schema_for(&conn, &provider).await;
@@ -797,10 +810,7 @@ impl ProviderManager {
         if crate::executor::builtin_provider::is_builtin(&key) {
             return Ok(());
         }
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
         conn.validate_resource_config(type_name, config).await
     }
 
@@ -825,11 +835,7 @@ impl ProviderManager {
             );
         }
 
-        let conns = self.connections.read().await;
-        let conn = conns.get(&key).context(format!(
-            "Provider {} not connected. Call get_connection first.",
-            key
-        ))?;
+        let conn = self.connected(&key).await?;
 
         conn.plan_resource_change(
             type_name,
@@ -858,10 +864,7 @@ impl ProviderManager {
             return crate::executor::builtin_provider::apply(type_name, planned_state);
         }
 
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
 
         conn.apply_resource_change(
             type_name,
@@ -890,10 +893,7 @@ impl ProviderManager {
             });
         }
 
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
 
         conn.read_resource(type_name, current_state, private).await
     }
@@ -911,10 +911,7 @@ impl ProviderManager {
             return crate::executor::builtin_provider::upgrade(type_name, version, raw_json);
         }
 
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
 
         conn.upgrade_resource_state(type_name, version, raw_json)
             .await
@@ -932,10 +929,7 @@ impl ProviderManager {
             return crate::executor::builtin_provider::import(type_name, id);
         }
 
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
 
         conn.import_resource(type_name, id).await
     }
@@ -963,10 +957,7 @@ impl ProviderManager {
             )?;
             return Ok((state, Vec::new()));
         }
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
         let json = serde_json::to_vec(source_state)?;
         conn.move_resource_state(
             source_provider,
@@ -1004,10 +995,7 @@ impl ProviderManager {
             return crate::executor::builtin_provider::read(type_name, config, address).await;
         }
 
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
 
         Ok((conn.read_data_source(type_name, config).await?, Vec::new()))
     }
@@ -1023,10 +1011,7 @@ impl ProviderManager {
         if crate::executor::builtin_provider::is_builtin(&key) {
             return Ok(None);
         }
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
         Ok(conn.get_ephemeral_schema(type_name))
     }
 
@@ -1039,10 +1024,7 @@ impl ProviderManager {
         config: &serde_json::Value,
     ) -> Result<crate::provider::protocol::OpenedEphemeral> {
         let key = self.instance_key(source)?;
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
         conn.validate_ephemeral(type_name, config).await?;
         conn.open_ephemeral(type_name, config).await
     }
@@ -1055,10 +1037,7 @@ impl ProviderManager {
         private: Option<Vec<u8>>,
     ) -> Result<(Option<std::time::SystemTime>, Option<Vec<u8>>)> {
         let key = self.instance_key(source)?;
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
         conn.renew_ephemeral(type_name, private).await
     }
 
@@ -1070,10 +1049,7 @@ impl ProviderManager {
         private: Option<Vec<u8>>,
     ) -> Result<()> {
         let key = self.instance_key(source)?;
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .context(format!("Provider {} not connected", key))?;
+        let conn = self.connected(&key).await?;
         conn.close_ephemeral(type_name, private).await
     }
 
@@ -1162,7 +1138,7 @@ impl ProviderManager {
     pub async fn stop_all(&self) -> Result<()> {
         let mut conns = self.connections.write().await;
         // Together: each may take up to its Stop timeout.
-        futures::future::join_all(conns.drain().map(|(key, mut conn)| async move {
+        futures::future::join_all(conns.drain().map(|(key, conn)| async move {
             info!("Stopping provider {}", key);
             if let Err(e) = conn.stop().await {
                 tracing::error!("Failed to stop provider {}: {}", key, e);
@@ -1177,7 +1153,7 @@ impl ProviderManager {
         let key = self.instance_key(source)?;
 
         let mut conns = self.connections.write().await;
-        if let Some(mut conn) = conns.remove(&key) {
+        if let Some(conn) = conns.remove(&key) {
             conn.stop().await?;
         }
         Ok(())
@@ -1193,10 +1169,7 @@ impl ProviderManager {
     /// [`ProviderConnection::function`]).
     pub async fn function(&self, instance: &str, name: &str) -> Result<Option<FunctionSignature>> {
         let key = self.instance_key(instance)?;
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .with_context(|| format!("Provider {key} not connected"))?;
+        let conn = self.connected(&key).await?;
         conn.function(name).await
     }
 
@@ -1208,11 +1181,15 @@ impl ProviderManager {
         args: Vec<Vec<u8>>,
     ) -> Result<FunctionResult> {
         let key = self.instance_key(instance)?;
-        let conns = self.connections.read().await;
-        let conn = conns
-            .get(&key)
-            .with_context(|| format!("Provider {key} not connected"))?;
+        let conn = self.connected(&key).await?;
         conn.call_function(name, args).await
+    }
+
+    /// The running instance `key`, cloned out of the pool: the lock is released before any
+    /// RPC, so one provider that never answers blocks no other start or call.
+    async fn connected(&self, key: &str) -> Result<Arc<ProviderConnection>> {
+        (self.connections.read().await.get(key).cloned())
+            .with_context(|| format!("Provider {key} not connected"))
     }
 
     /// List currently running providers.
@@ -1226,14 +1203,15 @@ impl ProviderManager {
 /// instance key (`host/ns/type.by`, as configuration-level lookups give it) any of its
 /// instances: schemas are per binary.
 fn schema_connection<'a>(
-    conns: &'a HashMap<String, ProviderConnection>,
+    conns: &'a HashMap<String, Arc<ProviderConnection>>,
     key: &str,
 ) -> Option<&'a ProviderConnection> {
     let base = key.strip_suffix("\"]").unwrap_or(key);
-    conns.get(key).or_else(|| {
+    let found = conns.get(key).or_else(|| {
         let instance = format!("{base}[");
         (conns.iter().find(|(k, _)| k.starts_with(&instance))).map(|(_, c)| c)
-    })
+    });
+    found.map(Arc::as_ref)
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

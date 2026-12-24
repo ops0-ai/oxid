@@ -863,8 +863,18 @@ pub fn install_package(
         PackageLocation::Zip(zip) => {
             let bytes =
                 std::fs::read(zip).with_context(|| format!("Failed to read {}", zip.display()))?;
-            unpack_zip(&bytes, staging.path())
-                .with_context(|| format!("Failed to extract {}", zip.display()))?
+            let own = vec![format!("zh:{}", sha256_hex(&bytes)), h1_hash(&bytes)?];
+            // Checked before a byte of it is unpacked.
+            check_lock(
+                &LockFile::load(lock.file)?,
+                &own,
+                address,
+                version,
+                lock.upgrade,
+            )?;
+            extract_provider_archive(&bytes, staging.path())
+                .with_context(|| format!("Failed to extract {}", zip.display()))?;
+            own
         }
         PackageLocation::Dir(dir) => {
             copy_package(dir, staging.path())?;
@@ -894,16 +904,54 @@ pub fn install_mirrored(
             "the archive the mirror served for {address} {version} doesn't match any of the checksums the mirror lists for it"
         );
     }
+    // And against the lock file: a hostile mirror's archive the lock rejects is never
+    // unpacked (a zip bomb would fill the disk first).
+    check_lock(
+        &LockFile::load(lock.file)?,
+        &own,
+        address,
+        version,
+        lock.upgrade,
+    )?;
     let staging = super::cache::staging(target)?;
     extract_provider_archive(bytes, staging.path())?;
     finish(staging, &own, listed, address, version, target, lock)
 }
 
-/// The `zh:` and `h1:` hashes of the provider zip `bytes`, unpacked into `dir`.
-fn unpack_zip(bytes: &[u8], dir: &Path) -> Result<Vec<String>> {
-    let h1 = h1_hash(bytes)?;
-    extract_provider_archive(bytes, dir)?;
-    Ok(vec![format!("zh:{}", sha256_hex(bytes)), h1])
+/// Whether the package with hashes `own` (an `h1:`, and a `zh:` for a zip) may be version
+/// `version` of `address` by the lock file `locked`.
+fn check_lock(
+    locked: &LockFile,
+    own: &[String],
+    address: &str,
+    version: &str,
+    upgrade: bool,
+) -> Result<()> {
+    let Some(locked) = locked.providers.get(address) else {
+        return Ok(());
+    };
+    if locked.version != version {
+        return match upgrade {
+            true => Ok(()),
+            false => Err(super::lockfile::upgrade_required(
+                address,
+                &locked.version,
+                version,
+            )),
+        };
+    }
+    // As OpenTofu: an unpacked package is checked only against hashes of its kind.
+    let zip = own.iter().any(|h| h.starts_with("zh:"));
+    let comparable = match zip {
+        true => !locked.hashes.is_empty(),
+        false => locked.hashes.iter().any(|h| !h.starts_with("zh:")),
+    };
+    if comparable && !own.iter().any(|h| locked.hashes.contains(h)) {
+        bail!(
+            "the local package for {address} {version} doesn't match any of the checksums previously recorded in {LOCK_FILE_NAME} (this might be because the available checksums are for packages targeting different platforms)"
+        );
+    }
+    Ok(())
 }
 
 /// Check the package unpacked in `staging` (its hashes `own`: an `h1:`, and a `zh:` for a zip)
@@ -921,34 +969,7 @@ fn finish(
         .find(|h| h.starts_with("h1:"))
         .context("a package has an h1: hash")?
         .clone();
-    let zip = own.iter().any(|h| h.starts_with("zh:"));
-    let upgrade = lock.upgrade;
-    let check = |lock: &LockFile| -> Result<()> {
-        let Some(locked) = lock.providers.get(address) else {
-            return Ok(());
-        };
-        if locked.version != version {
-            return match upgrade {
-                true => Ok(()),
-                false => Err(super::lockfile::upgrade_required(
-                    address,
-                    &locked.version,
-                    version,
-                )),
-            };
-        }
-        // As OpenTofu: an unpacked package is checked only against hashes of its kind.
-        let comparable = match zip {
-            true => !locked.hashes.is_empty(),
-            false => locked.hashes.iter().any(|h| !h.starts_with("zh:")),
-        };
-        if comparable && !own.iter().any(|h| locked.hashes.contains(h)) {
-            bail!(
-                "the local package for {address} {version} doesn't match any of the checksums previously recorded in {LOCK_FILE_NAME} (this might be because the available checksums are for packages targeting different platforms)"
-            );
-        }
-        Ok(())
-    };
+    let check = |l: &LockFile| check_lock(l, own, address, version, lock.upgrade);
     check(&LockFile::load(lock.file)?)?;
 
     // The first by name, as OpenTofu picks it.

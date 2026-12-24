@@ -1681,7 +1681,7 @@ impl ResourceEngine {
             summary.results.push(NodeResult {
                 node_index: NodeIndex::end(),
                 address,
-                status: NodeStatus::Failed(format!("{e:#}")),
+                status: NodeStatus::Failed(super::eval::mask_run_secrets(&format!("{e:#}"))),
                 outputs: None,
             });
         }

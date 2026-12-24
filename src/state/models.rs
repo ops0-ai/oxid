@@ -1184,15 +1184,24 @@ pub fn set_safe_marks(
     )
 }
 
+/// `what` and where `e` is (line and column) without serde's text, which can quote the
+/// offending value: state and errored-objects files hold secrets.
+pub(crate) fn json_error(what: &str, e: &serde_json::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what}: invalid JSON at line {} column {}",
+        e.line(),
+        e.column()
+    )
+}
+
 impl TfState {
     /// Parse a Terraform state file, refusing what oxid would import wrongly: a format other
     /// than version 4 (Terraform 0.12+; older ones hold no `resources`, so nothing would be
     /// imported) and a module path it cannot read. Deposed objects are not rows: see
     /// [`TfState::deposed_ops`].
     pub(crate) fn parse(state_json: &str) -> anyhow::Result<Self> {
-        use anyhow::Context;
-        let mut state: TfState =
-            serde_json::from_str(state_json).context("Failed to parse .tfstate JSON")?;
+        let mut state: TfState = serde_json::from_str(state_json)
+            .map_err(|e| json_error("Failed to parse .tfstate JSON", &e))?;
         if state.version != Some(4) {
             anyhow::bail!(
                 "Unsupported Terraform state format version {}: oxid reads version 4 (written by \

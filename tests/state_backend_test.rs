@@ -3073,6 +3073,14 @@ fn redacts_database_urls() {
         "postgres://oxid:***@db:5432/oxid"
     );
     assert_eq!(redact_url("postgres://db/oxid"), "postgres://db/oxid");
+    // #114: the keyword form is not a URL; none of it is shown.
+    for keywords in ["host=db password=s3cret", "host=db password='a ?b://c'"] {
+        let shown = redact_url(keywords);
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("?b"),
+            "{shown}"
+        );
+    }
 }
 
 // ─── Postgres ───────────────────────────────────────────────────────────────

@@ -527,7 +527,11 @@ fn spawn_node(
             Err(e) => NodeResult {
                 node_index: idx,
                 address,
-                status: NodeStatus::Failed(format!("{:#}", e)),
+                // Masked once here: the console, the logs, `-json` and `runs` all show it.
+                status: NodeStatus::Failed(crate::executor::eval::mask_run_secrets(&format!(
+                    "{:#}",
+                    e
+                ))),
                 outputs: None,
             },
         };
