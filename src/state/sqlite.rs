@@ -1959,7 +1959,7 @@ impl StateBackend for SqliteBackend {
                     tx.commit()?;
                     batch += 1;
                     drop(conn);
-                    crypto::batch_fault(batch);
+                    crypto::batch_done(batch).await?;
                 }
             }
         }

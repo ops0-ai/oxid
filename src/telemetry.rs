@@ -742,10 +742,11 @@ mod otel {
             let client = self
                 .inner
                 .get_or_init(|| {
-                    // A loopback connect succeeds at once or is refused; Windows retries a
-                    // refused one for about 2 s, past the flush cap, so a dead local collector
-                    // read as a timeout there: 500 ms is plenty.
-                    let connect = match self.loopback {
+                    // Windows retries a refused loopback connect for about 2 s, past the flush
+                    // cap, so a dead local collector read as a timeout there; a live one
+                    // answers at once, so 500 ms is plenty. Elsewhere the connect timeout
+                    // also covers an https collector's TLS handshake, and is left as it is.
+                    let connect = match self.loopback && cfg!(windows) {
                         true => self.timeout.min(Duration::from_millis(500)),
                         false => self.timeout,
                     };

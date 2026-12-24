@@ -30,9 +30,12 @@ fn config() -> String {
     CONFIG.replace("COUNT_ENV", count)
 }
 
-/// After a simulated kill: unix takes the dead run's locks over at once; Windows takes no lock
-/// over early (no reliable boot identifier), so its 2 s lease (`OXID_TEST_LOCK_TTL_SECS`) must
-/// end first.
+/// The killed key change's lease: the default 10 minutes on unix, which therefore proves the
+/// dead holder's lock is taken over at once; 2 s on Windows, which takes no lock over early
+/// (no reliable boot identifier), so the lease must end first.
+const KILLED_TTL: &str = if cfg!(windows) { "2" } else { "600" };
+
+/// After a simulated kill: on Windows, wait for the [`KILLED_TTL`] lease to end.
 fn killed_run_locks_expire() {
     if cfg!(windows) {
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -411,7 +414,7 @@ fn key_lifecycle(db: &Db) {
         &["state", "encryption", "rekey", "-auto-approve"],
         &[
             ("OXID_TEST_FAULT", "kill-encryption-batch:1"),
-            ("OXID_TEST_LOCK_TTL_SECS", "2"),
+            ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
         ],
     );
     assert!(!killed.status.success());
@@ -515,7 +518,7 @@ fn enable_existing(db: &Db) {
         &["state", "encryption", "enable", "-auto-approve"],
         &[
             ("OXID_TEST_FAULT", "kill-encryption-batch:1"),
-            ("OXID_TEST_LOCK_TTL_SECS", "2"),
+            ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
         ],
     );
     assert!(!killed.status.success());
@@ -592,6 +595,61 @@ fn test_enable_existing_workspace_resumes_sqlite() {
 fn test_enable_existing_workspace_resumes_postgres() {
     if let Some(db) = Db::pg() {
         enable_existing(&db);
+    }
+}
+
+/// A key change keeps its leased workspace lock however long it runs: renewed between batches,
+/// also where a batch waits on nothing (SQLite's). Before, a re-encryption longer than the lease
+/// let it expire, and another run could write rows sealed with the key being replaced.
+fn key_change_keeps_its_lease(db: &Db) {
+    let (mut p, _) = project(db);
+    p.unset_env("OXID_STATE_PASSPHRASE");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    // A 1 s lease, and batches of 600 ms each (three tables hold rows): about 1.8 s in all.
+    let mut child = p
+        .cmd(
+            &["state", "encryption", "enable", "-auto-approve"],
+            &[
+                ("OXID_TEST_LOCK_TTL_SECS", "1"),
+                ("OXID_TEST_FAULT", "slow-encryption-batch:all"),
+            ],
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut seen = 0;
+    while child.try_wait().unwrap().is_none() {
+        let expiry = p.query(&format!(
+            "SELECT CAST(expires_at AS TEXT) FROM resource_locks WHERE resource_address = '{}'",
+            oxid::state::models::WORKSPACE_LOCK_ADDRESS
+        ));
+        let now = chrono::Utc::now();
+        // Compared as times (SQLite keeps RFC 3339 text, PostgreSQL a timestamp).
+        for e in expiry.into_iter().flatten() {
+            let at = chrono::DateTime::parse_from_rfc3339(&e)
+                .or_else(|_| chrono::DateTime::parse_from_str(&e, "%Y-%m-%d %H:%M:%S%.f%#z"))
+                .unwrap_or_else(|_| panic!("expires_at {e:?}"));
+            assert!(at > now, "the key change's lock expired while it ran: {e}");
+            seen += 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(seen > 0, "the lock was never seen");
+}
+
+#[test]
+fn test_key_change_keeps_its_lease_sqlite() {
+    key_change_keeps_its_lease(&Db::Sqlite);
+}
+
+#[test]
+fn test_key_change_keeps_its_lease_postgres() {
+    if let Some(db) = Db::pg() {
+        key_change_keeps_its_lease(&db);
     }
 }
 

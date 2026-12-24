@@ -1075,9 +1075,26 @@ impl Reseal {
     }
 }
 
+/// After the n-th committed batch of a re-encryption: the lock renewal and the interrupt
+/// handling of [`crate::state::lock::hold_key_change`] run (a backend's batches may never wait
+/// otherwise, as SQLite's), and an interrupt or a lost lock stops the change here, where a
+/// later run resumes it.
+pub async fn batch_done(n: usize) -> anyhow::Result<()> {
+    batch_fault(n);
+    tokio::task::yield_now().await;
+    match crate::state::lock::stop_requested() {
+        true => Err(crate::state::lock::Interrupted.into()),
+        false => Ok(()),
+    }
+}
+
 /// Debug builds only: `OXID_TEST_FAULT=kill-encryption-batch:<n>` ends the process after the
 /// n-th committed batch of a re-encryption (the resume tests).
-pub fn batch_fault(n: usize) {
+fn batch_fault(n: usize) {
+    // A slow batch that waits on nothing (the lease test): 600 ms without yielding.
+    if crate::executor::test_fault("slow-encryption-batch", "all") {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
     if crate::executor::test_fault("kill-encryption-batch", &n.to_string()) {
         eprintln!("killed after encryption batch {n} (OXID_TEST_FAULT)");
         // A simulated kill (debug builds only): nothing is flushed, as with kill -9.

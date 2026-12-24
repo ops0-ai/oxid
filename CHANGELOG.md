@@ -175,6 +175,10 @@
   as Ctrl-C does; closing the console window stops it at once, as a second Ctrl-C does
   (Windows ends the process seconds later). The locks of a run that was killed are taken over
   when their lease expires (no early takeover on Windows).
+- A key change (`state encryption enable`, `rekey`, `rotate`, `disable`) holds the workspace lock
+  with a lease it renews, as a run does, instead of one that never expires: a key change killed
+  where oxid cannot tell its process is gone (another machine, or Windows) no longer leaves the
+  workspace locked until `oxid state unlock`.
 - On Windows, the CLI configuration is read from `%APPDATA%\tofu.rc` (or `terraform.rc`) and
   `%APPDATA%\terraform.d`, implicit provider directories include `%APPDATA%\terraform.d\plugins`,
   module downloads read `%USERPROFILE%\_netrc`, Google application default credentials come from
