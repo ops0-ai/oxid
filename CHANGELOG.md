@@ -187,6 +187,15 @@
   `%APPDATA%\gcloud`, `pathexpand` falls back to `USERPROFILE`, and
   `abspath`, `basename`, `dirname` and `path.cwd` follow Go's Windows path rules.
 - On Windows, a symlink in a module archive is extracted as a copy of the file it names.
+- **`oxid import tfstate` refuses a state that moved an object the workspace already tracks.**
+  An import only adds rows, so a newer state with `count` added (or a `moved` block) kept
+  `aws_instance.x` and added `aws_instance.x[0]` with the same id, and the next plan destroyed
+  the object as the orphan at `x`. Now an import into a workspace with rows compares each new
+  address's type, provider and id with the rows at other addresses, in the import's
+  transaction, and refuses naming each pair; `oxid sync` replaces the rows on a mirror.
+- **PostgreSQL: importing into an emptied workspace no longer moves its serial back or resets
+  versions to 1.** The serial is the greater of the workspace's and the state's, as on SQLite,
+  so a version a saved plan holds is never repeated.
 
 ## v0.11.0 (2026-12-23)
 

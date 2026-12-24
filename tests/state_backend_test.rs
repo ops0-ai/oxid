@@ -486,6 +486,85 @@ async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(b.get_workspace(ws_name).await.unwrap().unwrap().serial, 0);
 }
 
+/// Terraform state at `serial` with one `aws_instance` instance per (name, index key, id).
+fn instances_state(serial: u64, instances: &[(&str, Option<u64>, &str)]) -> String {
+    let resources: Vec<serde_json::Value> = instances
+        .iter()
+        .map(|(name, key, id)| {
+            let mut instance = json!({ "schema_version": 1, "attributes": { "id": id } });
+            if let Some(key) = key {
+                instance["index_key"] = json!(key);
+            }
+            json!({
+                "mode": "managed", "type": "aws_instance", "name": name,
+                "provider": "provider[\"registry.terraform.io/hashicorp/aws\"]",
+                "instances": [instance],
+            })
+        })
+        .collect();
+    json!({ "version": 4, "serial": serial, "lineage": "l-moved", "resources": resources })
+        .to_string()
+}
+
+/// A newer state that moved an object (`count = 1` added: `x` is `x[0]` now) is not imported
+/// next to the rows: that would track `i-1` twice, and the next plan would destroy it as `x`.
+async fn check_reimport_moved(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    b.import_tfstate(&ws, &instances_state(10, &[("x", None, "i-1")]))
+        .await
+        .unwrap();
+    let moved = instances_state(11, &[("x", Some(0), "i-1"), ("y", None, "i-2")]);
+    let e = b.import_tfstate(&ws, &moved).await.unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("aws_instance.x -> aws_instance.x[0] (aws_instance \"i-1\")")
+            && e.contains("`oxid sync`"),
+        "{e}"
+    );
+    // Nothing written, also not the other, new object.
+    assert_eq!(addresses(b, &ws).await, ["aws_instance.x"]);
+    // Another object at a new address is imported as before.
+    let other = instances_state(11, &[("x", None, "i-1"), ("z", None, "i-3")]);
+    b.import_tfstate(&ws, &other).await.unwrap();
+    assert_eq!(
+        addresses(b, &ws).await,
+        ["aws_instance.x", "aws_instance.z"]
+    );
+}
+
+/// Importing into an emptied workspace keeps the serial (it never goes back) and gives new
+/// versions above every earlier one.
+async fn check_import_into_emptied_workspace(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    b.import_tfstate(&ws, &instances_state(50, &[("x", None, "i-1")]))
+        .await
+        .unwrap();
+    let old = b
+        .get_resource(&ws, "aws_instance.x")
+        .await
+        .unwrap()
+        .unwrap();
+    b.delete_resource(&ws, "aws_instance.x").await.unwrap();
+    let before = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
+    assert!(before >= 50, "{before}");
+    b.import_tfstate(&ws, &instances_state(3, &[("x", None, "i-9")]))
+        .await
+        .unwrap();
+    let after = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
+    assert!(after >= before, "serial went from {before} to {after}");
+    let new = b
+        .get_resource(&ws, "aws_instance.x")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        new.version > old.version,
+        "{} after {}",
+        new.version,
+        old.version
+    );
+}
+
 async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     let serial0 = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
@@ -2296,6 +2375,16 @@ async fn sqlite_versions() {
 }
 
 #[tokio::test]
+async fn sqlite_reimport_moved() {
+    check_reimport_moved(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_import_into_emptied_workspace() {
+    check_import_into_emptied_workspace(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
 async fn sqlite_move() {
     check_move(&sqlite().await, "ws").await;
 }
@@ -3058,6 +3147,20 @@ mod pg {
     async fn pg_versions() {
         let t = pg_or_skip!();
         check_versions(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_reimport_moved() {
+        let t = pg_or_skip!();
+        check_reimport_moved(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_import_into_emptied_workspace() {
+        let t = pg_or_skip!();
+        check_import_into_emptied_workspace(&t.backend().await, "ws").await;
         t.drop().await;
     }
 

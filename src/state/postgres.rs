@@ -697,7 +697,11 @@ impl PostgresBackend {
         .bind(super::lock::process_holder())
         .bind(lineage)
         .bind(state.serial.unwrap_or(0))
-        .bind(adopt)
+        // Never the function's `fresh` path: it set the serial to the state's even below the
+        // workspace's and every version back to 1, so an emptied workspace could repeat
+        // versions a saved plan holds. Without it the serial is the greater of the two, as on
+        // SQLite.
+        .bind(false)
         .execute(conn)
         .await
         .map_err(write_error)?;
@@ -2752,21 +2756,28 @@ impl StateBackend for PostgresBackend {
         let now = Self::now_dt().to_rfc3339();
         // One transaction: a row that fails fails the import, which then writes nothing.
         let mut tx = self.pool.begin().await?;
-        let roots: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT address, resource_type, attributes_json::text FROM resources
-             WHERE workspace_id = $1 AND module_path = '' AND resource_mode = 'managed'",
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT address, module_path, resource_type, provider_source, attributes_json::text
+             FROM resources WHERE workspace_id = $1 AND resource_mode = 'managed'",
         )
         .bind(workspace_id)
         .fetch_all(&mut *tx)
         .await?;
-        let roots = roots
+        let managed = rows
             .into_iter()
-            .map(|(a, t, j)| {
+            .map(|(a, m, t, p, j)| {
                 let j = oxid_keys(serde_json::from_str(&j).unwrap_or_default()).to_string();
-                Ok((a.clone(), t, crypto::open_attrs(k, workspace_id, &a, &j)?))
+                let j = crypto::open_attrs(k, workspace_id, &a, &j)?;
+                Ok((m, (a, t, p, j)))
             })
             .collect::<Result<Vec<_>>>()?;
+        let roots: Vec<_> = (managed.iter())
+            .filter(|(m, _)| m.is_empty())
+            .map(|(_, (a, t, _, j))| (a.clone(), t.clone(), j.clone()))
+            .collect();
         state.refuse_collapsed(&roots)?;
+        let managed: Vec<_> = managed.into_iter().map(|(_, row)| row).collect();
+        state.refuse_moved(&managed)?;
         // Rows already there are skipped (the caller holds the workspace lock).
         let existing: std::collections::HashSet<String> =
             sqlx::query_scalar("SELECT address FROM resources WHERE workspace_id = $1")

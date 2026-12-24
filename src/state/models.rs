@@ -1328,6 +1328,71 @@ impl TfState {
         Ok(())
     }
 
+    /// Refuses an import that would add an address for an object a row already tracks at
+    /// another one (`existing`: address, type, provider, attributes JSON of each managed row):
+    /// the state moved it since those rows were imported (`count` added, a `moved` block). An
+    /// import only adds rows, so the object would be tracked twice, and the next plan would
+    /// destroy it as the orphan at its old address.
+    pub(crate) fn refuse_moved(
+        &self,
+        existing: &[(String, String, String, String)],
+    ) -> anyhow::Result<()> {
+        let id_of = |attrs: &serde_json::Value| {
+            Some(
+                attrs
+                    .get("id")?
+                    .as_str()
+                    .filter(|id| !id.is_empty())?
+                    .to_string(),
+            )
+        };
+        // `namespace/type[.alias]`: oxid stores `hashicorp/aws`, an imported state
+        // `provider["registry.terraform.io/hashicorp/aws"]`, and either registry host.
+        let provider = |stored: &str| {
+            let p = provider_instance(stored).to_lowercase();
+            let parts: Vec<&str> = p.split('/').collect();
+            parts[parts.len().saturating_sub(2)..].join("/")
+        };
+        let held: std::collections::HashMap<(&str, String, String), &str> = existing
+            .iter()
+            .filter_map(|(address, ty, p, attrs)| {
+                let id = id_of(&serde_json::from_str(attrs).ok()?)?;
+                Some(((ty.as_str(), provider(p), id), address.as_str()))
+            })
+            .collect();
+        let addresses: std::collections::HashSet<&str> =
+            existing.iter().map(|(a, ..)| a.as_str()).collect();
+        let mut pairs: Vec<String> = Vec::new();
+        for (address, r, i) in self.instances().filter(|(_, r, _)| r.mode == "managed") {
+            if addresses.contains(address.as_str()) {
+                continue; // kept as it is: an import skips addresses it has
+            }
+            let Some(id) = id_of(&i.attributes) else {
+                continue;
+            };
+            let key = (
+                r.resource_type.as_str(),
+                provider(i.provider_of(r)),
+                id.clone(),
+            );
+            if let Some(old) = held.get(&key) {
+                pairs.push(format!("{old} -> {address} ({} \"{id}\")", r.resource_type));
+            }
+        }
+        pairs.sort();
+        if !pairs.is_empty() {
+            anyhow::bail!(
+                "This state has objects the workspace holds at other addresses: {}. An import \
+                 only adds rows, so each object would be tracked twice, and the next plan would \
+                 destroy it at its old address. On a workspace that mirrors Terraform, `oxid \
+                 sync` replaces the rows with this state; otherwise move them first (`oxid state \
+                 mv OLD NEW`) or import into a new workspace. Nothing was imported.",
+                pairs.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     /// The state's sensitive strings (marked attribute values, sensitive outputs): what an
     /// import into an encrypted workspace looks for in the values that are not marked.
     pub(crate) fn sensitive_strings(&self) -> Vec<String> {

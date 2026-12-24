@@ -1512,20 +1512,29 @@ impl StateBackend for SqliteBackend {
         // One transaction: a row that fails fails the import, which then writes nothing.
         let mut guard = self.conn.lock().unwrap();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let roots: Vec<(String, String, String)> = tx
+        let rows: Vec<(String, String, String, String, String)> = tx
             .prepare(
-                "SELECT address, resource_type, attributes_json FROM resources
-                 WHERE workspace_id = ?1 AND module_path = '' AND resource_mode = 'managed'",
+                "SELECT address, module_path, resource_type, provider_source, attributes_json
+                 FROM resources WHERE workspace_id = ?1 AND resource_mode = 'managed'",
             )?
             .query_map(params![workspace_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<Result<_, _>>()?;
-        let roots = roots
+        let managed = rows
             .into_iter()
-            .map(|(a, t, j)| Ok((a.clone(), t, crypto::open_attrs(k, workspace_id, &a, &j)?)))
+            .map(|(a, m, t, p, j)| {
+                let j = crypto::open_attrs(k, workspace_id, &a, &j)?;
+                Ok((m, (a, t, p, j)))
+            })
             .collect::<Result<Vec<_>>>()?;
+        let roots: Vec<_> = (managed.iter())
+            .filter(|(m, _)| m.is_empty())
+            .map(|(_, (a, t, _, j))| (a.clone(), t.clone(), j.clone()))
+            .collect();
         state.refuse_collapsed(&roots)?;
+        let managed: Vec<_> = managed.into_iter().map(|(_, row)| row).collect();
+        state.refuse_moved(&managed)?;
         let adopt = resource_count(&tx, workspace_id)? == 0;
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
