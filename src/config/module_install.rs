@@ -211,6 +211,20 @@ fn join_subdir(root: &Path, subdir: &str) -> Result<PathBuf> {
     Ok(crate::config::module_source::normalize(&root.join(sub)))
 }
 
+/// [`join_subdir`] for an existing directory, refusing one that resolves outside `root`
+/// through a symlink: what a package's `//subdir` names must stay inside the package.
+fn confined_join(root: &Path, subdir: &str) -> Result<PathBuf> {
+    let dir = join_subdir(root, subdir)?;
+    let inside = match (root.canonicalize(), dir.canonicalize()) {
+        (Ok(r), Ok(d)) => d.starts_with(r) && d.is_dir(),
+        _ => false,
+    };
+    if !inside {
+        bail!("the package has no directory {subdir:?} inside it (or it leads outside)");
+    }
+    Ok(dir)
+}
+
 fn slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -252,8 +266,10 @@ pub(crate) fn installed_dir(
         .is_some_and(|r| {
             r.source == pin.source && r.version == pin.version && r.dir == slash(&dir)
         });
-    let intact =
-        recorded && is_real_dir(&root) && tree_h1(&root).is_ok_and(|h| h == pin.h1) && dir.is_dir();
+    let intact = recorded
+        && is_real_dir(&root)
+        && tree_h1(&root).is_ok_and(|h| h == pin.h1)
+        && confined_join(&root, &pin.subdir).is_ok();
     if !intact {
         bail!("source \"{}\": {RUN_INIT}", redact(&source_str));
     }
@@ -358,7 +374,7 @@ pub async fn install(root: &Path, upgrade: bool) -> Result<()> {
                         .await
                         .with_context(|| addr.clone())?;
                     let root = Path::new(MODULES_DIR).join(&key);
-                    let d = join_subdir(&root, &pin.subdir)?;
+                    let d = confined_join(&root, &pin.subdir)?;
                     let v = pin.version.clone();
                     lock.modules.insert(key.clone(), pin);
                     (d, Some(root), v)
@@ -501,12 +517,7 @@ impl Installer {
         let package_dir = tmp.path().join("package");
         let fetched = self.fetch(package, pin, &package_dir).await?;
         let dir = package_dir.clone();
-        let h1 = tokio::task::spawn_blocking(move || -> Result<String> {
-            remove_git_dirs(&dir)?;
-            check_tree(&dir)?;
-            tree_h1(&dir)
-        })
-        .await??;
+        let h1 = tokio::task::spawn_blocking(move || tree_h1(&dir)).await??;
         if let Some(p) = pin {
             // The location may differ per request (a private registry's signed URL): the
             // content decides.
@@ -524,13 +535,11 @@ impl Installer {
                 );
             }
         }
-        let (module_dir, at) = (join_subdir(&package_dir, &fetched.subdir)?, root.clone());
+        let at = root.clone();
         let location = redact(&fetched.location);
         let subdir = fetched.subdir.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            if !module_dir.is_dir() {
-                bail!("the package {location} has no directory {subdir:?}");
-            }
+            confined_join(&package_dir, &subdir).with_context(|| location)?;
             if let Ok(meta) = std::fs::symlink_metadata(&at) {
                 match meta.file_type().is_symlink() || !meta.is_dir() {
                     true => std::fs::remove_file(&at),
@@ -603,13 +612,21 @@ impl Installer {
                 }
                 _ => bail!("not a remote package"),
             };
-            let from = join_subdir(&raw, &root)?;
+            // Check before moving anything: a symlink on the way to `root` could otherwise
+            // move a directory from outside the package.
+            let from = confined_join(&raw, &root).with_context(|| redact(&location))?;
             if !is_real_dir(&from) {
                 bail!(
                     "the package {} has no directory {root:?}",
                     redact(&location)
                 );
             }
+            let at = from.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                remove_git_dirs(&at)?;
+                check_tree(&at)
+            })
+            .await??;
             std::fs::rename(&from, dest)?;
             if raw.exists() {
                 std::fs::remove_dir_all(&raw)?;

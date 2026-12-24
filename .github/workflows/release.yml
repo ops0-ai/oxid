@@ -5,8 +5,9 @@ on:
     tags:
       - "v*"
 
+# Read-only by default: only `release` and the attest jobs write to the repository.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,7 +37,7 @@ jobs:
             use_cross: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
@@ -47,31 +48,32 @@ jobs:
         run: brew install protobuf
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Install cross (musl targets)
         if: matrix.use_cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        # The cross commit v0.11.0 was built with (its base images are pinned in Cross.toml).
+        run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b
 
-      - name: Cache cargo registry & build
-        uses: actions/cache@v4
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
           key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
 
       - name: Build (cargo)
         if: ${{ !matrix.use_cross }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Build (cross - musl)
         if: matrix.use_cross
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --locked --release --target ${{ matrix.target }}
 
       - name: Package binary
         run: |
@@ -81,7 +83,7 @@ jobs:
           shasum -a 256 ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -96,22 +98,23 @@ jobs:
     strategy:
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, artifact: oxid-linux-amd64, runner: ubuntu-latest, protoc: linux-x86_64 }
-          - { target: aarch64-unknown-linux-gnu, artifact: oxid-linux-arm64, runner: ubuntu-24.04-arm, protoc: linux-aarch_64 }
+          - { target: x86_64-unknown-linux-gnu, artifact: oxid-linux-amd64, runner: ubuntu-latest, protoc: linux-x86_64, protoc_sha256: ed8fca87a11c888fed329d6a59c34c7d436165f662a2c875246ddb1ac2b6dd50 }
+          - { target: aarch64-unknown-linux-gnu, artifact: oxid-linux-arm64, runner: ubuntu-24.04-arm, protoc: linux-aarch_64, protoc_sha256: 99975a8c11b83cd65c3e1151ae1714bf959abc0521acb659bf720524276ab0c8 }
     steps:
       - run: dnf install -y gcc gcc-c++ make git unzip perl-core && dnf clean all
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc and Rust
         run: |
           curl -fsSL https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-${{ matrix.protoc }}.zip -o /tmp/protoc.zip
+          echo "${{ matrix.protoc_sha256 }}  /tmp/protoc.zip" | sha256sum -c -
           unzip -o /tmp/protoc.zip -d /usr/local && chmod +x /usr/local/bin/protoc
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Check the glibc the binary needs
         run: |
@@ -127,7 +130,7 @@ jobs:
           sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -141,30 +144,30 @@ jobs:
     name: Build x86_64-pc-windows-msvc
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc
         run: choco install protoc --no-progress -y
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache cargo registry & build
-        uses: actions/cache@v4
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
           key: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-
 
       - name: Build
         # Stack size and static C runtime come from .cargo/config.toml (no RUSTFLAGS here, which
         # would replace them).
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
 
       - name: Package binary
         shell: pwsh
@@ -175,7 +178,7 @@ jobs:
           [IO.File]::WriteAllText("$zip.sha256", "$hash  $zip`n")
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: oxid-windows-amd64
           path: |
@@ -186,11 +189,13 @@ jobs:
     name: Create Release
     needs: [build, build-gnu, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -262,7 +267,7 @@ jobs:
           EOF
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: "Oxid ${{ steps.version.outputs.VERSION }}"
           body_path: /tmp/release_notes.md
@@ -280,7 +285,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -365,15 +370,15 @@ jobs:
           - { target: x86_64-apple-darwin, artifact: oxid-darwin-amd64 }
           - { target: aarch64-apple-darwin, artifact: oxid-darwin-arm64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download the tarball
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ matrix.artifact }}
           path: artifacts
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-cyclonedx@0.5.10
 
@@ -383,7 +388,7 @@ jobs:
             --target ${{ matrix.target }} --override-filename ${{ matrix.artifact }}.cdx
           mv ${{ matrix.artifact }}.cdx.json artifacts/
 
-      - uses: sigstore/cosign-installer@v4.1.4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign the tarball (keyless, GitHub OIDC)
         run: |
@@ -391,12 +396,12 @@ jobs:
           cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: artifacts/${{ matrix.artifact }}.tar.gz
 
       - name: Attest the SBOM
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: artifacts/${{ matrix.artifact }}.tar.gz
           sbom-path: artifacts/${{ matrix.artifact }}.cdx.json
@@ -420,15 +425,15 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download the zip
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: oxid-windows-amd64
           path: artifacts
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-cyclonedx@0.5.10
 
@@ -438,7 +443,7 @@ jobs:
             --target x86_64-pc-windows-msvc --override-filename oxid-windows-amd64.cdx
           mv oxid-windows-amd64.cdx.json artifacts/
 
-      - uses: sigstore/cosign-installer@v4.1.4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign the zip (keyless, GitHub OIDC)
         run: |
@@ -446,12 +451,12 @@ jobs:
           cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: artifacts/oxid-windows-amd64.zip
 
       - name: Attest the SBOM
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: artifacts/oxid-windows-amd64.zip
           sbom-path: artifacts/oxid-windows-amd64.cdx.json

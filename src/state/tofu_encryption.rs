@@ -347,22 +347,7 @@ pub fn decrypt(
             envelope.encryption_version
         );
     }
-    let (mut at, what) = match target {
-        Target::State => (cfg.state.as_ref(), "a `state` block".to_string()),
-        Target::RemoteState(name) => (
-            name.and_then(|n| {
-                cfg.remote_state_data_sources
-                    .iter()
-                    .find(|(k, _)| k == n)
-                    .map(|(_, t)| t)
-            })
-            .or(cfg.remote_state_default.as_ref()),
-            match name {
-                Some(n) => format!("a `remote_state_data_sources` block (`default`, or `remote_state_data_source \"{n}\"`)"),
-                None => "a `remote_state_data_sources { default { ... } }` block".to_string(),
-            },
-        ),
-    };
+    let (mut at, what) = select(cfg, target);
     if at.is_none() {
         bail!(
             "The state is encrypted (OpenTofu state encryption), and the encryption configuration \
@@ -403,6 +388,53 @@ pub fn decrypt(
             true => "only `unencrypted` methods are configured".to_string(),
             false => errors.join("\n  "),
         }
+    )
+}
+
+/// The block of `cfg` that reads state for `target` (none: its encryption is disabled), and
+/// how to name what is missing.
+fn select<'c>(cfg: &'c EncryptionConfig, target: Target) -> (Option<&'c EncryptionTarget>, String) {
+    match target {
+        Target::State => (cfg.state.as_ref(), "a `state` block".to_string()),
+        Target::RemoteState(name) => (
+            name.and_then(|n| {
+                cfg.remote_state_data_sources
+                    .iter()
+                    .find(|(k, _)| k == n)
+                    .map(|(_, t)| t)
+            })
+            .or(cfg.remote_state_default.as_ref()),
+            match name {
+                Some(n) => format!("a `remote_state_data_sources` block (`default`, or `remote_state_data_source \"{n}\"`)"),
+                None => "a `remote_state_data_sources { default { ... } }` block".to_string(),
+            },
+        ),
+    }
+}
+
+/// OpenTofu's rule for state in plain text: accepted when no block of `cfg` applies to
+/// `target`, else only when its method or a fallback is `unencrypted` (never under
+/// `enforced`, which forbids that method).
+pub fn check_plain(cfg: &EncryptionConfig, target: Target) -> Result<()> {
+    let (Some(first), _) = select(cfg, target) else {
+        return Ok(());
+    };
+    refuse_unencrypted_when_enforced(first)?;
+    let mut at = Some(first);
+    while let Some(t) = at {
+        if reference(t.method.as_ref(), "method").is_ok_and(|(kind, name)| {
+            kind == "unencrypted" && cfg.methods.iter().any(|m| m.kind == kind && m.name == name)
+        }) {
+            return Ok(());
+        }
+        at = t.fallback.as_deref();
+    }
+    bail!(
+        "The state is in plain text, and the encryption configuration reads it without an \
+         `unencrypted` method: refused, as tofu does (encountered unencrypted payload without \
+         unencrypted method configured).\n\
+         To migrate plain state, add `method \"unencrypted\" \"migrate\" {{}}` as a `fallback` \
+         of the target (not with `enforced = true`)."
     )
 }
 

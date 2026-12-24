@@ -196,6 +196,19 @@
 - **PostgreSQL: importing into an emptied workspace no longer moves its serial back or resets
   versions to 1.** The serial is the greater of the workspace's and the state's, as on SQLite,
   so a version a saved plan holds is never repeated.
+- Security: a module's `//subdir` (also one named by an `X-Terraform-Get` answer) must resolve
+  inside the fetched package, and the package is checked before anything is moved. A symlink
+  in a fetched repository can no longer make `oxid init` move, and then delete, a directory
+  outside `.terraform/modules`.
+- Security: state in plain text is refused, as OpenTofu does, where an `encryption` target
+  applies (`state` for `init`, `sync` and `import tfstate`; `remote_state_data_sources` for
+  `terraform_remote_state`) unless its method chain has an `unencrypted` method, and always
+  with `enforced = true`. Before, plain state was read whatever the encryption configuration
+  said.
+- Security: the release workflow runs with read-only repository access except in the jobs that
+  publish and attest, pins its third-party actions to commit SHAs and `cross` to a release,
+  builds with `--locked` without a restored `target/` cache, and checks the protoc download
+  against a pinned SHA-256.
 
 ## v0.11.0 (2026-12-23)
 

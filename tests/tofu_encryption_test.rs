@@ -9,7 +9,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use oxid::state::remote::prepare_tfstate;
+use oxid::state::remote::{prepare_remote_tfstate, prepare_tfstate};
 use oxid::state::tofu_encryption::{decrypt, merge, parse, Target};
 use serde_json::Value;
 
@@ -291,7 +291,7 @@ fn remote_state_reads_its_own_target() {
 
 #[test]
 fn plain_state_is_read_as_it_is() {
-    // Whatever the configuration says about encryption, plain text keeps working.
+    // Without an `encryption` block, plain text is read as it is.
     let plain = read("sha512.plain.json");
     assert_eq!(prepare_tfstate(plain.clone(), None).unwrap(), plain);
     let dir = tempfile::tempdir().unwrap();
@@ -305,6 +305,77 @@ fn plain_state_is_read_as_it_is() {
     assert!(
         e.to_string()
             .contains("no `encryption` block and no TF_ENCRYPTION"),
+        "{e}"
+    );
+}
+
+/// As tofu: plain state is refused where an `encryption` target applies, unless its method
+/// chain has an `unencrypted` method, and always under `enforced`. Per target: `state`
+/// (init, sync, import tfstate) and `remote_state_data_sources` (terraform_remote_state).
+#[test]
+fn plain_state_needs_an_unencrypted_method_where_a_target_applies() {
+    let plain = read("sha512.plain.json");
+    let kp = format!(
+        "key_provider \"pbkdf2\" \"main\" {{ passphrase = \"{P512}\" }}\nmethod \"aes_gcm\" \"main\" {{ keys = key_provider.pbkdf2.main }}\nmethod \"unencrypted\" \"migrate\" {{}}\n"
+    );
+    let dir = |body: &str| {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("main.tf"),
+            format!("terraform {{\n  encryption {{\n{kp}{body}\n  }}\n}}\n"),
+        )
+        .unwrap();
+        d
+    };
+    let aes = "{\n method = method.aes_gcm.main\n}";
+    let fallback =
+        "{\n method = method.aes_gcm.main\n fallback {\n method = method.unencrypted.migrate\n }\n}";
+    for (block, read_plain) in [
+        (format!("state {aes}"), "state"),
+        (format!("state {fallback}"), "state ok"),
+        (
+            "state {\n enforced = true\n method = method.aes_gcm.main\n}".to_string(),
+            "state",
+        ),
+        (
+            format!("remote_state_data_sources {{\n default {aes}\n}}"),
+            "remote",
+        ),
+        (
+            format!("remote_state_data_sources {{\n remote_state_data_source \"r\" {aes}\n}}"),
+            "remote",
+        ),
+        (
+            format!("remote_state_data_sources {{\n default {fallback}\n}}"),
+            "remote ok",
+        ),
+    ] {
+        let d = dir(&block);
+        let state = prepare_tfstate(plain.clone(), Some(d.path()));
+        let remote =
+            prepare_remote_tfstate(plain.clone(), d.path(), "data.terraform_remote_state.r");
+        let (refused, accepted) = match read_plain {
+            "state" => (state, remote),
+            "remote" => (remote, state),
+            _ => {
+                assert_eq!(state.unwrap(), plain, "{block}");
+                assert_eq!(remote.unwrap(), plain, "{block}");
+                continue;
+            }
+        };
+        let e = refused.unwrap_err().to_string();
+        assert!(
+            e.contains("without an `unencrypted` method"),
+            "{block}: {e}"
+        );
+        // The other target is not configured: its encryption is disabled, as in tofu.
+        assert_eq!(accepted.unwrap(), plain, "{block}");
+    }
+    // `enforced` with an `unencrypted` fallback is a configuration error.
+    let d = dir(&fallback.replacen("{\n", "state {\n enforced = true\n", 1));
+    let e = prepare_tfstate(plain.clone(), Some(d.path())).unwrap_err();
+    assert!(
+        e.to_string().contains("Unencrypted method is forbidden"),
         "{e}"
     );
 }
