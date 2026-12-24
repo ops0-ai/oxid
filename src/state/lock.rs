@@ -332,6 +332,28 @@ pub async fn hold_locks<T>(
     ttl_secs: u64,
     work: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    hold(backend, lock_ids, ttl_secs, false, work).await
+}
+
+/// [`hold_locks`] for a key change (`state encryption ...`): the first Ctrl-C stops it at the
+/// next batch boundary (see [`stop_requested`]), where a later run of the command resumes it,
+/// and a change that finishes anyway is a success.
+pub async fn hold_key_change<T>(
+    backend: &dyn super::backend::StateBackend,
+    lock_ids: &[String],
+    ttl_secs: u64,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    hold(backend, lock_ids, ttl_secs, true, work).await
+}
+
+async fn hold<T>(
+    backend: &dyn super::backend::StateBackend,
+    lock_ids: &[String],
+    ttl_secs: u64,
+    key_change: bool,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
     use std::sync::atomic::Ordering;
 
     let lost = std::sync::Mutex::new(None::<anyhow::Error>);
@@ -403,10 +425,12 @@ pub async fn hold_locks<T>(
                 if interrupted || lost_err.is_some() {
                     // Its own error may name a file of unsaved objects: shown, not dropped.
                     if let Err(e) = &out {
-                        eprintln!("Error: {e:#}");
+                        if !e.is::<Interrupted>() {
+                            eprintln!("Error: {e:#}");
+                        }
                     }
                 }
-                if interrupted {
+                if interrupted && !(key_change && out.is_ok() && lost_err.is_none()) {
                     return Err(Interrupted.into());
                 }
                 if let Some(e) = lost_err {
@@ -423,12 +447,19 @@ pub async fn hold_locks<T>(
                 STOP.store(true, Ordering::SeqCst);
                 INTERRUPTED.store(true, Ordering::SeqCst);
                 INTERRUPT.notify_waiters();
-                eprintln!(
-                    "\nInterrupt received: nothing new starts, and providers are asked to stop the \
-                     operations in progress (they usually cancel them). What they report is saved; \
-                     an object a create left half-made is kept as tainted. Press Ctrl-C again to \
-                     stop now, which can leave resources that exist but are not in state."
-                );
+                match key_change {
+                    true => eprintln!(
+                        "\nInterrupt received: the key change stops after the batch in progress; \
+                         run the command again to resume it. Press Ctrl-C again to stop now (it \
+                         resumes the same way)."
+                    ),
+                    false => eprintln!(
+                        "\nInterrupt received: nothing new starts, and providers are asked to stop the \
+                         operations in progress (they usually cancel them). What they report is saved; \
+                         an object a create left half-made is kept as tainted. Press Ctrl-C again to \
+                         stop now, which can leave resources that exist but are not in state."
+                    ),
+                }
             }
         }
     }

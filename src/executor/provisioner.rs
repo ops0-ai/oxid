@@ -200,6 +200,17 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
     if let Some(pid) = pid {
         crate::provider::transport::track_child(pid);
     }
+    // Untracked however this ends, also when its future is dropped early (the child then
+    // dies with it): an interrupt kills only children that are still ours.
+    struct Tracked(Option<u32>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                crate::provider::transport::untrack_child(pid);
+            }
+        }
+    }
+    let tracked = Tracked(pid);
     let kill = |pid: Option<u32>| {
         if let Some(pid) = pid {
             // Not reaped yet: the child is waited for after this.
@@ -247,9 +258,7 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
             }
         }
     };
-    if let Some(pid) = pid {
-        crate::provider::transport::untrack_child(pid);
-    }
+    drop(tracked);
     let status = status.with_context(|| format!("{address}: local-exec: waiting failed"))?;
     if status.success() {
         return Ok(());

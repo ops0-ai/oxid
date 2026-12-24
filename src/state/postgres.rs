@@ -3038,7 +3038,7 @@ impl StateBackend for PostgresBackend {
                 if !plan.dry_run {
                     tx.commit().await?;
                     batch += 1;
-                    crypto::batch_fault(batch);
+                    crypto::batch_done(batch).await?;
                 }
             }
         }
