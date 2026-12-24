@@ -103,7 +103,7 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
             false => parser::hcl_body(&content, file)?,
         };
         if is_override_file(file) {
-            override_files.push((file, body));
+            override_files.push((file, body, lines.blocks));
             continue;
         }
         check_declarations(&mut declared, &body, &lines.blocks, file)?;
@@ -113,10 +113,10 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
             lines,
         });
     }
-    override_files.sort_by_key(|(f, _)| f.file_name().map(|n| n.to_os_string()));
-    for (file, body) in override_files {
+    override_files.sort_by_key(|(f, _, _)| f.file_name().map(|n| n.to_os_string()));
+    for (file, body, lines) in override_files {
         tracing::debug!("Merging override file: {}", file.display());
-        overrides::merge(&mut files, file, body)?;
+        overrides::merge(&mut files, file, body, &lines)?;
     }
 
     for file in files {
@@ -502,9 +502,12 @@ pub(crate) fn merge_terraform_settings(
     main_tf
         .required_providers
         .extend(partial_tf.required_providers);
-    if main_tf.required_version.is_none() {
-        main_tf.required_version = partial_tf.required_version;
-    }
+    // Every block's constraint applies, as in OpenTofu.
+    main_tf.required_version = match (main_tf.required_version.take(), partial_tf.required_version)
+    {
+        (Some(a), Some(b)) => Some(format!("{a}, {b}")),
+        (a, b) => a.or(b),
+    };
     if main_tf.backend.is_none() {
         main_tf.backend = partial_tf.backend;
     }
