@@ -899,9 +899,13 @@ BEGIN
     WHERE l.workspace_id = ws AND l.expires_at IS NOT NULL AND l.expires_at < ts
     RETURNING l.locked_by)
   SELECT ARRAY(SELECT DISTINCT g.locked_by FROM gone g) INTO reclaimed;
-  -- A run whose locks all expired died where no one could tell (another host): crashed, its
-  -- completed_at unknown (NULL), as oxid_release_holder marks one.
-  UPDATE @S@.runs r SET status = 'crashed'
+  -- A run whose locks all expired died, or lost its lease, where no one could tell (another
+  -- host): crashed with error_code lease_expired (maybe still in flight), its completed_at
+  -- unknown (NULL).
+  UPDATE @S@.runs r SET status = 'crashed', error_code = 'lease_expired',
+      error_message = 'its state locks expired (its process stopped renewing them) and '
+                      'another run reclaimed them; operations it had sent to providers may '
+                      'still have been running'
   WHERE r.workspace_id = ws AND r.status = 'running' AND r.holder = ANY (reclaimed)
     AND NOT EXISTS (SELECT 1 FROM @S@.resource_locks l
                     WHERE l.workspace_id = ws AND l.locked_by = r.holder);
@@ -994,6 +998,10 @@ BEGIN
   UPDATE @S@.runs r SET status = 'crashed'
   WHERE r.workspace_id = ws AND r.holder = oxid_release_holder.holder AND r.status = 'running'
     AND (unscoped OR r.db_user = session_user::text);
+  -- Its runs whose lease expired are now known to be gone: no longer possibly in flight.
+  UPDATE @S@.runs r SET error_code = 'unlocked'
+  WHERE r.workspace_id = ws AND r.holder = oxid_release_holder.holder AND r.status = 'crashed'
+    AND r.error_code = 'lease_expired' AND (unscoped OR r.db_user = session_user::text);
   RETURN n;
 END $f$;
 

@@ -102,10 +102,12 @@ impl SqliteBackend {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A run whose locks all expired died where no one could tell (another host): crashed,
-        // its completed_at unknown (NULL), as `release_holder` marks one.
+        // A run whose locks all expired died, or lost its lease, where no one could tell
+        // (another host): crashed with error_code lease_expired (maybe still in flight), its
+        // completed_at unknown (NULL).
         tx.execute(
-            "UPDATE runs SET status = 'crashed'
+            "UPDATE runs SET status = 'crashed', error_code = 'lease_expired',
+                 error_message = 'its state locks expired (its process stopped renewing them) and another run reclaimed them; operations it had sent to providers may still have been running'
              WHERE workspace_id = ?1 AND status = 'running' AND holder IN (
                  SELECT locked_by FROM resource_locks
                  WHERE workspace_id = ?1 AND expires_at IS NOT NULL AND expires_at < ?2)
@@ -709,6 +711,13 @@ impl StateBackend for SqliteBackend {
                 run_status::CRASHED,
                 run_status::RUNNING
             ],
+        )?;
+        // Its runs whose lease expired are now known to be gone: no longer possibly in flight.
+        tx.execute(
+            "UPDATE runs SET error_code = 'unlocked'
+             WHERE workspace_id = ?1 AND holder = ?2 AND status = ?3
+               AND error_code = 'lease_expired'",
+            params![workspace_id, holder, run_status::CRASHED],
         )?;
         tx.commit()?;
         Ok(released)
@@ -1430,6 +1439,24 @@ impl StateBackend for SqliteBackend {
                     run_status::REFUSED,
                     PLAN_OPERATION
                 ],
+                run_from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn get_runs(&self, workspace_id: &str, run_ids: &[String]) -> Result<Vec<RunRecord>> {
+        if run_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs
+             WHERE workspace_id = ?1 AND id IN (SELECT value FROM json_each(?2))"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![workspace_id, serde_json::to_string(run_ids)?],
                 run_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;

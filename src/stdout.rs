@@ -1,13 +1,17 @@
 //! `println!`, `print!`, `eprintln!` and `eprint!` for the whole crate (they shadow std's). A
 //! closed stdout or stderr (`oxid apply | head`, a log forwarder gone) must not kill a run that
 //! holds locks or has an open run row: once [`run_started`] (called before taking locks),
-//! output to it is dropped and the run finishes. Before that, it panics as std's does, and the
-//! panic hook exits quietly (141).
+//! output to it fails (a closed pipe, or a terminal hung up, which fails with EIO) is dropped and
+//! the run finishes; so is any output after a SIGHUP, the terminal being gone. Before that, it
+//! panics as std's does, and the panic hook exits quietly (141).
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static RUN_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Set by the SIGHUP handler (see `state::lock::note_interrupts`): the terminal may be gone.
+pub(crate) static HUNG_UP: AtomicBool = AtomicBool::new(false);
 
 /// This process now changes state: from here on, a closed stdout no longer stops it.
 pub fn run_started() {
@@ -38,7 +42,7 @@ fn write(mut out: impl Write, name: &str, args: std::fmt::Arguments<'_>, newline
         }
     });
     if let Err(e) = written {
-        if e.kind() == std::io::ErrorKind::BrokenPipe && RUN_STARTED.load(Ordering::Relaxed) {
+        if RUN_STARTED.load(Ordering::Relaxed) || HUNG_UP.load(Ordering::Relaxed) {
             return;
         }
         drop(out);

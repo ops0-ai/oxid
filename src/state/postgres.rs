@@ -918,27 +918,62 @@ impl PostgresBackend {
             "config_worktree": text(p.revision.worktree.as_ref()),
             "config_hash": text(p.revision.config_hash.as_ref()), "allow_stale": p.allow_stale,
         });
+        // One transaction: a run born finished is never left running (with no locks to
+        // reclaim) by a failure between the two calls.
+        let mut tx = self.pool.begin().await?;
         sqlx::query(&format!(
             "SELECT {}($1, $2)",
             self.function("oxid_begin_run")
         ))
         .bind(workspace_id)
         .bind(run)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(write_error)?;
         if status != run_status::RUNNING {
-            self.complete_run(
+            // Debug builds: the connection lost between the two calls.
+            if crate::executor::test_fault("fail-after-begin-run", "run") {
+                anyhow::bail!("injected failure after beginning the run");
+            }
+            self.finish_run(
+                &mut *tx,
                 &id,
                 status,
-                0,
-                0,
+                (0, 0),
                 refusal.map(|r| r.0),
                 refusal.map(|r| r.1),
             )
             .await?;
         }
+        tx.commit().await?;
         Ok(id)
+    }
+
+    /// `oxid_finish_run` on `ex`: a running run completed, at the database's clock.
+    async fn finish_run<'e, E: sqlx::PgExecutor<'e>>(
+        &self,
+        ex: E,
+        run_id: &str,
+        status: &str,
+        (succeeded, failed): (i32, i32),
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(&format!(
+            "SELECT {}($1, $2, $3, $4, $5, $6, $7)",
+            self.function("oxid_finish_run")
+        ))
+        .bind(run_id)
+        .bind(status)
+        .bind(succeeded)
+        .bind(failed)
+        .bind(error_code)
+        .bind(error_message)
+        .bind(Self::now_dt())
+        .execute(ex)
+        .await
+        .map_err(write_error)?;
+        Ok(())
     }
 
     /// The migrations still pending, and the write functions when the database's are older
@@ -950,22 +985,24 @@ impl PostgresBackend {
         enforced: Option<&roles::Enforcement>,
     ) -> Result<(Vec<i64>, Vec<i64>)> {
         let mut tx = self.pool.begin().await?;
-        // Serialize concurrent migrators (key is arbitrary but fixed). Waited for without
-        // bound: another migrator may run long.
+        // No statement bound in this transaction (the session's is 5 minutes): a data
+        // migration scales with history, and another runner waits for it below.
+        sqlx::query("SET LOCAL statement_timeout = 0")
+            .execute(&mut *tx)
+            .await?;
+        // Serialize concurrent migrators (key is arbitrary but fixed), waited for without
+        // bound: another migrator may run long, and this one then finds nothing pending.
         sqlx::query("SELECT pg_advisory_xact_lock(7364913829101)")
             .execute(&mut *tx)
             .await?;
-        // Then no statement bound (a data migration scales with history), but no wait behind
-        // another session's lock for longer than MIGRATION_LOCK_TIMEOUT: while DDL waits, every
-        // other query on its table queues behind it.
+        // But no wait behind another session's table lock for longer than
+        // MIGRATION_LOCK_TIMEOUT: while DDL waits, every other query on its table queues behind
+        // it.
         sqlx::query(&format!(
             "SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'"
         ))
         .execute(&mut *tx)
         .await?;
-        sqlx::query("SET LOCAL statement_timeout = 0")
-            .execute(&mut *tx)
-            .await?;
         if let Some(e) = enforced {
             // New objects are the owner role's.
             sqlx::query(&format!("SET LOCAL ROLE {}", e.owner_role))
@@ -1438,6 +1475,16 @@ fn read_jsonb_as_string(row: &sqlx::postgres::PgRow, col: &str, default: &str) -
 #[async_trait]
 impl StateBackend for PostgresBackend {
     // ─── Initialization ─────────────────────────────────────────────────────
+
+    async fn functions_update(&self) -> Result<Option<(i64, i64)>> {
+        let mut conn = self.pool.acquire().await?;
+        if !applied_versions(&mut conn).await?.contains(&13) {
+            return Ok(None); // migration 13 installs them
+        }
+        let installed = functions_version(&mut conn, &self.schema).await?;
+        let bundled = postgres_schema::PG_FUNCTIONS_VERSION;
+        Ok((installed < bundled).then_some((installed, bundled)))
+    }
 
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>> {
         // A TEXT-typed attributes_json is a pre-release schema that never shipped.
@@ -2532,21 +2579,15 @@ impl StateBackend for PostgresBackend {
         error_code: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(&format!(
-            "SELECT {}($1, $2, $3, $4, $5, $6, $7)",
-            self.function("oxid_finish_run")
-        ))
-        .bind(run_id)
-        .bind(status)
-        .bind(resources_succeeded)
-        .bind(resources_failed)
-        .bind(error_code)
-        .bind(error_message)
-        .bind(Self::now_dt())
-        .execute(&self.pool)
+        self.finish_run(
+            &self.pool,
+            run_id,
+            status,
+            (resources_succeeded, resources_failed),
+            error_code,
+            error_message,
+        )
         .await
-        .map_err(write_error)?;
-        Ok(())
     }
 
     async fn record_refused_run(
@@ -2666,6 +2707,23 @@ impl StateBackend for PostgresBackend {
         .fetch_all(&self.pool)
         .await?;
 
+        Ok(rows.iter().map(run_from_row).collect())
+    }
+
+    async fn get_runs(&self, workspace_id: &str, run_ids: &[String]) -> Result<Vec<RunRecord>> {
+        if run_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, started_at, completed_at, status, operation,
+                    resources_planned, resources_succeeded, resources_failed, error_message, holder,
+                    agent_id, error_code
+             FROM runs WHERE workspace_id = $1 AND id = ANY ($2)",
+        )
+        .bind(workspace_id)
+        .bind(run_ids)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.iter().map(run_from_row).collect())
     }
 

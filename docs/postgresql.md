@@ -170,6 +170,20 @@ Rolling out a 0.11 patch release to a team that shares one database:
    refused run (0.11.2's functions begin only running runs for scoped logins); it says so in a
    warning and goes on.
 
+While both versions run, two things keep their 0.11.1 behaviour for the older binaries:
+
+- A key change (`oxid state encryption enable`, `rekey`, `disable`) run with a 0.11.1 binary
+  uses the older, unfenced re-encryption call: it does not check, batch by batch, that its
+  workspace lock is still held and that each row is still the version it read. Run key changes
+  with the new binary.
+- An apply stores the root outputs only if no other run wrote the workspace's state while they
+  were evaluated (from 0.11.2, on any binary's write). When one did, the apply leaves the stored
+  outputs as they were and says so in a warning; the next apply (or `oxid apply
+  -refresh-only`) stores them.
+
+`oxid state migrate --dry-run` lists a due update of the write functions as well as pending
+migrations.
+
 `runs.oxid_version` shows which versions wrote runs recently:
 `SELECT oxid_version, max(started_at) FROM runs GROUP BY 1 ORDER BY 2 DESC`.
 

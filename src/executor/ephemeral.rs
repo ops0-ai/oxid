@@ -487,7 +487,7 @@ pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManage
         let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
             signal(SignalKind::interrupt()),
             signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
+            crate::state::lock::hangup_signal(),
         ) else {
             return;
         };
@@ -498,7 +498,7 @@ pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManage
                 tokio::select! {
                     _ = int.recv() => {}
                     _ = term.recv() => {}
-                    _ = hup.recv() => {}
+                    _ = crate::state::lock::hangup(&mut hup) => {}
                 }
                 if crate::stdout::is_run_started() {
                     continue;
@@ -514,7 +514,7 @@ pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManage
                     _ = closing => {}
                     _ = int.recv() => {}
                     _ = term.recv() => {}
-                    _ = hup.recv() => {}
+                    _ = crate::state::lock::hangup(&mut hup) => {}
                 }
                 // shortcut: telemetry (the binary's) is not flushed on this exit; route it
                 // through `telemetry::exit` if interrupted plans must export their spans.
