@@ -200,3 +200,8 @@ Importing state that OpenTofu encrypted is separate: `init`, `sync`, `import tfs
 setting oxid does not support (`azure_vault`, pbkdf2 `chain`, aws_kms `assume_role`) is refused
 by name, naming the way around it: pipe the state in decrypted by tofu, never writing it to disk,
 with `tofu state pull | oxid import tfstate -`.
+
+As in OpenTofu, state in plain text is refused where an encryption target applies (`state` for
+`init`, `sync` and `import tfstate`; `remote_state_data_sources` for `terraform_remote_state`),
+unless that target's method or one of its fallbacks is `unencrypted`, and always with
+`enforced = true`. A configuration without that target reads plain state as it is.

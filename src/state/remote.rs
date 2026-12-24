@@ -225,8 +225,9 @@ fn refuse_non_literal(backend: &BackendConfig) -> Result<()> {
 
 /// Terraform state JSON made ready to import or read: OpenTofu-encrypted state decrypted with
 /// the configuration's `encryption` block merged with `TF_ENCRYPTION` (design 0007 section
-/// 5.9), then checked ([`check_importable_tfstate`]). State in plain text is returned as it is,
-/// whatever the encryption configuration says. `config_path`: the configuration being imported
+/// 5.9), then checked ([`check_importable_tfstate`]). State in plain text is returned as it is
+/// unless an encryption target applies without an `unencrypted` method, as in tofu
+/// ([`tofu_encryption::check_plain`]). `config_path`: the configuration being imported
 /// into (`init`, `sync`, `import tfstate`), whose `state` target decrypts; `None` for
 /// `terraform_remote_state` without its address, read with `TF_ENCRYPTION`'s
 /// `remote_state_data_sources { default }` only (see [`prepare_remote_tfstate`]).
@@ -260,11 +261,6 @@ fn prepare(
     config_path: Option<&std::path::Path>,
     target: Target,
 ) -> Result<String> {
-    if !tofu_encryption::is_encrypted(&state_json) {
-        check_importable_tfstate(&state_json)?;
-        return Ok(state_json);
-    }
-    // Read only now: plain state never needs the configuration's encryption or variables.
     let workspace = match config_path {
         Some(path) if crate::config::loader::detect_mode(path) == ConfigMode::Hcl => Some(
             crate::hcl::parse_directory(path)
@@ -275,7 +271,15 @@ fn prepare(
     let configured = (workspace.as_ref())
         .and_then(|w| w.terraform_settings.as_ref())
         .and_then(|t| t.encryption.clone());
-    let Some(cfg) = tofu_encryption::merge(configured, tofu_encryption::from_env()?) else {
+    let cfg = tofu_encryption::merge(configured, tofu_encryption::from_env()?);
+    if !tofu_encryption::is_encrypted(&state_json) {
+        if let Some(cfg) = &cfg {
+            tofu_encryption::check_plain(cfg, target)?;
+        }
+        check_importable_tfstate(&state_json)?;
+        return Ok(state_json);
+    }
+    let Some(cfg) = cfg else {
         bail!(
             "The state is encrypted (OpenTofu state encryption), and no encryption is \
              configured to read it: no `encryption` block and no TF_ENCRYPTION.\n\

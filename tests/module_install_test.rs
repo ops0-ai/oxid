@@ -820,6 +820,33 @@ fn test_git_escaping_symlink_refused() {
     assert!(!p.path().join(".terraform/modules/g").exists());
 }
 
+/// A `//subdir` reached through a symlink in the fetched tree must not move, or later delete,
+/// a directory outside it.
+#[cfg(unix)]
+#[test]
+fn test_terraform_get_subdir_through_escaping_symlink_refused() {
+    let victim = tempfile::tempdir().unwrap();
+    std::fs::create_dir(victim.path().join("target")).unwrap();
+    std::fs::write(victim.path().join("target/keep.tf"), CHILD).unwrap();
+    let repo = git_repo(&[("main.tf", CHILD)]);
+    std::os::unix::fs::symlink(victim.path(), repo.path().join("a")).unwrap();
+    commit(repo.path(), &[], "evil");
+    let server = Server::start();
+    let location = format!("git::{}//a/target", file_url(repo.path()));
+    server.route("/m", 200, &[("X-Terraform-Get", &location)], b"");
+    let p = Project::new(&format!(
+        "module \"m\" {{\n  source = \"http://{}/m\"\n}}\n",
+        server.host()
+    ));
+    let e = p.init_err();
+    assert!(e.contains("outside"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(victim.path().join("target/keep.tf")).unwrap(),
+        CHILD
+    );
+    assert!(!p.path().join(".terraform/modules/m").exists());
+}
+
 /// Submodules may not use file://, ext:: or git:// transports, even when the user's git
 /// configuration allows file://.
 #[test]
