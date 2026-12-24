@@ -222,9 +222,13 @@ output "out" {
         start[0].starts_with("terraform_data.a: Destroying... [id="),
         "{start:?}"
     );
-    assert_eq!(
-        texts(&msgs, "apply_complete"),
-        ["terraform_data.a: Destruction complete after 0s"]
+    // The elapsed seconds depend on the runner.
+    let done = texts(&msgs, "apply_complete");
+    assert!(
+        done.len() == 1
+            && done[0].starts_with("terraform_data.a: Destruction complete after ")
+            && done[0].ends_with('s'),
+        "{done:?}"
     );
     assert_eq!(
         of_type(&msgs, "change_summary").last().unwrap()["@message"],
