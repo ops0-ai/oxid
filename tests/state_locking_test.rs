@@ -330,11 +330,11 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
 }
 
 /// Lock renewal that fails (the database refuses, or hangs past the next renewal) stops the
-/// run: what is in flight finishes, nothing new starts, and the command fails saying state
-/// may need reconciling (before, a failed renewal was only logged, and a hung one never ended,
-/// while the leases ran out). Its 8s lease is never renewed, so the in-flight object, done
-/// long after it ran out, is fenced off into the errored file: no outcome depends on timing
-/// but the stop (by about 4s) coming before the 20s create ends.
+/// run as a first Ctrl-C does: nothing new starts, providers are sent Stop for what is in
+/// flight (another run may soon take the locks and change the same objects), and the command
+/// fails saying state may need reconciling. Before, a failed renewal was only logged and a
+/// hung one never ended; then (0.11.1) the run stopped but let the 20s create run to its end.
+/// The time provider cancels its sleep on Stop, so the run ends well before the 20s.
 #[test]
 fn a_failed_lock_renewal_stops_the_run() {
     for (fault, says) in [
@@ -348,20 +348,36 @@ resource "null_resource" "after" {{ triggers = {{ t = time_sleep.slow.id }} }}
 "#
         ));
         ok(oxid(dir.path(), &["init"]));
+        let log = dir.path().join("oxid.log");
         // Renewed every 2s: the first renewal fails while time_sleep.slow is in flight.
         let env = [("OXID_TEST_LOCK_TTL_SECS", "8"), ("OXID_TEST_FAULT", fault)];
-        let out = fails(oxid_env(dir.path(), &["apply", "--auto-approve"], &env));
+        let start = std::time::Instant::now();
+        let args = [
+            "apply",
+            "--auto-approve",
+            "--log-file",
+            log.to_str().unwrap(),
+        ];
+        let out = fails(oxid_env(dir.path(), &args, &env));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(18),
+            "{fault}: the create was not stopped: {out}"
+        );
         assert!(
             out.contains("could not be renewed") && out.contains(says),
             "{fault}: {out}"
         );
+        assert!(out.contains("providers are asked to stop"), "{out}");
         assert!(out.contains("oxid plan"), "{out}");
-        // In flight: finished, kept for `oxid state recover`. Not started: never started.
-        assert!(rows(dir.path()).is_empty(), "{fault}: {out}");
-        let files = errored_files(dir.path());
-        assert_eq!(files.len(), 1, "{fault}: {out}");
-        let saved = std::fs::read_to_string(&files[0]).unwrap();
-        assert!(saved.contains("time_sleep.slow"), "{saved}");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("sending Stop to the provider"),
+            "{fault}: {logged}"
+        );
+        // In flight: cancelled (nothing to save) or, if it answered first, kept in state or for
+        // `oxid state recover`. Not started: never started.
+        let saved = rows(dir.path()).len() + errored_files(dir.path()).len();
+        assert!(saved <= 1, "{fault}: {out}");
         assert!(
             !out.contains("null_resource.after: Creating"),
             "{fault}: {out}"

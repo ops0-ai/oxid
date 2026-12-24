@@ -371,6 +371,16 @@ fn with_search_path(url: &str, schema: &str) -> String {
     format!("{url}{separator}options=-c search_path%3D{schema}")
 }
 
+/// Whether the first schema of `search_path` (a setting's text) is `schema`, as PostgreSQL
+/// folds an unquoted name.
+fn search_path_starts_with(search_path: &str, schema: &str) -> bool {
+    let first = search_path.split(',').next().unwrap_or_default().trim();
+    match first.strip_prefix('"').and_then(|f| f.strip_suffix('"')) {
+        Some(quoted) => quoted == schema,
+        None => first.to_lowercase() == schema,
+    }
+}
+
 /// Identifiers interpolated into SQL: letters, digits and `_`, not starting with a digit.
 fn is_identifier(name: &str) -> bool {
     !name.is_empty()
@@ -391,11 +401,21 @@ impl PostgresBackend {
             );
         }
         let conn_str = with_search_path(connection_string, schema);
+        // Debug builds: `OXID_TEST_DROP_PG_OPTIONS` connects without the startup options, as a
+        // pooler that ignores them does (the test of the search_path check below).
+        #[cfg(debug_assertions)]
+        let conn_str = match std::env::var_os("OXID_TEST_DROP_PG_OPTIONS") {
+            Some(_) => connection_string.to_string(),
+            None => conn_str,
+        };
 
-        // Bounded statements, and server-side keepalives that end the session (and its locks)
-        // of a client gone without closing it. Set after connecting, not as startup options
-        // (which poolers such as PgBouncer refuse); settings the URL sets are left to it.
+        // Bounded statements, READ COMMITTED (the write functions refuse other levels, which a
+        // database or role may make the default), and server-side keepalives that end the
+        // session (and its locks) of a client gone without closing it. Set after connecting,
+        // not as startup options (which poolers such as PgBouncer refuse); settings the URL
+        // sets are left to it.
         let settings: Vec<String> = [
+            ("default_transaction_isolation", "'read committed'"),
             ("statement_timeout", "'5min'"),
             ("tcp_keepalives_idle", "60"),
             ("tcp_keepalives_interval", "10"),
@@ -412,8 +432,11 @@ impl PostgresBackend {
         }
         let verified = matches!(options.get_ssl_mode(), PgSslMode::VerifyFull);
         let max = pool_max(std::env::var(POOL_MAX_ENV).ok().as_deref())?;
+        let acquire = acquire_timeout(std::env::var(ACQUIRE_TIMEOUT_ENV).ok().as_deref())?;
         let pool = PgPoolOptions::new()
             .max_connections(max)
+            // Also the first connect's bound: a serverless database waking up can take a while.
+            .acquire_timeout(acquire)
             .after_connect(move |conn, _| {
                 let settings = settings.clone();
                 Box::pin(async move {
@@ -432,6 +455,24 @@ impl PostgresBackend {
                     if verified { TLS_HINT } else { "" }
                 )
             })?;
+
+        // Tables are named unqualified: on another schema (a pooler that drops the `options`
+        // startup parameter) oxid would read and write that one's state.
+        if schema != "public" && !schema.is_empty() {
+            let path: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+                .fetch_one(&pool)
+                .await?;
+            if !search_path_starts_with(&path, &schema.to_lowercase()) {
+                anyhow::bail!(
+                    "The PostgreSQL connection's search_path is \"{path}\", not oxid's schema \
+                     {schema} (OXID_DATABASE_SCHEMA), so oxid refuses it rather than read or \
+                     write another schema's state. oxid selects the schema with the `options` \
+                     startup parameter: a connection pooler that drops it (PgBouncer's \
+                     ignore_startup_parameters = options) must pass it, or connect to \
+                     PostgreSQL directly."
+                );
+            }
+        }
 
         // Create schema if non-public
         if schema != "public" && !schema.is_empty() {
@@ -482,6 +523,11 @@ impl PostgresBackend {
     /// The pool's connection limit (`OXID_PG_POOL_MAX`).
     pub fn max_connections(&self) -> u32 {
         self.pool.options().get_max_connections()
+    }
+
+    /// How long the pool waits for a connection (see [`acquire_timeout`]).
+    pub fn acquire_timeout(&self) -> std::time::Duration {
+        self.pool.options().get_acquire_timeout()
     }
 
     /// The schema oxid's tables live in.
@@ -833,8 +879,9 @@ impl PostgresBackend {
     }
 
     /// The one INSERT of a run row, and the only write of its provenance columns (design 0006,
-    /// 3.2). A run that is not `running` is recorded already completed; `refusal` is its error
-    /// code and message. `db_user` is left to its column default (`session_user`).
+    /// 3.2). A run that is not `running` is begun running and completed at once (the database
+    /// begins only running runs for scoped logins, and stamps both times); `refusal` is its
+    /// error code and message. `db_user` is left to its column default (`session_user`).
     /// PostgreSQL rejects NUL in TEXT and JSONB, so NULs in the provenance columns are dropped
     /// here too (the sanitizer should have removed them already); `holder` is stored as given,
     /// as before, because locks are matched by it.
@@ -851,7 +898,7 @@ impl PostgresBackend {
         let text = |v: Option<&String>| v.map(|s| s.replace('\0', ""));
         // `oxid_begin_run` stamps `db_user` (the login) itself, never from here.
         let run = serde_json::json!({
-            "id": id, "started_at": Self::now_dt().to_rfc3339(), "status": status,
+            "id": id, "status": run_status::RUNNING,
             "operation": operation, "resources_planned": resources_planned,
             "error_code": refusal.map(|r| r.0), "error_message": refusal.map(|r| r.1),
             "holder": p.holder, "agent_id": text(p.agent_id.as_ref()),
@@ -880,7 +927,178 @@ impl PostgresBackend {
         .execute(&self.pool)
         .await
         .map_err(write_error)?;
+        if status != run_status::RUNNING {
+            self.complete_run(
+                &id,
+                status,
+                0,
+                0,
+                refusal.map(|r| r.0),
+                refusal.map(|r| r.1),
+            )
+            .await?;
+        }
         Ok(id)
+    }
+
+    /// The migrations still pending, and the write functions when the database's are older
+    /// than [`postgres_schema::PG_FUNCTIONS_VERSION`], in one transaction under the lock that
+    /// serializes migrators (so two binaries starting together install them once). Returns the
+    /// versions applied before and the ones applied now.
+    async fn migrate_locked(
+        &self,
+        enforced: Option<&roles::Enforcement>,
+    ) -> Result<(Vec<i64>, Vec<i64>)> {
+        let mut tx = self.pool.begin().await?;
+        // Serialize concurrent migrators (key is arbitrary but fixed). Waited for without
+        // bound: another migrator may run long.
+        sqlx::query("SELECT pg_advisory_xact_lock(7364913829101)")
+            .execute(&mut *tx)
+            .await?;
+        // Then no statement bound (a data migration scales with history), but no wait behind
+        // another session's lock for longer than MIGRATION_LOCK_TIMEOUT: while DDL waits, every
+        // other query on its table queues behind it.
+        sqlx::query(&format!(
+            "SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SET LOCAL statement_timeout = 0")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(e) = enforced {
+            // New objects are the owner role's.
+            sqlx::query(&format!("SET LOCAL ROLE {}", e.owner_role))
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version BIGINT PRIMARY KEY,
+                applied_at TIMESTAMPTZ NOT NULL
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        // Again under the lock: another runner may have migrated meanwhile.
+        let applied = applied_versions(&mut tx).await?;
+        migration::ensure_known(&applied)?;
+        let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
+        for (version, stmts) in postgres_schema::PG_MIGRATIONS
+            .iter()
+            .filter(|(v, _)| pending.contains(v))
+        {
+            for sql in *stmts {
+                for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    sqlx::query(statement)
+                        .execute(&mut *tx)
+                        .await
+                        .with_context(|| format!("Postgres migration {version} failed"))?;
+                }
+            }
+            if *version == 6 {
+                v6_marks(&mut tx)
+                    .await
+                    .context("Postgres migration 6 failed")?;
+            }
+            if *version == 8 {
+                refresh_views(&mut tx, &self.schema, &["runs", "resource_history"])
+                    .await
+                    .context("Postgres migration 8 failed")?;
+            }
+            if *version == 9 {
+                refresh_views(&mut tx, &self.schema, &["resources"])
+                    .await
+                    .context("Postgres migration 9 failed")?;
+            }
+            if *version == 10 {
+                refresh_views(&mut tx, &self.schema, &["runs"])
+                    .await
+                    .context("Postgres migration 10 failed")?;
+            }
+            if *version == 11 {
+                refresh_views(&mut tx, &self.schema, &["resources", "runs", "workspaces"])
+                    .await
+                    .context("Postgres migration 11 failed")?;
+            }
+            if *version == 12 {
+                pg_v12_dynamic(&mut tx)
+                    .await
+                    .context("Postgres migration 12 failed")?;
+                refresh_views(&mut tx, &self.schema, &["resource_outputs"])
+                    .await
+                    .context("Postgres migration 12 failed")?;
+            }
+            if *version == 13 {
+                refresh_views(
+                    &mut tx,
+                    &self.schema,
+                    &["resource_locks", "resource_history"],
+                )
+                .await
+                .context("Postgres migration 13 failed")?;
+            }
+            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
+                .bind(version)
+                .bind(Self::now_dt())
+                .execute(&mut *tx)
+                .await?;
+        }
+        // The write functions: with migration 13, again after 12 (they know the key table's
+        // columns), and whenever the database's are older than this oxid's.
+        if (applied.contains(&13) || pending.contains(&13))
+            && (pending.contains(&12)
+                || pending.contains(&13)
+                || functions_version(&mut tx, &self.schema).await?
+                    < postgres_schema::PG_FUNCTIONS_VERSION)
+        {
+            // One batch: PL/pgSQL bodies hold `;`. The schema is an identifier.
+            let functions = format!(
+                "{};\nCOMMENT ON FUNCTION {}.{OXID_COMMIT_SIGNATURE} IS '{}{}'",
+                postgres_schema::PG_FUNCTIONS_SQL.replace("@S@", &self.schema),
+                self.schema,
+                postgres_schema::FUNCTIONS_COMMENT,
+                postgres_schema::PG_FUNCTIONS_VERSION
+            );
+            run_batch(&mut tx, &functions)
+                .await
+                .context("Failed to install oxid's PostgreSQL write functions")?;
+        }
+        if let Some(e) = enforced {
+            // `harden` grants them again (CREATE OR REPLACE made them SECURITY INVOKER).
+            roles::harden(&mut tx, &self.schema, e)
+                .await
+                .context("Failed to grant the migrated objects to the writers")?;
+        }
+        tx.commit().await?;
+        Ok((applied, pending))
+    }
+
+    /// A migration that waited [`MIGRATION_LOCK_TIMEOUT`] for another session's lock (and was
+    /// rolled back): said with the sessions holding locks on oxid's tables, when they can be
+    /// read.
+    async fn lock_timeout_error(&self, e: anyhow::Error) -> anyhow::Error {
+        let holders: Option<String> = sqlx::query_scalar(
+            "SELECT string_agg(DISTINCT format('pid %s (%s, %s)', l.pid, a.usename,
+                 COALESCE(a.state, 'unknown')), ', ')
+             FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE n.nspname = $1 AND l.granted AND l.pid <> pg_backend_pid()",
+        )
+        .bind(&self.schema)
+        .fetch_one(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        e.context(format!(
+            "The schema migration waited more than {MIGRATION_LOCK_TIMEOUT} for a lock on \
+             oxid's tables in schema {}, held by another session{}: end it (an open \
+             transaction in psql, a long `oxid query`) and run the command again. Nothing was \
+             changed.",
+            self.schema,
+            holders.map(|h| format!(" ({h})")).unwrap_or_default()
+        ))
     }
 
     /// All-or-nothing lock acquisition through `oxid_lock`, which serializes acquirers with a
@@ -1007,6 +1225,23 @@ pub fn pool_max(value: Option<&str>) -> Result<u32> {
         _ => {
             anyhow::bail!("Invalid {POOL_MAX_ENV} {value:?}: expected a whole number from 1 to 100")
         }
+    }
+}
+
+/// Environment variable: how many seconds the pool waits for a connection, the first included.
+pub const ACQUIRE_TIMEOUT_ENV: &str = "OXID_PG_ACQUIRE_TIMEOUT_SECS";
+
+/// The pool acquire timeout an `OXID_PG_ACQUIRE_TIMEOUT_SECS` value gives (unset or empty: 30 s,
+/// sqlx's default); refused outside 1 to 600.
+pub fn acquire_timeout(value: Option<&str>) -> Result<std::time::Duration> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(std::time::Duration::from_secs(30));
+    };
+    match value.parse::<u64>() {
+        Ok(n @ 1..=600) => Ok(std::time::Duration::from_secs(n)),
+        _ => anyhow::bail!(
+            "Invalid {ACQUIRE_TIMEOUT_ENV} {value:?}: expected a whole number of seconds from 1 to 600"
+        ),
     }
 }
 
@@ -1244,7 +1479,10 @@ impl StateBackend for PostgresBackend {
             })?;
         migration::ensure_known(&applied)?;
         let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
-        if dry_run || pending.is_empty() {
+        let old_functions = applied.contains(&13)
+            && functions_version(&mut *self.pool.acquire().await?, &self.schema).await?
+                < postgres_schema::PG_FUNCTIONS_VERSION;
+        if dry_run || (pending.is_empty() && !old_functions) {
             return Ok(pending);
         }
         // After setup-roles only the owner role's members migrate, as that role.
@@ -1255,17 +1493,26 @@ impl StateBackend for PostgresBackend {
                 .fetch_one(&self.pool)
                 .await?;
             if !member {
-                return Err(Refused::error(
-                    "migration_required",
-                    format!(
-                        "The state database needs schema migration(s) {}, which only an \
-                         administrator (a member of {}) may apply: ask one to run `oxid state \
-                         migrate`. Nothing was changed.",
+                let what = match pending.is_empty() {
+                    true => format!(
+                        "its write functions updated (to version {} of this oxid)",
+                        postgres_schema::PG_FUNCTIONS_VERSION
+                    ),
+                    false => format!(
+                        "schema migration(s) {}",
                         pending
                             .iter()
                             .map(i64::to_string)
                             .collect::<Vec<_>>()
-                            .join(", "),
+                            .join(", ")
+                    ),
+                };
+                return Err(Refused::error(
+                    "migration_required",
+                    format!(
+                        "The state database needs {what}, which only an administrator (a \
+                         member of {}) may apply: ask one to run `oxid state migrate` with \
+                         this oxid. Nothing was changed.",
                         e.owner_role
                     ),
                 ));
@@ -1280,108 +1527,26 @@ impl StateBackend for PostgresBackend {
             .execute(&self.pool)
             .await;
 
-        let mut tx = self.pool.begin().await?;
-        // Serialize concurrent migrators (key is arbitrary but fixed).
-        sqlx::query("SELECT pg_advisory_xact_lock(7364913829101)")
-            .execute(&mut *tx)
-            .await?;
-        if let Some(e) = &enforced {
-            // New objects are the owner role's.
-            sqlx::query(&format!("SET LOCAL ROLE {}", e.owner_role))
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version BIGINT PRIMARY KEY,
-                applied_at TIMESTAMPTZ NOT NULL
-            )",
-        )
-        .execute(&mut *tx)
-        .await?;
-        // Again under the lock: another runner may have migrated meanwhile.
-        let applied = applied_versions(&mut tx).await?;
-        migration::ensure_known(&applied)?;
-        let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
-        for (version, stmts) in postgres_schema::PG_MIGRATIONS
-            .iter()
-            .filter(|(v, _)| pending.contains(v))
-        {
-            for sql in *stmts {
-                for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                    sqlx::query(statement)
-                        .execute(&mut *tx)
-                        .await
-                        .with_context(|| format!("Postgres migration {version} failed"))?;
-                }
+        let (applied, pending) = match self.migrate_locked(enforced.as_ref()).await {
+            Err(e) if is_lock_timeout(&e) => return Err(self.lock_timeout_error(e).await),
+            // A login granted the tables but not owning them (before setup-roles).
+            Err(e) if is_permission_denied(&e) => {
+                return Err(Refused::error(
+                    "migration_required",
+                    format!(
+                        "The state database in schema {} needs {}, which this database login \
+                         may not apply (it does not own oxid's tables): ask their owner to run \
+                         `oxid state migrate` with this oxid. Nothing was changed. ({e:#})",
+                        self.schema,
+                        match pending.is_empty() {
+                            true => "its write functions updated".to_string(),
+                            false => format!("schema migration(s) {pending:?}"),
+                        }
+                    ),
+                ))
             }
-            if *version == 6 {
-                v6_marks(&mut tx)
-                    .await
-                    .context("Postgres migration 6 failed")?;
-            }
-            if *version == 8 {
-                refresh_views(&mut tx, &self.schema, &["runs", "resource_history"])
-                    .await
-                    .context("Postgres migration 8 failed")?;
-            }
-            if *version == 9 {
-                refresh_views(&mut tx, &self.schema, &["resources"])
-                    .await
-                    .context("Postgres migration 9 failed")?;
-            }
-            if *version == 10 {
-                refresh_views(&mut tx, &self.schema, &["runs"])
-                    .await
-                    .context("Postgres migration 10 failed")?;
-            }
-            if *version == 11 {
-                refresh_views(&mut tx, &self.schema, &["resources", "runs", "workspaces"])
-                    .await
-                    .context("Postgres migration 11 failed")?;
-            }
-            if *version == 12 {
-                pg_v12_dynamic(&mut tx)
-                    .await
-                    .context("Postgres migration 12 failed")?;
-                refresh_views(&mut tx, &self.schema, &["resource_outputs"])
-                    .await
-                    .context("Postgres migration 12 failed")?;
-                // A database at 13 already: its write functions again, which now know the
-                // key table's columns (`harden` below grants them again).
-                if applied.contains(&13) {
-                    let functions = postgres_schema::PG_FUNCTIONS_SQL.replace("@S@", &self.schema);
-                    run_batch(&mut tx, &functions)
-                        .await
-                        .context("Postgres migration 12 failed")?;
-                }
-            }
-            if *version == 13 {
-                // One batch: PL/pgSQL bodies hold `;`. The schema is an identifier.
-                let functions = postgres_schema::PG_FUNCTIONS_SQL.replace("@S@", &self.schema);
-                run_batch(&mut tx, &functions)
-                    .await
-                    .context("Postgres migration 13 failed")?;
-                refresh_views(
-                    &mut tx,
-                    &self.schema,
-                    &["resource_locks", "resource_history"],
-                )
-                .await
-                .context("Postgres migration 13 failed")?;
-            }
-            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
-                .bind(version)
-                .bind(Self::now_dt())
-                .execute(&mut *tx)
-                .await?;
-        }
-        if let Some(e) = &enforced {
-            roles::harden(&mut tx, &self.schema, e)
-                .await
-                .context("Failed to grant the migrated objects to the writers")?;
-        }
-        tx.commit().await?;
+            done => done?,
+        };
         migration::announce_upgrade(applied.iter().max().copied().unwrap_or(0), &pending);
         Ok(pending)
     }
@@ -1390,7 +1555,7 @@ impl StateBackend for PostgresBackend {
 
     async fn create_workspace(&self, name: &str) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query(&format!(
+        let created = sqlx::query(&format!(
             "SELECT {}($1, $2, $3)",
             self.function("oxid_create_workspace")
         ))
@@ -1398,9 +1563,21 @@ impl StateBackend for PostgresBackend {
         .bind(name)
         .bind(uuid::Uuid::new_v4().to_string())
         .execute(&self.pool)
-        .await
-        .map_err(write_error)?;
-        Ok(id)
+        .await;
+        match created {
+            Ok(_) => Ok(id),
+            // Another first `init` created it meanwhile: that one is the workspace.
+            Err(e)
+                if e.as_database_error()
+                    .is_some_and(|d| d.is_unique_violation()) =>
+            {
+                self.get_workspace(name)
+                    .await?
+                    .map(|w| w.id)
+                    .with_context(|| format!("Failed to create workspace {name}: {e}"))
+            }
+            Err(e) => Err(write_error(e)),
+        }
     }
 
     async fn get_workspace(&self, name: &str) -> Result<Option<Workspace>> {
@@ -2084,11 +2261,14 @@ impl StateBackend for PostgresBackend {
         let out = self
             .commit(&self.pool, ws, run_id, fence, ops)
             .await
-            .map_err(|e| match e.downcast_ref::<sqlx::Error>() {
-                // A COMMIT whose outcome is unknown (the statement is its own transaction).
-                Some(sqlx::Error::Io(_)) => e.context(CommitUnknown),
-                _ => e,
-            })?;
+            .and_then(
+                |out| match crate::executor::test_fault("lose-commit-reply", "batch") {
+                    // Debug builds: committed, then an error that is not the server's.
+                    true => Err(sqlx::Error::Protocol("injected lost reply".into()).into()),
+                    false => Ok(out),
+                },
+            )
+            .map_err(outcome_unknown)?;
         Ok(writes
             .iter()
             .enumerate()
@@ -2136,10 +2316,7 @@ impl StateBackend for PostgresBackend {
                 Some(StateError::StaleResource { address, .. }) => {
                     anyhow::anyhow!("{}", replace_provider_raced(address))
                 }
-                _ if matches!(e.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Io(_))) => {
-                    e.context(CommitUnknown)
-                }
-                _ => e,
+                _ => outcome_unknown(e),
             })?;
         Ok(changes.into_iter().map(|(a, ..)| a).collect())
     }
@@ -2273,6 +2450,46 @@ impl StateBackend for PostgresBackend {
             vec![op],
         )
         .await
+    }
+
+    async fn workspace_serial(&self, workspace_id: &str) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT serial FROM workspaces WHERE id = $1")
+                .bind(workspace_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn set_outputs_if_serial(
+        &self,
+        workspace_id: &str,
+        outputs: &[(String, String, bool, String)],
+        fence: Option<&str>,
+        serial: i64,
+    ) -> Result<bool> {
+        let k = keys::write_keys(self, workspace_id).await?;
+        let mut conn = self.pool.acquire().await?;
+        let mut ops = Vec::new();
+        for (name, value, sensitive, output_type) in outputs {
+            let value = crypto::seal_output(k.as_deref(), "", name, value, *sensitive, &[])?;
+            ops.push(
+                self.output_op(&mut conn, "", name, &value, *sensitive, Some(output_type))
+                    .await?,
+            );
+        }
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT {}($1, NULL, $2, $3, $4, $5)",
+            self.function("oxid_set_outputs")
+        ))
+        .bind(workspace_id)
+        .bind(fence.unwrap_or(super::lock::process_holder()))
+        .bind(fence.is_some())
+        .bind(serde_json::Value::Array(ops))
+        .bind(serial)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(write_error)?)
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
@@ -3408,8 +3625,8 @@ impl PostgresBackend {
         match table {
             "resources" => {
                 let rows = sqlx::query(
-                    "SELECT id, address, attributes_json, private, sensitive_attrs FROM resources
-                     WHERE workspace_id = $1 AND id > $2 ORDER BY id LIMIT $3",
+                    "SELECT id, address, attributes_json, private, sensitive_attrs, version
+                     FROM resources WHERE workspace_id = $1 AND id > $2 ORDER BY id LIMIT $3",
                 )
                 .bind(ws)
                 .bind(after)
@@ -3435,7 +3652,9 @@ impl PostgresBackend {
                     if let Some((a, p)) = new {
                         report.rows += 1;
                         ops.push(serde_json::json!({
-                            "table": "resources", "id": id, "attributes_json": parse_json(&a),
+                            "table": "resources", "id": id, "address": address,
+                            "version": row.get::<i64, _>("version"),
+                            "attributes_json": parse_json(&a),
                             "private": private_param(&p)
                                 .map(|p| format!("\\x{}", hex::encode(p))),
                         }));
@@ -3556,12 +3775,24 @@ impl PostgresBackend {
             }
         }
         if !plan.dry_run && !ops.is_empty() {
-            sqlx::query(&format!("SELECT {}($1, $2)", self.function("oxid_reseal")))
-                .bind(ws)
-                .bind(serde_json::Value::Array(ops))
-                .execute(&mut *tx)
-                .await
-                .map_err(write_error)?;
+            // Debug builds: a machine asleep between the read and the write (the fence test).
+            if crate::executor::test_fault("pause-before-reseal", table) {
+                let secs = std::env::var("OXID_TEST_BATCH_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok());
+                std::thread::sleep(std::time::Duration::from_secs(secs.unwrap_or(5)));
+            }
+            // Under the key change's workspace lock, at the versions read (design 0008, 8.7).
+            sqlx::query(&format!(
+                "SELECT {}($1, $2, $3)",
+                self.function("oxid_reseal")
+            ))
+            .bind(ws)
+            .bind(super::lock::process_holder())
+            .bind(serde_json::Value::Array(ops))
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
         }
         Ok(last)
     }
@@ -3651,6 +3882,17 @@ fn write_error(e: sqlx::Error) -> anyhow::Error {
     }
 }
 
+/// A write function's statement is its own transaction: an error the server did not report
+/// (a dropped connection, a protocol error, a timeout) may come after its COMMIT, whose
+/// outcome is then unknown. Not one from the pool: nothing was sent.
+fn outcome_unknown(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed) => e,
+        Some(s) if s.as_database_error().is_none() => e.context(CommitUnknown),
+        _ => e,
+    }
+}
+
 /// Whether `e` is PostgreSQL's "permission denied" (42501).
 fn is_permission_denied(e: &anyhow::Error) -> bool {
     e.chain()
@@ -3663,6 +3905,37 @@ fn is_permission_denied(e: &anyhow::Error) -> bool {
 async fn run_batch(conn: &mut sqlx::PgConnection, sql: &str) -> Result<()> {
     sqlx::Executor::execute(conn, sqlx::raw_sql(sql)).await?;
     Ok(())
+}
+
+/// How long a migration waits for another session's lock on a table before it gives up.
+const MIGRATION_LOCK_TIMEOUT: &str = "10s";
+
+/// `oxid_commit`'s argument types: the function whose comment records the bundle version.
+const OXID_COMMIT_SIGNATURE: &str = "oxid_commit(text, text, text, boolean, jsonb)";
+
+/// The version of the write functions installed in `schema`: from `oxid_commit`'s comment, or
+/// 1 (0.11.0 and 0.11.1 recorded none) when it has none.
+async fn functions_version(conn: &mut sqlx::PgConnection, schema: &str) -> Result<i64> {
+    let comment: Option<String> =
+        sqlx::query_scalar("SELECT obj_description(to_regprocedure($1), 'pg_proc')")
+            .bind(format!("{schema}.{OXID_COMMIT_SIGNATURE}"))
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(comment
+        .and_then(|c| {
+            c.strip_prefix(postgres_schema::FUNCTIONS_COMMENT)?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(1))
+}
+
+/// Whether `e` is PostgreSQL's lock timeout (55P03, `lock_timeout` ran out).
+fn is_lock_timeout(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<sqlx::Error>())
+        .filter_map(|e| e.as_database_error())
+        .any(|d| d.code().is_some_and(|c| c == "55P03"))
 }
 
 /// The versions `schema_migrations` records (none before it exists), read only.

@@ -462,8 +462,19 @@ pub fn providers_read(
         .collect()
 }
 
-/// On Ctrl-C or SIGTERM before a run holds its locks (a plan, the apply prompt; a run that
-/// holds them stops through its own handling, then closes), close what is open, stop the
+/// Set once [`close_on_interrupt`] listens: an interrupt before a run starts then exits 130.
+static CLOSES_ON_INTERRUPT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an interrupt now makes [`close_on_interrupt`]'s handler close what is open and exit
+/// 130 (no run has started: one that has stops through its own handling).
+pub fn exits_on_interrupt() -> bool {
+    CLOSES_ON_INTERRUPT.load(std::sync::atomic::Ordering::SeqCst)
+        && !crate::stdout::is_run_started()
+}
+
+/// On Ctrl-C, SIGTERM or SIGHUP before a run holds its locks (a plan, the apply prompt; a run
+/// that holds them stops through its own handling, then closes), close what is open, stop the
 /// providers and exit 130, as OpenTofu closes ephemeral resources when interrupted. A second
 /// interrupt exits at once.
 pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManager>) {
@@ -473,17 +484,21 @@ pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManage
             return;
         };
         use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut int), Ok(mut term)) = (
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
             signal(SignalKind::interrupt()),
             signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
         ) else {
             return;
         };
+        crate::state::lock::note_interrupts();
+        CLOSES_ON_INTERRUPT.store(true, std::sync::atomic::Ordering::SeqCst);
         rt.spawn(async move {
             loop {
                 tokio::select! {
                     _ = int.recv() => {}
                     _ = term.recv() => {}
+                    _ = hup.recv() => {}
                 }
                 if crate::stdout::is_run_started() {
                     continue;
@@ -499,6 +514,7 @@ pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManage
                     _ = closing => {}
                     _ = int.recv() => {}
                     _ = term.recv() => {}
+                    _ = hup.recv() => {}
                 }
                 // shortcut: telemetry (the binary's) is not flushed on this exit; route it
                 // through `telemetry::exit` if interrupted plans must export their spans.

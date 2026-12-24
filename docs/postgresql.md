@@ -102,6 +102,12 @@ Each oxid process opens at most 10 connections to PostgreSQL in its pool (`oxid 
 else is refused before connecting). Lower it when many runners share a server with a small
 `max_connections`, or when a pooler in front limits clients.
 
+`OXID_PG_ACQUIRE_TIMEOUT_SECS` sets how long oxid waits for a connection from the pool, the
+first connect included, a whole number of seconds from 1 to 600 (unset or empty: 30; anything
+else is refused before connecting). Raise it for a database that can take longer to wake from
+sleep (serverless PostgreSQL). Once a state write finds the database unreachable, the run's
+remaining writes fail at once, so lowering it only shortens the wait for the first failure.
+
 Behind PgBouncer or RDS Proxy in transaction pooling mode:
 
 - PgBouncer needs 1.21 or later with `max_prepared_statements` set, since oxid uses prepared
@@ -109,12 +115,19 @@ Behind PgBouncer or RDS Proxy in transaction pooling mode:
 - `OXID_DATABASE_SCHEMA` must be `public` (or unset). A schema other than `public` is selected
   with the startup parameter `options=-c search_path=...`, which PgBouncer refuses (or drops,
   with `ignore_startup_parameters`), and oxid's queries name tables unqualified, so they would
-  read and write `public`. Use a separate database per oxid state instead. oxid cannot detect the
-  pooler, so it cannot check this for you.
+  read and write `public`. Use a separate database per oxid state instead. From 0.11.2, oxid
+  checks the connection's `search_path` when it connects and refuses one whose first schema is
+  not `OXID_DATABASE_SCHEMA` (a pooler that dropped the parameter, or a role setting), before
+  any read or write.
 - The statement timeout and keepalives oxid sets after connecting are session settings, which
   stay on whichever server connection ran them. Set `statement_timeout` on the role instead
   (`ALTER ROLE ... SET statement_timeout = ...`). Locks are transaction-scoped advisory locks,
   which transaction pooling keeps.
+
+From 0.11.2, oxid also sets `default_transaction_isolation = 'read committed'` after connecting
+(unless the URL sets it): its write functions run only at READ COMMITTED, so a database or role
+whose default is SERIALIZABLE or REPEATABLE READ no longer refuses every write. Behind a
+transaction pooler, set it on the role too.
 
 Every command applies pending schema migrations on first use, under an advisory lock so that two
 runners never migrate at once. From 0.10.0, `oxid state migrate` does it explicitly and prints
@@ -126,6 +139,39 @@ From 0.11.0, applied versions are a set: a version is pending when it is not rec
 the highest one is, and a database holding a version this oxid does not know is refused
 ("newer schema"). Opening a database with nothing pending runs no DDL, so a login without
 `CREATE` on the schema can use it.
+
+From 0.11.2, a migration waits at most 10 seconds for another session's lock on oxid's tables
+(an open transaction in `psql`, a long `oxid query`): it then stops, names the sessions holding
+locks there, and leaves nothing half applied; run the command again once they end. Under its
+advisory lock it has no statement timeout, so a data migration over a long history is not cut
+off at the session's 5 minutes. A migration over a large `resource_history` takes about as long
+as rewriting that table; plan it like any other table rewrite.
+
+#### The write functions and mixed versions
+
+oxid writes state through PostgreSQL functions (below). Their bodies are versioned apart from
+the table schema: when an oxid finds the database's functions older than its own, it installs its
+bodies (`CREATE OR REPLACE`) under the migration lock, in one transaction, without a new schema
+migration number. A 0.11.0 or 0.11.1 binary therefore keeps opening a database a 0.11.2 binary
+has touched: the newer bodies keep every function signature the older binaries call, and an
+older binary never installs its own bodies over newer ones. Two binaries starting together
+install them once.
+
+Rolling out a 0.11 patch release to a team that shares one database:
+
+1. Take a backup of the schema (`pg_dump -n <schema>`). PostgreSQL keeps no copy of its own
+   before a migration or a function update (SQLite keeps a `.pre-0.11` file).
+2. Run `oxid state migrate` once with the new binary, as the login that owns oxid's tables
+   (after `setup-roles`: a member of the owner role, which is the only login allowed to apply
+   migrations or update the functions; writers on the new binary are refused with
+   `migration_required` until it has run).
+3. Then upgrade the runners in any order. Runners still on 0.11.0 or 0.11.1 keep working
+   meanwhile. A scoped writer login on 0.11.1 can no longer record a saved plan's run or a
+   refused run (0.11.2's functions begin only running runs for scoped logins); it says so in a
+   warning and goes on.
+
+`runs.oxid_version` shows which versions wrote runs recently:
+`SELECT oxid_version, max(started_at) FROM runs GROUP BY 1 ORDER BY 2 DESC`.
 
 ### Who wrote a run: `db_user`
 

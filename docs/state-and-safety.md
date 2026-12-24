@@ -63,9 +63,15 @@ Built for runs nobody is watching. When agents and pipelines apply changes, a wr
 What is atomic: each resource's row, its history row and its journal entry are written together. What is not: a whole run, and a replacement that destroys before it creates. Nothing rolls back, as in Terraform, but nothing is created twice, and the next command tells you what may exist.
 
 - **A provider error** fails that resource; what finished is kept, and resources that depend on the failed one are skipped. Run `oxid plan` again.
-- **Ctrl-C (or SIGTERM)** starts nothing new and asks providers to stop the operations in progress. What they report is saved; an object a create left half-made is kept as tainted. The command exits 130 and releases its locks. A second Ctrl-C stops at once, which can leave resources that exist but are not in state.
-- **A failed state write** (the database went away) keeps the objects the provider returned in `.oxid/errored-<run_id>.json`. `oxid state recover .oxid/errored-<run_id>.json` saves them.
-- **A killed process** (`kill -9`, a lost machine) leaves its operations in the journal. Plans and applies that would touch those addresses are refused until you resolve them: if the object exists, import it (`oxid import`), and if it does not, `oxid state pending clear <address>`. Its locks are released by the next command on the same host, or expire 10 minutes after their last renewal elsewhere, and the run is marked `crashed`.
+- **Ctrl-C (or SIGTERM, or SIGHUP from a closed terminal or SSH session)** starts nothing new and asks providers to stop the operations in progress. What they report is saved; an object a create left half-made is kept as tainted. The command exits 130, releases its locks (or says so, with the unlock command, if it could not) and records the run with error code `interrupted`. A second Ctrl-C stops at once, which can leave resources that exist but are not in state. While a command waits for a lock (`-lock-timeout`), an interrupt stops the wait at once: exit 130, nothing locked, no run recorded.
+- **Lost locks** (the state could not be reached to renew them, or the machine slept past the 10 minute lease) stop the run as a first Ctrl-C does, providers asked to stop included, since another run may take the locks. The command fails; run `oxid plan` to reconcile state.
+- **A failed state write** (the database went away) keeps the objects the provider returned in `.oxid/errored-<run_id>.json`, written as soon as a write fails and again when the run ends (if the working directory cannot be written, an owner-only `oxid-errored-<run_id>.json` in the temp directory, which the error names; the objects are never printed in plain text). `oxid state recover .oxid/errored-<run_id>.json` saves them. Once PostgreSQL is unreachable, the remaining writes fail at once (a pool connection is waited for 30 s, `OXID_PG_ACQUIRE_TIMEOUT_SECS` to change it, and a write that gets no answer for 5.5 minutes is treated as of unknown outcome), so the run stops quickly.
+- **A killed process** (`kill -9`, a lost machine) leaves its operations in the journal, and its `local-exec` command is killed with it. Plans report them; applies that would create an object at one of those addresses are refused until you resolve them: if the object exists, import it (`oxid import`), and if it does not, `oxid state pending clear <address>`. Its locks are released by the next command on the same host, or expire 10 minutes after their last renewal elsewhere, and the run is marked `crashed`. Until it is (its locks expired, but its process may only be asleep or stopped, with a provider call still in flight), applies and destroys that would change those addresses at all are refused, naming the run; if its process is gone, `oxid state unlock --run <id>` marks it crashed.
+
+Run times (`started_at`, `completed_at`) come from PostgreSQL's clock on PostgreSQL (from
+0.11.2, for every login), and from each runner's own clock on SQLite: runners that share one
+SQLite file must keep their clocks in sync, since the stale-branch guard compares those times
+with commit times.
 
 ### Provisioners run what the configuration names
 
@@ -227,8 +233,10 @@ workspace's `serial + 1`, which goes up with every state change, and an in-place
 it never repeats for an address: three resources created together read 1, 2 and 3, and a resource
 replaced twice can read 12.
 
-**`runs.status`** is `running`, `succeeded`, `failed`, `crashed` (its process died; `completed_at`
-stays empty, since when it stopped is unknown) or `refused` (an apply, destroy or `state rm` refused
+**`runs.status`** is `running`, `succeeded`, `failed`, `crashed` (its process died, seen on its
+host or, from 0.11.2, when the next lock acquisition reclaims its expired locks; `completed_at`
+stays empty, since when it stopped is unknown; a crashed or finished run is not finished again)
+or `refused` (an apply, destroy or `state rm` refused
 before it changed anything, or an `import ADDRESS ID` refused before it saved, with `error_code`
 `lock_held`, `state_busy`, `plan_stale`, `saved_plan_mismatch` or `pending_operations`, and from
 0.11 `stale_config` or `pin_not_satisfied` (a plan too); a plan

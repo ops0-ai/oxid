@@ -387,7 +387,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCert {
 // shortcut: if the pid is reused as a new process group in the instant between oxid's
 // exit and the shell's kill, that group is killed; pids are not reused that fast.
 #[cfg(unix)]
-fn spawn_watchdog(pgid: u32) -> Option<Child> {
+pub(crate) fn spawn_watchdog(pgid: u32) -> Option<Child> {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
         "-c",
