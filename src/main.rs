@@ -3027,20 +3027,23 @@ async fn refuse_mirror(backend: &dyn StateBackend, ws: &state::models::Workspace
 /// (the export about to be written, already pushed there). Run before `state export` and
 /// `apply -take-over`, so neither silently drops a Terraform apply oxid has not seen. Fails
 /// closed: a backend that cannot be read, settings oxid did not keep (`-backend-config`) or
-/// that changed since, or an empty backend where oxid read a state, are refused too. `-force`
-/// skips it, for a human only.
+/// that changed since, another Terraform workspace selected, or an empty backend where oxid
+/// read a state, are refused too. `-force` skips it, for a human only. Returns the serial the
+/// backend holds, when it holds a state: the export is written one above it, so a Terraform
+/// write after this read makes `tofu state push` refuse it.
 async fn refuse_backend_changed(
     cli: &Cli,
     backend: &dyn StateBackend,
     ws: &state::models::Workspace,
     ours: Option<&str>,
     force: bool,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     if force {
-        return agent::mode::refuse_in_agent_mode("-force");
+        agent::mode::refuse_in_agent_mode("-force")?;
+        return Ok(None);
     }
     let (_, Some(stored)) = stored_source(backend, ws).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let config_path = Path::new(&cli.config);
     let tf_ws = (stored.workspace.clone()).unwrap_or_else(|| tf_workspace(&ws.name));
@@ -3061,6 +3064,15 @@ async fn refuse_backend_changed(
         return Err(refused(format!(
             "Workspace \"{}\" was imported with -backend-config settings, which oxid does not \
              keep, so it cannot read the live Terraform state to check it",
+            ws.name
+        )));
+    }
+    // `tofu state push` writes to the workspace selected now.
+    if let Some(selected) = selected_tf_workspace(config_path).filter(|s| *s != tf_ws) {
+        return Err(refused(format!(
+            "Terraform workspace \"{selected}\" is selected (TF_WORKSPACE or \
+             .terraform/environment), but workspace \"{}\" holds the state of Terraform \
+             workspace \"{tf_ws}\"",
             ws.name
         )));
     }
@@ -3093,7 +3105,7 @@ async fn refuse_backend_changed(
     })?;
     let Some(now) = now else {
         return match stored.serial {
-            None => Ok(()),
+            None => Ok(None),
             Some(was) => Err(refused(format!(
                 "There is no Terraform state at {label}, but workspace \"{}\" holds serial {was} \
                  from {}: oxid cannot see the live state (it was imported from a file or standard \
@@ -3105,9 +3117,13 @@ async fn refuse_backend_changed(
     let (lineage, serial) = state::source::lineage_serial(&now);
     let moved = match (&stored.lineage, &lineage, stored.serial, serial) {
         (Some(was), Some(is), _, _) if was != is => format!("its lineage is {is} now, not {was}"),
-        (_, _, Some(was), Some(is)) if is <= was => return Ok(()),
-        (_, _, Some(was), Some(is)) => {
+        (_, _, Some(was), Some(is)) if is == was => return Ok(Some(is)),
+        (_, _, Some(was), Some(is)) if is > was => {
             format!("its serial is {is} now, above the {was} oxid last read")
+        }
+        // A restored backup, or a state someone pushed with -force.
+        (_, _, Some(was), Some(is)) => {
+            format!("its serial is {is} now, below the {was} oxid last read")
         }
         _ => "oxid cannot compare its serial with the one it read".to_string(),
     };
@@ -3117,7 +3133,7 @@ async fn refuse_backend_changed(
         (v.get("resources").cloned(), v.get("outputs").cloned())
     };
     if lineage == stored.lineage && ours.is_some_and(|ours| content(ours) == content(&now)) {
-        return Ok(());
+        return Ok(serial);
     }
     Err(refused(format!(
         "The Terraform state at {label} was written after oxid last read it: {moved}. Someone may \
@@ -3125,6 +3141,32 @@ async fn refuse_backend_changed(
          \"{}\"",
         ws.name
     )))
+}
+
+/// `state_json` (as `export_tfstate` writes it, pretty-printed) with its top-level serial set.
+fn with_serial(state_json: &str, serial: u64) -> Result<String> {
+    const KEY: &str = "\n  \"serial\": ";
+    let start = state_json.find(KEY).context("the export has no serial")? + KEY.len();
+    let len = state_json[start..]
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(0);
+    anyhow::ensure!(len > 0, "the export's serial is not a number");
+    Ok(format!(
+        "{}{serial}{}",
+        &state_json[..start],
+        &state_json[start + len..]
+    ))
+}
+
+/// The Terraform workspace selected now: TF_WORKSPACE, else tofu's `.terraform/environment`.
+fn selected_tf_workspace(config_path: &Path) -> Option<String> {
+    let file = config_dir(config_path)
+        .join(".terraform")
+        .join("environment");
+    (std::env::var("TF_WORKSPACE").ok().filter(|w| !w.is_empty()))
+        .or_else(|| std::fs::read_to_string(file).ok())
+        .map(|w| w.trim().to_string())
+        .filter(|w| !w.is_empty())
 }
 
 /// `terraform.workspace` follows the Terraform workspace the oxid workspace was imported from.
@@ -5007,7 +5049,9 @@ async fn cmd_apply(
         true => match agent::mode::refuse_in_agent_mode("-take-over") {
             Ok(()) => {
                 let force = matches!(cli.command, Commands::Apply { force: true, .. });
-                refuse_backend_changed(cli, &*backend, &ws, None, force).await
+                refuse_backend_changed(cli, &*backend, &ws, None, force)
+                    .await
+                    .map(|_| ())
             }
             refused => refused,
         },
@@ -7592,9 +7636,17 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     ws.name
                 );
             }
-            let mut json = export_tfstate(cli, &*backend, &ws).await?;
-            let plain = String::from_utf8(json.clone()).context("export is not UTF-8")?;
-            refuse_backend_changed(cli, &*backend, &ws, Some(&plain), *force).await?;
+            let json = export_tfstate(cli, &*backend, &ws).await?;
+            let plain = String::from_utf8(json).context("export is not UTF-8")?;
+            let live = refuse_backend_changed(cli, &*backend, &ws, Some(&plain), *force).await?;
+            // One above the serial the backend holds, not above oxid's own: a Terraform write
+            // after the check then makes `tofu state push` refuse this export.
+            let plain = match live {
+                Some(serial) => with_serial(&plain, serial + 1)?,
+                None => plain,
+            };
+            let exported_serial = state::source::lineage_serial(&plain).1.unwrap_or(0) as i64;
+            let mut json = plain.clone().into_bytes();
             let mut encrypted = false;
             if !unencrypted {
                 if let Some(sealed) =
@@ -7641,9 +7693,9 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     std::io::stdout().write_all(&json)?;
                 }
             }
-            // Once written: the export has serial + 1, and `tofu state push` of serial S leaves
-            // S + 2 in the backend (measured, tofu 1.11), so the next export must be above
-            // that, or tofu refuses it as older. A write: in a run of its own under the
+            // Once written: the workspace's serial is raised to the export's (it never goes
+            // down), so an export with no backend state to go by (one above the workspace
+            // serial) is still above every earlier one. A write: in a run of its own under the
             // workspace lock. A login that cannot write is only warned.
             let bumped = async {
                 let all = [state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
@@ -7653,7 +7705,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                         begin_run(&*backend, &ws.id, "state export", 0, &run_provenance(None))
                             .await?;
                     let set = backend
-                        .set_workspace_lineage(&ws.id, &ws.lineage, ws.serial + 3)
+                        .set_workspace_lineage(&ws.id, &ws.lineage, exported_serial)
                         .await;
                     let status = if set.is_ok() { "succeeded" } else { "failed" };
                     let finished = finish_run(&*backend, &run, status, 0, 0, None, None).await;

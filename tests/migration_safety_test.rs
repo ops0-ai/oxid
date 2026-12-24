@@ -129,6 +129,29 @@ fn export_and_take_over_refuse_a_newer_terraform_write() {
         );
         let t = p.fails(&["state", "export"]);
         assert!(t.contains("its lineage is 00000000-"), "{t}");
+        // A lower serial (a restored backup) is not the state oxid read either.
+        let mut older: serde_json::Value = serde_json::from_str(&imported).unwrap();
+        older["serial"] = (serial(&imported) - 1).into();
+        p.write("terraform.tfstate", &older.to_string());
+        let t = p.fails(&["state", "export"]);
+        assert!(t.contains("below the"), "{t}");
+        // Another Terraform workspace selected: `tofu state push` would write there.
+        p.write("terraform.tfstate", &imported);
+        std::fs::create_dir_all(p.join(".terraform")).unwrap();
+        p.write(".terraform/environment", "other");
+        let t = p.fails(&["state", "export"]);
+        assert!(
+            t.contains("Terraform workspace \"other\" is selected"),
+            "{t}"
+        );
+        // TF_WORKSPACE too, with OXID_WORKSPACE naming where oxid's state is.
+        std::fs::remove_file(p.join(".terraform/environment")).unwrap();
+        let env = [("TF_WORKSPACE", "other"), ("OXID_WORKSPACE", "default")];
+        let t = text(&p.run(&["state", "export"], &env));
+        assert!(
+            t.contains("Terraform workspace \"other\" is selected"),
+            "{t}"
+        );
     }
 }
 
@@ -220,34 +243,38 @@ fn partial_backend_config_is_refused_unless_forced() {
     }
 }
 
-/// OpenTofu's own guard still works: the export is one serial above what oxid read, so a tofu
-/// apply in between makes `tofu state push` of it refuse.
+/// OpenTofu's own guard still works after oxid applied: the export is one serial above the state
+/// the backend holds (not above oxid's own serial), so a tofu apply between export and push makes
+/// `tofu state push` refuse it; with no apply in between, the push goes through.
 #[test]
-fn tofu_push_guard_refuses_an_export_older_than_a_tofu_apply() {
+fn tofu_push_refuses_an_export_older_than_a_tofu_apply() {
     let Some(tofu) = project::tofu() else {
         return;
     };
-    let p = Project::new(&Db::Sqlite, ONE);
-    project::ok(project::run_tofu(
-        &tofu,
-        p.path(),
-        &["init", "-input=false"],
-    ));
-    project::ok(project::run_tofu(
-        &tofu,
-        p.path(),
-        &["apply", "-auto-approve"],
-    ));
-    p.ok(&["init"]);
-    p.ok(&["state", "export", "-out=oxid.tfstate"]);
-    p.write("main.tf", &ONE.replace("\"x\"", "\"y\""));
-    project::ok(project::run_tofu(
-        &tofu,
-        p.path(),
-        &["apply", "-auto-approve"],
-    ));
-    let o = project::run_tofu(&tofu, p.path(), &["state", "push", "oxid.tfstate"]);
-    assert!(!o.status.success(), "tofu pushed it:\n{}", text(&o));
+    for teammate in [true, false] {
+        let p = Project::new(&Db::Sqlite, ONE);
+        let tf = |args: &[&str]| project::run_tofu(&tofu, p.path(), args);
+        project::ok(tf(&["init", "-input=false"]));
+        project::ok(tf(&["apply", "-auto-approve"]));
+        p.ok(&["init"]);
+        // oxid writes since the import: its own serial is above the backend's now.
+        p.write("main.tf", &ONE.replace("\"x\"", "\"y\""));
+        p.ok(&["apply", "-auto-approve"]);
+        p.ok(&["state", "export", "-out=oxid.tfstate"]);
+        if teammate {
+            p.write("main.tf", &ONE.replace("\"x\"", "\"z\""));
+            project::ok(tf(&["apply", "-auto-approve"]));
+        }
+        let o = tf(&["state", "push", "oxid.tfstate"]);
+        match teammate {
+            true => assert!(!o.status.success(), "tofu pushed it:\n{}", text(&o)),
+            false => {
+                project::ok(o);
+                let o = tf(&["plan", "-detailed-exitcode", "-input=false"]);
+                assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+            }
+        }
+    }
 }
 
 fn text(o: &std::process::Output) -> String {

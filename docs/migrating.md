@@ -163,10 +163,12 @@ backend's credentials and network access.
 ## 5. Going back
 
 `oxid state export` writes the selected workspace's state as a Terraform state file. A workspace
-imported from Terraform state keeps that state's lineage, and each export writes a serial one
-above the highest one oxid imported, synced or wrote, so a plain push takes it, also right after
-the import. A Terraform apply between the export and the push makes `tofu state push` refuse it,
-as for any older state.
+imported from Terraform state keeps that state's lineage, and the export's serial is one above
+the serial the backend holds when oxid checks it (below), so a plain push takes it, also right
+after the import and after oxid applied. A Terraform apply between the export and the push
+raises the backend's serial to the export's or above, so `tofu state push` refuses the export.
+With no backend state to go by (`-force`, or nothing there yet), the serial is one above every
+serial oxid imported, synced or wrote.
 
 ```bash
 oxid state export -out=oxid.tfstate
@@ -178,14 +180,16 @@ tofu plan                          # No changes.
 - **Nothing written since?** A push replaces whatever the backend holds, so `oxid state export`
   first reads the Terraform state the configuration's backend holds now (where `tofu state push`
   writes) and refuses (`backend_changed`, naming both serials) unless:
-  - it has the lineage oxid read, and a serial no higher than the one oxid last imported or
-    synced; or
+  - it has the lineage oxid read, and the serial oxid last imported or synced (a lower one, such
+    as a restored backup, is refused too); or
   - its resources and outputs are exactly what this export writes (an export already pushed).
 
   It refuses, failing closed, when it cannot tell:
   - the backend cannot be read (no credentials, unreachable, the block removed);
   - the workspace was imported with `-backend-config` settings, which oxid does not keep;
   - the backend settings changed since the import;
+  - another Terraform workspace is selected (`TF_WORKSPACE`, or `tofu workspace select` in
+    `.terraform/environment`) than the one oxid imported, since that is where the push writes;
   - the backend holds no state while oxid holds one it imported from a file or standard input
     (`oxid sync FILE`, `tofu state pull | oxid sync -` with a backend oxid cannot read): oxid
     cannot see the live state, so compare `tofu state pull | jq .serial` with the serial oxid
@@ -236,8 +240,8 @@ uploaded with `file`, an HTTPS clone with a token, or a key the machine image al
    (`OXID_DATABASE_URL = var.db_url`).
 6. **The `encryption` block's key now also encrypts oxid's own state.** A workspace imported with
    it is encrypted, and every later command on it needs the same key.
-7. **`oxid state export`** writes a serial above every earlier one, and refuses an empty
-   workspace that was never imported or applied (`--allow-empty-state`).
+7. **`oxid state export`** writes a serial one above the Terraform state it checks, and refuses
+   an empty workspace that was never imported or applied (`--allow-empty-state`).
 8. **PostgreSQL:** every state write now goes through oxid's write functions; nothing is enforced
    until `oxid state setup-roles` ([enforced writes](postgresql.md#enforced-writes-setup-roles-and-writer-logins)).
    A login granted `INSERT`, `UPDATE` and `DELETE` on oxid's tables after the first 0.11 open also
