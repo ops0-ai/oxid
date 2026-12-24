@@ -2204,7 +2204,7 @@ async fn e2e_identity_is_the_login() {
 #[tokio::test]
 async fn e2e_upgrade_from_0_10() {
     let Ok(old) = std::env::var("OXID_TEST_OXID_010") else {
-        eprintln!("skipped: OXID_TEST_OXID_010 unset");
+        eprintln!("skipped: OXID_TEST_OXID_010 unset (the path of the released 0.10.0 binary)");
         return;
     };
     let Some(env) = Env::new_empty().await else {
@@ -2232,7 +2232,10 @@ async fn e2e_upgrade_from_0_10() {
     let role = env.role("w");
     env.roles.lock().unwrap().push(role.clone());
     ok(cli
-        .cmd(&admin, &["state", "grant-writer", &role, "-login"])
+        .cmd(
+            &admin,
+            &["state", "grant-writer", &role, "-login", "-workspace", "*"],
+        )
         .env("OXID_WRITER_PASSWORD", pw())
         .output()
         .unwrap());
@@ -2805,5 +2808,165 @@ async fn e2e_writer_on_a_new_encrypted_workspace() {
         vec![json!({"error_code": "write_not_permitted", "said": true})]
     );
     assert!(env.rows("SELECT 1 AS x FROM resources").await.is_empty());
+    env.drop().await;
+}
+
+/// A plan-only login (`grant-writer -plan-only`, #54): it inits and runs `plan -out` (its run
+/// row under its own login), and the database refuses its apply, `state rm`, import, lock and
+/// commit; `grant-writer` without `-workspace` is an error; `writers` marks it plan-only and
+/// `revoke-writer` takes its plan right away.
+#[tokio::test]
+async fn e2e_plan_only_login() {
+    let Some(env) = Env::new().await else { return };
+    let cli = Cli::new(&env.schema);
+    let dir = cli.dir.path();
+    let admin = env.url.clone();
+    ok(cli.run(&admin, &["init"]));
+    ok(cli.run(&admin, &["apply", "-auto-approve"]));
+    ok(cli.run(&admin, &["workspace", "new", "imp"]));
+    ok(cli.run(&admin, &["workspace", "select", "default"]));
+    ok(cli.run(&admin, &["state", "setup-roles", "-auto-approve"]));
+    let role = env.role("plan");
+    let planners = oxid::state::postgres::roles::planners_role_name(&env.database, &env.schema);
+    env.roles.lock().unwrap().extend([role.clone(), planners]);
+    let grant = |args: &[&str]| {
+        let mut all = vec!["state", "grant-writer", &role];
+        all.extend(args);
+        cli.cmd(&admin, &all)
+            .env("OXID_WRITER_PASSWORD", pw())
+            .output()
+            .unwrap()
+    };
+    let o = grant(&["-login", "-plan-only"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("-workspace is required"), "{}", text(&o));
+    ok(grant(&["-login", "-plan-only", "-workspace", "default"]));
+    ok(grant(&["-existing", "-plan-only", "-workspace", "imp"]));
+    // One kind per role: no writer scope on a plan-only role.
+    let o = grant(&["-existing", "-workspace", "default"]);
+    assert!(text(&o).contains("plan-only already"), "{}", text(&o));
+    let w = ok(cli.run(&admin, &["state", "writers", "-json"]));
+    let doc: Value = serde_json::from_slice(&w.stdout).unwrap();
+    let scopes = doc["scopes"].as_array().unwrap();
+    assert_eq!(scopes.len(), 2, "{doc}");
+    assert!(scopes.iter().all(|s| s["plan_only"] == true), "{doc}");
+    // A setup-roles re-run keeps the plan login's grants.
+    ok(cli.run(&admin, &["state", "setup-roles", "-auto-approve"]));
+
+    let plan = url_as(&env.url, &role, &pw());
+    let before = env
+        .rows("SELECT address, attributes_json FROM resources ORDER BY 1")
+        .await;
+    ok(cli.run(&plan, &["init"]));
+    cli.set("team_a", "v2");
+    ok(cli.run(&plan, &["plan", "-out", "p.tfplan"]));
+    let runs = env
+        .rows(&format!(
+            "SELECT operation, status FROM runs WHERE db_user = '{role}' AND operation <> 'import'"
+        ))
+        .await;
+    // (init's "nothing imported" run row is the other one.)
+    assert_eq!(
+        runs,
+        vec![json!({"operation": "plan", "status": "succeeded"})]
+    );
+    for args in [
+        &["apply", "p.tfplan"][..],
+        &["apply", "-auto-approve"],
+        &["state", "rm", "module.team_b.terraform_data.r"],
+    ] {
+        let o = cli.run(&plan, args);
+        assert!(!o.status.success(), "{args:?}: {}", text(&o));
+        // Refused by the server: the login may not run the lock function.
+        let t = text(&o);
+        assert!(
+            t.contains("permission denied for function"),
+            "{args:?}: {t}"
+        );
+    }
+    let tfstate = r#"{"version":4,"terraform_version":"1.5.7","serial":1,"lineage":"l","outputs":{},"resources":[
+  {"mode":"managed","type":"terraform_data","name":"x","provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[{"schema_version":0,"attributes":{"id":"i1","input":null,"output":null,"triggers_replace":null}}]}]}"#;
+    std::fs::write(dir.join("x.tfstate"), tfstate).unwrap();
+    let o = cli
+        .cmd(&plan, &["import", "tfstate", "x.tfstate"])
+        .env("OXID_WORKSPACE", "imp")
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("permission denied for function"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(
+        env.rows("SELECT address, attributes_json FROM resources ORDER BY 1")
+            .await,
+        before,
+        "nothing written"
+    );
+    // The server refuses the write functions themselves.
+    let w = env.login(&role, &pw()).await;
+    let ws = env
+        .rows("SELECT id FROM workspaces WHERE name = 'default'")
+        .await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lock = format!(
+        "SELECT * FROM {}('{ws}', ARRAY['__workspace__'], 'h', 'apply', 60, '')",
+        env.f("oxid_lock")
+    );
+    assert_eq!(sql(&w.pool, &lock).await, "42501");
+    let commit = format!(
+        "SELECT * FROM {}('{ws}', NULL, 'h', false, '[]'::jsonb)",
+        env.f("oxid_commit")
+    );
+    assert_eq!(sql(&w.pool, &commit).await, "42501");
+    assert_eq!(
+        sql(&w.pool, &format!("DELETE FROM {}.resources", env.schema)).await,
+        "42501"
+    );
+    w.pool.close().await;
+    // Revoked: no plan right left.
+    ok(cli.run(&admin, &["state", "revoke-writer", &role]));
+    let o = cli.run(&plan, &["plan", "-out", "p2.tfplan"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let member = env
+        .rows(&format!(
+            "SELECT 1 AS x FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member \
+             WHERE m.rolname = '{role}'"
+        ))
+        .await;
+    assert!(member.is_empty(), "{member:?}");
+    env.drop().await;
+}
+
+/// A plan-only group someone else made (here with a login) is never adopted: it would read
+/// every table once granted (#54).
+#[tokio::test]
+async fn plan_only_refuses_a_planted_group() {
+    let Some(env) = Env::new().await else { return };
+    env.enforce().await;
+    let planners = oxid::state::postgres::roles::planners_role_name(&env.database, &env.schema);
+    env.roles.lock().unwrap().push(planners.clone());
+    env.exec(&format!("CREATE ROLE {planners} LOGIN PASSWORD '{}'", pw()))
+        .await;
+    let spec = ScopeSpec {
+        workspace: Some("default".into()),
+        plan_only: true,
+        ..Default::default()
+    };
+    let e = env
+        .admin
+        .grant_writer(&env.role("p"), &spec, None, false)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("not one oxid made"), "{e:#}");
+    let granted = env
+        .rows(&format!(
+            "SELECT 1 AS x FROM information_schema.role_table_grants WHERE grantee = '{planners}'"
+        ))
+        .await;
+    assert!(granted.is_empty(), "{granted:?}");
     env.drop().await;
 }

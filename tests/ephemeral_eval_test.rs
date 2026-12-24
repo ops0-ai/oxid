@@ -434,8 +434,10 @@ fn ok(dir: &Path, env: &[(&'static str, String)], args: &[&str]) -> String {
 
 /// The `Plan:` line `tofu plan` prints for `config` after applying `before` (OpenTofu 1.11.5,
 /// built-in resources only, so nothing is downloaded); `None` without tofu on PATH.
+/// `tofu plan`'s "Plan:" line for `config` after applying `before`; `None` (skipped, see
+/// `common::require`) without tofu.
 fn tofu_plan_line(before: &str, config: &str) -> Option<String> {
-    Command::new("tofu").arg("version").output().ok()?;
+    common::require("tofu", "compares with `tofu plan`")?;
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let o = Command::new("tofu")
@@ -454,9 +456,8 @@ fn tofu_plan_line(before: &str, config: &str) -> Option<String> {
     run(&["apply", "-auto-approve", "-input=false", "-no-color"]);
     std::fs::write(dir.path().join("main.tf"), config).unwrap();
     let t = run(&["plan", "-input=false", "-no-color"]);
-    t.lines()
-        .find(|l| l.starts_with("Plan:"))
-        .map(str::to_string)
+    let line = t.lines().find(|l| l.starts_with("Plan:"));
+    Some(line.expect("no Plan: line from tofu").to_string())
 }
 
 const ENABLED_ON: &str = "resource \"terraform_data\" \"a\" {\n  input = \"v\"\n  lifecycle { enabled = true }\n}\nmodule \"m\" {\n  source = \"./m\"\n  lifecycle { enabled = false }\n}\n";
@@ -540,7 +541,6 @@ fn enabled_plan_matches_tofu() {
         "resource \"terraform_data\" \"a\" {\n  input = \"v\"\n  lifecycle { enabled = true }\n}\n",
         "resource \"terraform_data\" \"a\" {\n  input = \"v\"\n  lifecycle { enabled = false }\n}\n",
     ) else {
-        eprintln!("skipped: tofu is not on PATH");
         return;
     };
     assert_eq!(tofu, "Plan: 0 to add, 0 to change, 1 to destroy.");

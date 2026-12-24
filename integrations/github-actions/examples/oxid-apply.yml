@@ -13,8 +13,10 @@ on:
     paths:
       - "infra/**"
 
+# attestations: read lets the action check the oxid release signature.
 permissions:
   contents: read
+  attestations: read
 
 # One apply at a time, never cancelled half way.
 concurrency:
@@ -22,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  OXID_VERSION: 0.11.0
+  OXID_VERSION: 0.11.2
 
 jobs:
   plan:
@@ -46,7 +48,8 @@ jobs:
         env:
           OXID_DATABASE_URL: ${{ secrets.OXID_PLAN_DATABASE_URL }}
       # The saved plan holds secrets, so it is not uploaded. The apply job plans
-      # again and applies only when its plan matches the one reviewed here.
+      # again and applies only when its plan matches the one reviewed here:
+      # plan-sha256 hashes the full plan, so a changed sensitive value counts too.
       - name: Remove the saved plan
         if: always()
         working-directory: infra
@@ -62,6 +65,7 @@ jobs:
     # For cloud credentials, prefer OIDC: add `id-token: write` to this job only.
     permissions:
       contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$PLAN_SHA256" != "$REVIEWED_SHA256" ]; then
-            echo "::error::The plan changed since it was reviewed (state or providers moved on). Re-run the workflow and review the new plan."
+            echo "::error::The plan changed since it was reviewed (state, providers or a sensitive value moved on). Re-run the workflow and review the new plan."
             exit 1
           fi
           # Applies exactly the saved plan; oxid refuses it if state changed since (plan_stale).

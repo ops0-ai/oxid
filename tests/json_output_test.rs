@@ -1012,8 +1012,7 @@ fn init_failure_names_each_provider() {
 /// when tofu is not on PATH.
 #[test]
 fn show_json_matches_tofu_show_json() {
-    if Command::new("tofu").arg("version").output().is_err() {
-        eprintln!("skipped: tofu not on PATH");
+    if common::require("tofu", "compares with `tofu show -json`").is_none() {
         return;
     }
     let config = r#"

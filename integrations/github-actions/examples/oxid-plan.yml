@@ -8,8 +8,10 @@ on:
       - "infra/**"
 
 # Read the code, nothing else. No pull_request_target: fork PRs never get secrets.
+# attestations: read lets the action check the oxid release signature.
 permissions:
   contents: read
+  attestations: read
 
 concurrency:
   group: oxid-plan-${{ github.event.pull_request.number }}
@@ -31,14 +33,18 @@ jobs:
         # Pin the action to a full commit SHA of ops0-ai/oxid.
         uses: ops0-ai/oxid/integrations/github-actions@0000000000000000000000000000000000000000
         with:
-          version: 0.11.0
+          version: 0.11.2
           working-directory: infra
           reason: "plan for PR #${{ github.event.pull_request.number }}" # recorded from oxid 0.9.0
         env:
-          # State must outlive the runner: use PostgreSQL. Give plans their own database login,
-          # separate from the apply job's, so it can be revoked alone (and, from 0.9, runs.db_user
-          # tells them apart). It needs write access: init may migrate the schema, and from 0.9
-          # plan -out writes a run row. Anyone who can push a branch to this repository can read this secret.
+          # State must outlive the runner: use PostgreSQL. Give plans their own plan-only login,
+          # separate from the apply job's (runs.db_user tells them apart): after
+          # `oxid state setup-roles`, an administrator runs
+          #   oxid state grant-writer oxid_plan -login -plan-only -workspace <name>
+          # The database lets it record plan runs and refuses its apply, import, state rm and
+          # locks. Run `oxid state migrate` as an administrator before upgrading oxid here.
+          # Anyone who can push a branch to this repository can read this secret, and a plan
+          # login reads every secret of the workspaces that are not encrypted.
           OXID_DATABASE_URL: ${{ secrets.OXID_PLAN_DATABASE_URL }}
 
       - name: Remove the saved plan (it holds secrets)

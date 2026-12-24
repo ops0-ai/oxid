@@ -1,18 +1,56 @@
 //! Helpers shared by integration test files (each includes it with `mod common;`).
 
+use std::path::PathBuf;
+
+/// `CI` is set, as GitHub Actions sets it.
+pub fn ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false")
+}
+
+/// A missing prerequisite: "skipped: <why>" on stderr, or under CI a panic, since a skipped
+/// test reports "ok" while testing nothing.
+#[track_caller]
+pub fn skip(why: &str) {
+    assert!(!ci(), "{why} under CI: the test must run, not skip");
+    eprintln!("skipped: {why}");
+}
+
+/// `tool` on PATH (`tool.exe` on Windows), or `None` after [`skip`] saying it is missing.
+#[allow(dead_code)] // only the files with such tests use it
+#[track_caller]
+pub fn require(tool: &str, why: &str) -> Option<PathBuf> {
+    let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file());
+    if found.is_none() {
+        skip(&format!("{tool} is not on PATH ({why})"));
+    }
+    found
+}
+
+/// [`skip`] for a test that needs Linux containers, except off Linux: Windows and macOS CI
+/// runners have none by design (no Docker, or a Windows-containers daemon), so there it is
+/// skipped even under CI.
+#[allow(dead_code)]
+#[track_caller]
+pub fn skip_without_linux_containers(why: &str) {
+    if cfg!(target_os = "linux") {
+        skip(why);
+    } else {
+        eprintln!("skipped: {why} (no Linux containers on this platform)");
+    }
+}
+
 /// The PostgreSQL URL from `OXID_TEST_PG_URL`, or `None` (said on stderr) so the caller skips.
-/// Under CI (`CI` set, as GitHub Actions does) an unset URL panics instead: a skipped test
-/// reports "ok", and Postgres-only code would regress unnoticed.
+/// Under CI an unset URL panics instead (see [`skip`]): Postgres-only code would regress
+/// unnoticed.
 pub fn pg_url() -> Option<String> {
     if let Ok(url) = std::env::var("OXID_TEST_PG_URL") {
         return Some(url);
     }
-    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
-    assert!(
-        !ci,
-        "OXID_TEST_PG_URL unset under CI: the Postgres tests must run, not skip"
-    );
-    eprintln!("skipped: OXID_TEST_PG_URL unset");
+    skip("OXID_TEST_PG_URL unset");
     None
 }
 

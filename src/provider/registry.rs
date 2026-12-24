@@ -127,6 +127,20 @@ pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_LOW_SPEED_TIME: Duration = Duration::from_secs(60);
 const HTTP_LOW_SPEED_BYTES_PER_SEC: f64 = 100.0;
 
+/// `timeout`; debug builds divide it by `OXID_TEST_HTTP_TIMEOUT_SCALE` (the tests' way to see
+/// a stalled transfer fail within seconds). Release builds always return `timeout`.
+pub fn scaled_timeout(timeout: Duration) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("OXID_TEST_HTTP_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        return timeout / n;
+    }
+    timeout
+}
+
 /// The body of `resp`; fails when the transfer stalls (see [`HTTP_LOW_SPEED_TIME`]).
 async fn read_body(resp: reqwest::Response) -> Result<Vec<u8>> {
     read_body_capped(resp, usize::MAX).await
@@ -137,6 +151,7 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec
     let length = resp.content_length();
     let mut body = Vec::new();
     let (mut since, mut got) = (std::time::Instant::now(), 0);
+    let window = scaled_timeout(HTTP_LOW_SPEED_TIME).as_secs_f64();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
         if body.len().saturating_add(chunk.len()) > cap {
             bail!("the response is larger than {} MiB", cap >> 20);
@@ -146,7 +161,7 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec
         let secs = since.elapsed().as_secs_f64();
         // A body that just completed is not refused for its last window.
         // shortcut: only with a Content-Length; a chunked answer ending slowly is refused.
-        if secs >= HTTP_LOW_SPEED_TIME.as_secs_f64() && length != Some(body.len() as u64) {
+        if secs >= window && length != Some(body.len() as u64) {
             if (got as f64) < secs * HTTP_LOW_SPEED_BYTES_PER_SEC {
                 bail!("the transfer is too slow: {got} bytes in {secs:.0}s, under 100 bytes/s");
             }
@@ -195,8 +210,8 @@ impl RegistryClient {
         let base_url = base_url.trim_end_matches('/').to_string();
         Self {
             http: reqwest::Client::builder()
-                .connect_timeout(HTTP_CONNECT_TIMEOUT)
-                .read_timeout(HTTP_READ_TIMEOUT)
+                .connect_timeout(scaled_timeout(HTTP_CONNECT_TIMEOUT))
+                .read_timeout(scaled_timeout(HTTP_READ_TIMEOUT))
                 // An https request is never redirected to plain http: the registry's answers
                 // carry the signing keys of non-HashiCorp providers.
                 .redirect(reqwest::redirect::Policy::custom(|a| {

@@ -361,15 +361,13 @@ fn recorded_expectations_match_tofu() {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
     let Some(version) = version else {
-        let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
-        assert!(!ci, "tofu is not on PATH under CI");
-        eprintln!("skipped: tofu is not on PATH");
+        common::skip("tofu is not on PATH");
         return;
     };
     if !version.starts_with("OpenTofu v1.11.5\n") {
-        let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
-        assert!(!ci, "CI must run OpenTofu 1.11.5, not {version}");
-        eprintln!("skipped: the expectations are OpenTofu 1.11.5's, not {version}");
+        common::skip(&format!(
+            "the expectations are OpenTofu 1.11.5's, not {version}"
+        ));
         return;
     }
     let record = std::env::var_os("OXID_PROBE_RECORD").is_some();

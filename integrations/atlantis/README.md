@@ -4,15 +4,24 @@ Run oxid from [Atlantis](https://www.runatlantis.io) pull request workflows.
 
 | File | What it is |
 |---|---|
-| `repos.yaml` | Server-side repo config with an `oxid` workflow: deepen a shallow clone, `init`, `plan -out $PLANFILE` (with the comment's `-allow-stale-for` flags only), `show --json $PLANFILE > $SHOWFILE`, then `apply $PLANFILE`. |
-| `Dockerfile` | The Atlantis image with the checksum-verified oxid release binary added, and `repos.yaml` as its repo config. |
+| `repos.yaml` | Server-side repo config for the repositories you list, with `apply_requirements: [approved, mergeable]` and an `oxid` workflow: deepen a shallow clone, `init -lockfile=readonly`, `plan -out $PLANFILE` (with the comment's `-allow-stale-for` flags only), `show --json $PLANFILE > $SHOWFILE`, then `apply $PLANFILE`. |
+| `Dockerfile` | The Atlantis image (pinned by digest) with the oxid release binary added after its checksum and Sigstore signature are verified, and `repos.yaml` as its repo config. |
 | `replay.sh` | The release check: replays Atlantis's plan and apply steps against PostgreSQL. |
 
 ## Set up
 
 ```bash
-docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.0 integrations/atlantis
+docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.2 integrations/atlantis
 ```
+
+A build stage checks the release archive against its `.sha256` and its keyless signature
+(`cosign verify-blob`, made by `ops0-ai/oxid`'s `release.yml` at that tag), so `OXID_VERSION`
+must be v0.10.0 or later. The Atlantis and cosign images are pinned by digest; change a tag and
+its digest together.
+
+Replace `github.com/your-org/infra` in `repos.yaml` with your repositories (one entry each), and
+commit `.terraform.lock.hcl`: the plan runs `oxid init -lockfile=readonly`, which installs only
+the providers the lock file records and fails if the configuration needs any other.
 
 Run it as you run Atlantis today, and give the server `OXID_DATABASE_URL` (and
 `OXID_DATABASE_SCHEMA` if you share the database), for example from a secret. For a local trial
@@ -40,10 +49,29 @@ The image sets `ATLANTIS_DEFAULT_TF_DISTRIBUTION=opentofu` and `ATLANTIS_DEFAULT
 Atlantis refuses to start without a Terraform or OpenTofu binary, even though the `oxid`
 workflow never runs one, so it downloads OpenTofu once at startup.
 
-**Provisioners run on apply.** From 0.10.0, `oxid apply` runs a configuration's `local-exec`
-provisioners on the Atlantis server, with its environment (`OXID_DATABASE_URL` and cloud
-credentials included). `oxid plan` runs none. Require approval before `atlantis apply`, as for
-any pull request whose configuration you have not reviewed.
+## Plan runs code from the pull request
+
+`atlantis plan` (and autoplan) runs code that the pull request supplies, on the Atlantis server,
+with the server's environment: `OXID_DATABASE_URL`, `OXID_DATABASE_SCHEMA` and any cloud
+credentials. That code is the providers and modules the configuration names, and programs such
+as `data "external"`, all before anyone reviews the change. From 0.10.0, `oxid apply` also runs
+a configuration's `local-exec` provisioners (plan runs no provisioners). So:
+
+- Let only trusted people plan: list your repositories explicitly in `repos.yaml` (not `/.*/`),
+  and use Atlantis's command allowlist (or team allowlist) for who may comment `atlantis plan`.
+  `-lockfile=readonly` turns a provider change into a lock file change in the pull request, but
+  a pull request that edits both still plans with it.
+- Give plans their own database login that cannot apply: after `oxid state setup-roles`, an
+  administrator runs `oxid state grant-writer <login> -login -plan-only -workspace <name>` (from
+  0.11.2). PostgreSQL then refuses that login's apply, import, `state rm` and lock calls. A plan
+  login can still read every value in the state of an unencrypted workspace.
+- Give plans read-only cloud credentials, and keep write credentials for apply.
+- Keep `apply_requirements: [approved, mergeable]` (set in `repos.yaml`), so a reviewer approves
+  before `atlantis apply`.
+
+Atlantis runs plan and apply in one server process, so splitting the database login and cloud
+credentials between them needs two Atlantis deployments (or a workflow that switches the
+variables in its plan and apply steps).
 
 ## Saved plans are checked more strictly than Terraform's
 
@@ -63,7 +91,8 @@ It reads the steps from `repos.yaml` and runs them with `sh -c` and the variable
 (`WORKSPACE`, `PLANFILE`, `SHOWFILE`, `PULL_NUM` and others), one checkout per pull request
 that is deleted after merge, as Atlantis does. It checks that state survives a merged pull
 request's deleted checkout; that a plan made stale by another pull request's apply is refused
-and a new plan applies; and that the final plan has no changes. It uses its own schema and drops
+and a new plan applies; that a pull request needing a provider the repository's lock file lacks
+fails at `init`; and that the final plan has no changes. It uses its own schema and drops
 it if `psql` is on `PATH`. It does not run Atlantis itself, and it does not cover plan and apply
 in different pods.
 
@@ -93,8 +122,8 @@ When a branch must take over a resource another branch wrote (`stale_config`), a
 comments `atlantis plan -- -allow-stale-for=ADDRESS` (one flag per address, in the `=` form; an
 address whose key holds a space, a comma or a backslash cannot be passed this way).
 The workflow passes only those flags to `oxid plan`, and any other flag fails the step. The
-saved plan records them, so `atlantis apply` needs no flags. Pair this with Atlantis's
-`apply_requirements: [approved]`, and note that Atlantis checks that the pull request is
+saved plan records them, so `atlantis apply` needs no flags. `repos.yaml` sets Atlantis's
+`apply_requirements: [approved, mergeable]`; note that Atlantis checks that the pull request is
 approved, not that a later comment's override was: anyone who may comment `atlantis plan` can
 add the flag after approval, so review the plan comment before applying (or let only trusted
 users plan, with Atlantis's command allowlist). In agent mode oxid refuses to apply such a plan:

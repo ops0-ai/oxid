@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release-*"]
   pull_request:
     branches: [main]
 
@@ -13,76 +13,83 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# Every action is pinned to a full commit SHA (Dependabot moves the pins, .github/dependabot.yml).
+# The Rust toolchain comes from rust-toolchain.toml (`rustup toolchain install` reads it), the
+# same one release.yml builds with. Every cargo command passes --locked, so an out-of-date
+# Cargo.lock fails here and not at release time.
 jobs:
   check:
     name: Check
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-check-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-check-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-cargo-check-
 
       - name: Cargo check
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
 
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
       - name: Check formatting
         run: cargo fmt --all -- --check
 
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-cargo-clippy-
 
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
     name: Test
     needs: check
     runs-on: ubuntu-latest
+    # A hang fails the job instead of running to the 6 h limit.
+    timeout-minutes: 90
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env:
           POSTGRES_USER: oxid
           POSTGRES_PASSWORD: oxid
@@ -98,21 +105,22 @@ jobs:
       # The Postgres tests fail, rather than skip, under CI when this is unset.
       OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-cargo-test-
 
       - name: Create pgcrypto
@@ -123,20 +131,206 @@ jobs:
       - name: Install OpenTofu
         # `state export` tests plan the exported state with it (they fail under CI without
         # terraform or tofu). No wrapper: the tests read tofu's own exit codes.
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
         with:
           tofu_version: 1.11.5
           tofu_wrapper: false
 
       - name: Run tests
         # Debug build: the crash-safety tests inject faults through OXID_TEST_FAULT, which
-        # release builds compile out.
-        run: cargo test --all-features
+        # release builds compile out. Every failing test in one run; a hung test fails the
+        # step after 60 minutes.
+        timeout-minutes: 60
+        run: cargo test --locked --all-features --no-fail-fast
 
       - name: Compare modules with OpenTofu
         # The provider-free cases of tests/e2e/modules_compat.sh (modules from the registries,
         # no cloud); the AWS and Google cases download about 1.5 GB of providers and run by hand.
+        timeout-minutes: 15
         run: OXID_BIN=target/debug/oxid tests/e2e/modules_compat.sh null-label dir-template
+
+      - name: Replay the Atlantis workflow
+        # integrations/atlantis/repos.yaml's steps, as Atlantis runs them, against this job's
+        # PostgreSQL (psql on the runner drops the replay's schema).
+        timeout-minutes: 15
+        run: OXID_BIN=target/debug/oxid integrations/atlantis/replay.sh
+
+  # The PostgreSQL-heavy binaries on the other server versions oxid supports (the Test job
+  # covers 16 with the whole suite): role setup, SECURITY DEFINER functions and catalogs differ.
+  postgres-versions:
+    name: PostgreSQL ${{ matrix.pg }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg: 14
+            image: postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
+          - pg: 17
+            image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_USER: oxid
+          POSTGRES_PASSWORD: oxid
+          POSTGRES_DB: oxid
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h localhost -U oxid -d oxid"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-test-
+
+      - name: Create pgcrypto
+        run: docker exec ${{ job.services.postgres.id }} psql -U oxid -d oxid -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
+      - name: Server version
+        run: docker exec ${{ job.services.postgres.id }} psql -U oxid -d oxid -Atc 'SHOW server_version'
+
+      - name: Run the PostgreSQL tests
+        timeout-minutes: 40
+        run: >
+          cargo test --locked --all-features --no-fail-fast
+          --test enforced_writes_test --test state_backend_test --test adoption_gaps_test
+          --test pg_pool_env_test --test state_encryption_test --test safe_concurrency_test
+
+  macos:
+    name: macOS
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install protoc
+        run: brew install protobuf
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-test-
+
+      - name: Start PostgreSQL
+        # No service containers (and no Docker) on macOS runners.
+        uses: ikalnytskyi/action-setup-postgres@325155bfd7807b2a21ac9c2c7bb9b9a6eacc44df # v9
+        with:
+          username: oxid
+          password: oxid
+          database: oxid
+          port: 5432
+          postgres-version: "16"
+
+      - name: Create pgcrypto
+        run: psql "postgres://oxid:oxid@localhost:5432/oxid" -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
+      - name: Run tests
+        timeout-minutes: 90
+        env:
+          OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
+        run: cargo test --locked --all-features --no-fail-fast
+
+  # The state, locking and crash-safety binaries on Linux arm64 (the arm64 release builds are
+  # otherwise never tested).
+  linux-arm64:
+    name: Linux arm64
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_USER: oxid
+          POSTGRES_PASSWORD: oxid
+          POSTGRES_DB: oxid
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h localhost -U oxid -d oxid"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-arm64-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-arm64-cargo-test-
+
+      - name: Create pgcrypto
+        run: docker exec ${{ job.services.postgres.id }} psql -U oxid -d oxid -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
+      - name: Run the state, locking and safety tests
+        timeout-minutes: 60
+        run: >
+          cargo test --locked --all-features --no-fail-fast
+          --test state_test --test state_backend_test --test state_locking_test
+          --test safe_concurrency_test --test safety_test --test enforced_writes_test
+          --test migration_safety_test --test state_encryption_test
 
   windows:
     name: Windows (clippy and tests)
@@ -146,29 +340,28 @@ jobs:
     env:
       OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc
         run: choco install protoc --no-progress -y
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install; rustc -V
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-cargo-test-
 
       - name: Start PostgreSQL
         # No service containers on Windows runners; the job's PostgreSQL tests use it as the
         # Linux job uses its container.
-        uses: ikalnytskyi/action-setup-postgres@v6
+        uses: ikalnytskyi/action-setup-postgres@687404e7b78b0b3471751635e69f70d54a09d6e7 # v6
         with:
           username: oxid
           password: oxid
@@ -179,61 +372,226 @@ jobs:
         run: psql "$env:OXID_TEST_PG_URL" -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
 
       - name: Install OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
         with:
           tofu_version: 1.11.5
           tofu_wrapper: false
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run tests
         # The bash scripts under tests/e2e/ and the tests that need unix tools are unix only.
         # Every failing test in one run; a hung test fails the step after 60 minutes.
         timeout-minutes: 60
-        run: cargo test --all-features --no-fail-fast
+        run: cargo test --locked --all-features --no-fail-fast
 
-  build:
-    name: Build
-    needs: [check, test]
+  # The composite action as users run it: the latest published release, `plan: true`, on a
+  # provider-free configuration. Breaking an input, a step or a flag it passes fails here.
+  action:
+    name: GitHub Action
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # The action checks the release's build provenance with `gh attestation verify`.
+      attestations: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Latest release and a fixture
+        id: setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/action-fixture"
+          printf 'resource "terraform_data" "ci" {\n  input = "action"\n}\n' > "$RUNNER_TEMP/action-fixture/main.tf"
+
+      - name: Run the action
+        id: oxid
+        uses: ./integrations/github-actions
+        with:
+          version: ${{ steps.setup.outputs.version }}
+          working-directory: ${{ runner.temp }}/action-fixture
+          plan: "true"
+          reason: "CI check of the action"
+
+      - name: Check its outputs
+        env:
+          HAS_CHANGES: ${{ steps.oxid.outputs.has-changes }}
+          EXITCODE: ${{ steps.oxid.outputs.exitcode }}
+          PLAN_SHA256: ${{ steps.oxid.outputs.plan-sha256 }}
+          PLAN_FILE: ${{ steps.oxid.outputs.plan-file }}
+        run: |
+          set -eu
+          echo "has-changes=$HAS_CHANGES exitcode=$EXITCODE plan-sha256=$PLAN_SHA256 plan-file=$PLAN_FILE"
+          [ "$HAS_CHANGES" = true ] || { echo "::error::has-changes is not true"; exit 1; }
+          [ "$EXITCODE" = 2 ] || { echo "::error::exitcode is not 2"; exit 1; }
+          printf '%s' "$PLAN_SHA256" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::plan-sha256 is not a SHA-256"; exit 1; }
+          [ -f "$RUNNER_TEMP/action-fixture/$PLAN_FILE" ] || { echo "::error::no saved plan at $PLAN_FILE"; exit 1; }
+          rm -f "$RUNNER_TEMP/action-fixture/$PLAN_FILE"
+
+  # Released binaries against this build (#46): databases written by 0.10.0, 0.11.0 and 0.11.1
+  # open, migrate and plan no changes with this build; each release refuses a database this
+  # build wrote when its schema is newer, or plans no changes on it when the schema is the same.
+  # Each download is checked against its published .sha256.
+  upgrade:
+    name: Upgrade from released versions
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_USER: oxid
+          POSTGRES_PASSWORD: oxid
+          POSTGRES_DB: oxid
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h localhost -U oxid -d oxid"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      OXID_TEST_PG_URL: postgres://oxid:oxid@localhost:5432/oxid
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-test-
+
+      - name: Create pgcrypto
+        run: docker exec ${{ job.services.postgres.id }} psql -U oxid -d oxid -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
+
+      - name: Download the released binaries
+        run: |
+          set -euo pipefail
+          for v in 0.10.0 0.11.0 0.11.1; do
+            d="$RUNNER_TEMP/oxid-$v"
+            mkdir -p "$d"
+            url="https://github.com/ops0-ai/oxid/releases/download/v$v/oxid-linux-amd64.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url" -o "$d/oxid-linux-amd64.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url.sha256" -o "$d/oxid-linux-amd64.tar.gz.sha256"
+            (cd "$d" && sha256sum -c oxid-linux-amd64.tar.gz.sha256)
+            tar xzf "$d/oxid-linux-amd64.tar.gz" -C "$d" oxid
+            "$d/oxid" version | head -n 1
+          done
+          {
+            echo "OXID_TEST_OXID_010=$RUNNER_TEMP/oxid-0.10.0/oxid"
+            echo "OXID_TEST_RELEASE_0_10_0=$RUNNER_TEMP/oxid-0.10.0/oxid"
+          } >> "$GITHUB_ENV"
+
+      - name: Upgrade and downgrade tests against each release
+        # A test that skips (its binary variable unset or wrong) fails the step: the log must
+        # show each of them ran.
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          run() { "$@" -- --nocapture --include-ignored 2>&1 | tee -a "$RUNNER_TEMP/upgrade.log"; }
+          for v in 0.10.0 0.11.0 0.11.1; do
+            echo "::group::previous release $v"
+            OXID_PREV_BIN="$RUNNER_TEMP/oxid-$v/oxid" run cargo test --locked --all-features \
+              --test safe_concurrency_test downgrade_to_the_previous_release
+            OXID_PREV_BIN="$RUNNER_TEMP/oxid-$v/oxid" run cargo test --locked --all-features \
+              --test cli_regressions_test rows_of_the_previous_version_plan_no_changes
+            echo "::endgroup::"
+          done
+          run cargo test --locked --all-features --test safe_concurrency_test release_0_10_0_round_trip
+          run cargo test --locked --all-features --test enforced_writes_test e2e_upgrade_from_0_10
+          if grep -n 'skipped: OXID' "$RUNNER_TEMP/upgrade.log"; then
+            echo "::error::an upgrade test skipped instead of running"
+            exit 1
+          fi
+          for t in downgrade_to_the_previous_release_sqlite downgrade_to_the_previous_release_postgres \
+            rows_of_the_previous_version_plan_no_changes release_0_10_0_round_trip_sqlite \
+            release_0_10_0_round_trip_postgres e2e_upgrade_from_0_10; do
+            grep -q "test $t ... ok" "$RUNNER_TEMP/upgrade.log" || { echo "::error::$t did not run"; exit 1; }
+          done
+
+  # On release branches: the examples, the Atlantis image, the verification docs and
+  # SECURITY.md name the version being released (release.yml checks the tag the same way).
+  release-versions:
+    name: Release versions
+    if: startsWith(github.ref_name, 'release-') || startsWith(github.head_ref, 'release-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Check the version strings
+        run: scripts/check-release-versions.sh
+
+  build:
+    name: Build
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-cargo-build-
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
+  # Advisories, licenses, crate sources and bans (deny.toml). Fails on a new advisory, on an
+  # ignore that no longer matches (advisory-not-detected), and on an ignore without a reason.
   security:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-audit
-        run: cargo install cargo-audit
-      - name: Run security audit
-        run: >
-          cargo audit
-          --ignore RUSTSEC-2023-0071
-          --ignore RUSTSEC-2026-0098
-          --ignore RUSTSEC-2026-0099
-          --ignore RUSTSEC-2026-0104
-          --ignore RUSTSEC-2026-0049
-          --ignore RUSTSEC-2026-0387
-          --ignore RUSTSEC-2026-0620
-          --ignore RUSTSEC-2026-0459
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Every advisory ignore has a reason, a review date and a removal release
+        run: |
+          python3 -I -c '
+          import sys, tomllib
+          ignores = tomllib.load(open("deny.toml", "rb"))["advisories"]["ignore"]
+          bad = [i if isinstance(i, str) else i.get("id") for i in ignores
+                 if not isinstance(i, dict) or "Review 20" not in i.get("reason", "")
+                 or "remove in" not in i.get("reason", "").lower()]
+          sys.exit(f"deny.toml: ignores without a reason, review date or removal release: {bad}" if bad else 0)
+          '
+
+      - name: cargo deny
+        run: cargo deny --locked check -D advisory-not-detected -D license-not-encountered

@@ -31,7 +31,9 @@ directory).
 ## GitHub Actions: `github-actions/`
 
 A composite action that installs a pinned oxid release, checks its SHA-256 against the
-release's `.sha256` file (and, if you give one, your own pinned hash), sets
+release's `.sha256` file (and, if you give one, your own pinned hash) and, from 0.10.0, its
+signature (`gh attestation verify` against `release.yml` at that tag; a job with a
+`permissions:` block needs `attestations: read`), sets
 `OXID_AGENT_ID` and `OXID_REASON`, and runs `oxid plan -out` with the plan in the job
 summary. Add `.oxid/`, `tfplan` and `*.tfplan` to the repository's `.gitignore`, or every `oxid init`
 warns that git does not ignore them. Examples:
@@ -39,7 +41,8 @@ warns that git does not ignore them. Examples:
 - `examples/oxid-plan.yml`: plan on pull requests, `contents: read` only.
 - `examples/oxid-apply.yml`: plan on push to main, then apply after a reviewer approves
   the `production` environment. The apply job plans again and applies only if its plan
-  is the same as the reviewed one (compared by SHA-256 of `oxid show -no-color`).
+  is the same as the reviewed one (compared by SHA-256 of the full plan, `oxid show -json`
+  without its timestamp, sensitive values included).
 
 Things to know:
 
@@ -47,8 +50,9 @@ Things to know:
   Store the apply job's database URL and cloud write credentials as secrets of the
   `production` environment, not of the repository: only then does the approval gate
   protect them. The plan secret is readable by anyone who can push a branch.
-- The reviewed-plan check hashes the masked plan text, so a change to a sensitive value
-  alone between review and apply is not detected.
+- The reviewed-plan check hashes the full plan, so a change to a sensitive value alone
+  between review and apply is detected. Only the hash leaves the runner, but anyone who can
+  see the run and guess a weak secret can test the guess against it.
 - The plan text in the summary masks sensitive values, but resource names and other
   values are visible to everyone who can see the workflow run (everyone, on a public
   repository).
@@ -61,9 +65,10 @@ Things to know:
 ## Atlantis: `atlantis/`
 
 From 0.10.0. A server-side `repos.yaml` with an `oxid` workflow (`init`, `plan -out`,
-`show --json`, `apply` of the saved plan), a Dockerfile that adds the checksum-verified oxid
-release binary to the Atlantis image, and the script that replays Atlantis's steps
-against PostgreSQL as a release check. PostgreSQL is required. See
+`show --json`, `apply` of the saved plan), a Dockerfile that adds the oxid release binary,
+checksum and signature verified, to the Atlantis image, and the script that replays Atlantis's steps
+against PostgreSQL as a release check. PostgreSQL is required. Plan runs code from the pull
+request with the server's credentials: read the README before you enable it. See
 [`atlantis/README.md`](atlantis/README.md).
 
 ## Terragrunt

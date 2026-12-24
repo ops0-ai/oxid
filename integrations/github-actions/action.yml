@@ -1,14 +1,19 @@
 name: Set up oxid
 description: >-
-  Install a pinned oxid release (checksum verified), record who ran it, and
-  optionally run `oxid plan` and post the plan to the job summary.
+  Install a pinned oxid release (checksum and, from 0.10.0, signature
+  verified), record who ran it, and optionally run `oxid plan` and post the
+  plan to the job summary.
 author: ops0-ai
 
 inputs:
   version:
     description: >-
-      oxid release to install, such as 0.9.0 or 0.9.0-rc.2. Required: pin it,
-      there is no "latest".
+      oxid release to install, such as 0.11.2 or 0.11.2-rc.1. Required: pin it,
+      there is no "latest". From 0.10.0 the archive must also carry a GitHub
+      attestation by ops0-ai/oxid's release.yml at that tag (`gh attestation
+      verify`, with github.token; a job with a `permissions:` block needs
+      `attestations: read`), or the install fails. Releases before 0.10.0 are
+      not signed: they get the checksum check only, with a warning.
     required: true
   sha256:
     description: >-
@@ -56,8 +61,11 @@ outputs:
     value: ${{ steps.plan.outputs.has-changes }}
   plan-sha256:
     description: >-
-      SHA-256 of the human-readable plan (`oxid show -no-color`). Compare it in
-      a later job to check that the plan applied is the plan reviewed.
+      SHA-256 of the full plan, sensitive values included: `oxid show -json`
+      without its "timestamp" field, keys sorted (python3). Two plans of the
+      same state, configuration and variables give the same hash; a change to
+      any value, sensitive or not, changes it. Compare it in a later job to
+      check that the plan applied is the plan reviewed.
     value: ${{ steps.plan.outputs.plan-sha256 }}
   plan-file:
     description: Path of the saved plan, relative to working-directory.
@@ -71,12 +79,13 @@ runs:
       env:
         OXID_INSTALL_VERSION: ${{ inputs.version }}
         OXID_INSTALL_SHA256: ${{ inputs.sha256 }}
+        GH_TOKEN: ${{ github.token }}
         RUNNER_OS_NAME: ${{ runner.os }}
         RUNNER_ARCH_NAME: ${{ runner.arch }}
       run: |
         set -euo pipefail
         version="v${OXID_INSTALL_VERSION#v}"
-        if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+        if ! [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
           echo "::error::version must look like 0.9.0 or 0.9.0-rc.2"
           exit 1
         fi
@@ -95,8 +104,8 @@ runs:
         artifact="oxid-${os}-${arch}"
         url="https://github.com/ops0-ai/oxid/releases/download/${version}/${artifact}.tar.gz"
         dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/oxid-install.XXXXXX")"
-        curl -fsSL --retry 3 "$url" -o "${dir}/${artifact}.tar.gz"
-        curl -fsSL --retry 3 "${url}.sha256" -o "${dir}/${artifact}.tar.gz.sha256"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 30 "$url" -o "${dir}/${artifact}.tar.gz"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 30 "${url}.sha256" -o "${dir}/${artifact}.tar.gz.sha256"
         # The checksum file must cover exactly this archive (an empty file must not pass).
         if ! grep -Eq "^[0-9a-fA-F]{64} [ *]${artifact}\.tar\.gz$" "${dir}/${artifact}.tar.gz.sha256" \
           || [ "$(wc -l < "${dir}/${artifact}.tar.gz.sha256" | tr -d ' ')" != "1" ]; then
@@ -119,6 +128,26 @@ runs:
           exit 1
         fi
         echo "Checksum verified: ${actual}"
+        # The .sha256 comes from the same release as the archive; the signature proves release.yml
+        # built it at this tag. Releases before 0.10.0 have none.
+        case "$version" in
+          v0.[0-9].* | v0.10.0-rc.1)
+            echo "::warning::oxid ${version} predates signed releases (0.10.0): only the checksum was checked"
+            ;;
+          *)
+            if ! command -v gh >/dev/null 2>&1; then
+              echo "::error::gh is needed to verify the oxid release signature (GitHub-hosted runners have it)"
+              exit 1
+            fi
+            if ! gh attestation verify "${dir}/${artifact}.tar.gz" --repo ops0-ai/oxid \
+              --signer-workflow ops0-ai/oxid/.github/workflows/release.yml \
+              --source-ref "refs/tags/${version}" > /dev/null; then
+              echo "::error::signature verification failed for ${artifact}.tar.gz (a job with a permissions: block needs attestations: read)"
+              exit 1
+            fi
+            echo "Signature verified: attestation by release.yml at ${version}"
+            ;;
+        esac
         mkdir -p "${dir}/bin"
         tar xzf "${dir}/${artifact}.tar.gz" -C "${dir}/bin" oxid
         chmod +x "${dir}/bin/oxid"
@@ -163,10 +192,18 @@ runs:
           echo "::error::oxid plan failed (exit $code)"
           exit "$code"
         fi
-        # The human-readable plan masks sensitive values; `plan --json` and `show --json` do not.
+        # The hash covers the full plan, sensitive values included, so a changed secret changes it:
+        # `show -json` (piped, never written to disk) with sorted keys and without "timestamp", the
+        # only field that differs between two plans of the same state and configuration.
+        if command -v sha256sum >/dev/null 2>&1; then hash=(sha256sum); else hash=(shasum -a 256); fi
+        sha="$(oxid show -json "$PLAN_FILE" | python3 -I -c 'import json, sys
+        plan = json.load(sys.stdin)
+        plan.pop("timestamp", None)
+        sys.stdout.write(json.dumps(plan, sort_keys=True, separators=(",", ":")))' | "${hash[@]}")" || exit 1
+        # The summary shows the human-readable plan, which masks sensitive values.
         text="$(mktemp "${RUNNER_TEMP:-/tmp}/oxid-plan.XXXXXX")"
+        trap 'rm -f "$text"' EXIT
         oxid show -no-color "$PLAN_FILE" > "$text" || exit 1
-        sha="$(sha256sum "$text" 2>/dev/null || shasum -a 256 "$text")"
         {
           echo "exitcode=$code"
           if [ "$code" = 2 ]; then echo "has-changes=true"; else echo "has-changes=false"; fi
@@ -188,4 +225,3 @@ runs:
             echo "Plan cut at 900 kB; the full plan is in this step's log."
           fi
         } >> "$GITHUB_STEP_SUMMARY"
-        rm -f "$text"

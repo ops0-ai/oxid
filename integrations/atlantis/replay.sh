@@ -6,8 +6,9 @@
 # with `sh -c` in Atlantis's environment (WORKSPACE, DIR, PLANFILE, SHOWFILE, PULL_NUM, ...).
 #
 # It checks: SHOWFILE is plan JSON; state survives a merged pull request's deleted checkout; a
-# saved plan made stale by another pull request's apply is refused, and a re-plan applies; the
-# final plan has no changes. Not covered: plan and apply in different pods (different checkouts).
+# saved plan made stale by another pull request's apply is refused, and a re-plan applies; a pull
+# request needing a provider the repository's lock file lacks fails at init; the final plan has no
+# changes. Not covered: plan and apply in different pods (different checkouts).
 #
 # Usage: OXID_TEST_PG_URL=postgres://user:pass@127.0.0.1:5432/db integrations/atlantis/replay.sh
 # Env: OXID_BIN (default <repo>/target/release/oxid). The schema it creates is dropped when psql
@@ -66,10 +67,12 @@ for st, items in steps.items():
 EOF
 )
 
-# checkout <dir> <greeting>: the pull request's head, cloned into its own checkout. The null
-# provider makes init install a provider and write a lock file, which saved plans check.
+# checkout <dir> <greeting>: the pull request's head, cloned into its own checkout, with the
+# repository's lock file (made once below): the workflow's init is -lockfile=readonly. The null
+# provider makes init install a provider, and saved plans check the lock file.
 checkout() {
   mkdir -p "$1"
+  if [ -f "$ROOT/lock.hcl" ]; then cp "$ROOT/lock.hcl" "$1/.terraform.lock.hcl"; fi
   cat > "$1/main.tf" <<HCL
 variable "greeting" {
   default = "$2"
@@ -117,6 +120,12 @@ stage() {
 pass=0
 check() { echo "ok   $1"; pass=$((pass + 1)); }
 fail() { echo "FAIL $1" >&2; exit 1; }
+
+# The lock file the repository carries, from one init that may write it.
+checkout "$ROOT/seed" hello
+(cd "$ROOT/seed" && oxid init -input=false) > "$ROOT/seed.log" 2>&1 || fail "seed init (log: $ROOT/seed.log)"
+cp "$ROOT/seed/.terraform.lock.hcl" "$ROOT/lock.hcl"
+rm -rf "$ROOT/seed"
 open_pr() { checkout "$ROOT/pr$1" "$2"; }
 merge() { rm -rf "$ROOT/pr$1"; }  # Atlantis deletes the checkout after merge
 actions() {
@@ -149,6 +158,21 @@ stage plan 3 || fail "pull 3: re-plan"
 stage apply 3 || fail "pull 3: apply after re-plan"
 merge 3
 check "pull 3: re-plan and apply"
+
+# A pull request that adds a provider without its lock file entry fails at init, before plan.
+open_pr 4 hey
+cat >> "$ROOT/pr4/main.tf" <<'HCL'
+
+resource "random_id" "app" {
+  byte_length = 4
+}
+HCL
+if stage plan 4; then fail "pull 4: a provider missing from the lock file was installed"; fi
+grep '^  \$ ' "$ROOT/pr4.log" | tail -n 1 | grep -q 'oxid init' ||
+  fail "pull 4: plan failed, but not at init (log: $ROOT/pr4.log)"
+cmp -s "$ROOT/lock.hcl" "$ROOT/pr4/.terraform.lock.hcl" || fail "pull 4: init changed the lock file"
+merge 4
+check "pull 4: a provider the lock file lacks fails at init (-lockfile=readonly)"
 
 checkout "$ROOT/main" hey
 (cd "$ROOT/main" && oxid init -input=false && oxid plan -input=false -detailed-exitcode) > "$ROOT/final.log" 2>&1 ||

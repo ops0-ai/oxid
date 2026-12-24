@@ -8,7 +8,7 @@ that workflow, at that release's tag, and GitHub's OIDC issuer.
 In the commands below, set the release first:
 
 ```bash
-VERSION=v0.11.0
+VERSION=v0.11.2
 IDENTITY="https://github.com/ops0-ai/oxid/.github/workflows/release.yml@refs/tags/$VERSION"
 ISSUER="https://token.actions.githubusercontent.com"
 ```
@@ -33,10 +33,42 @@ curl -fsSLO "$base/$f" -O "$base/$f.sha256" -O "$base/$f.sigstore.json"
 shasum -a 256 -c "$f.sha256"
 cosign verify-blob --bundle "$f.sigstore.json" \
   --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$f"
-gh attestation verify "$f" --repo ops0-ai/oxid
+gh attestation verify "$f" --repo ops0-ai/oxid \
+  --signer-workflow ops0-ai/oxid/.github/workflows/release.yml --source-ref "refs/tags/$VERSION"
 ```
 
-`gh attestation verify` checks the build provenance (in a script, exit code 0 means verified); the SBOM is attested to the same tarball
-(add `--predicate-type https://cyclonedx.org/bom` to check that attestation).
+`gh attestation verify` checks the build provenance (in a script, exit code 0 means verified).
+`--signer-workflow` and `--source-ref` matter: without them, an attestation made by any workflow
+of the repository, at any ref, would pass. The SBOM is attested to the same tarball (add
+`--predicate-type https://cyclonedx.org/bom` to check that attestation).
+
+`install.sh` and `install.ps1` run the `gh` check (or, for `install.sh`, the `cosign` one) when
+`gh` or `cosign` is installed, and say when only the checksum was checked;
+`OXID_REQUIRE_SIGNATURE=1` makes a missing verifier an error. The GitHub Action and the Atlantis
+image always check the signature or provenance of 0.10.0 and later releases.
 
 Releases before 0.10.0 have only the `.sha256` files.
+
+## Rebuilding a release
+
+From 0.11.2 the release builds are set up to be reproducible: the compiler is the one in
+`rust-toolchain.toml`, dependencies come from `Cargo.lock` (`--locked`), no build cache is
+restored, build paths are mapped to `/oxid` and `/cargo`, and the tarball is written sorted, with
+the tag commit's time and owner 0. To rebuild the `linux-musl-amd64` tarball on a Linux x86_64
+machine with Docker and rustup, and compare it with the published checksum:
+
+```bash
+git clone https://github.com/ops0-ai/oxid && cd oxid && git checkout "$VERSION"
+rustup toolchain install
+cargo install cross --locked --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b
+export RUSTFLAGS="--remap-path-prefix=$PWD=/oxid --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+cross build --locked --release --target x86_64-unknown-linux-musl
+tar --format=gnu --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
+  --mode='u=rwx,go=rx' -C target/x86_64-unknown-linux-musl/release -cf - oxid | gzip -9n > oxid-linux-musl-amd64.tar.gz
+sha256sum oxid-linux-musl-amd64.tar.gz
+curl -fsSL "https://github.com/ops0-ai/oxid/releases/download/$VERSION/oxid-linux-musl-amd64.tar.gz.sha256"
+```
+
+The commands are the release workflow's (`.github/workflows/release.yml`, job `build`). A
+different checksum is worth a report through the private advisory flow in
+[SECURITY.md](../SECURITY.md).

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Install oxid: curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
+# Checks the archive's SHA-256 and, with gh (signed in) or cosign on PATH, its signature.
+# Env: OXID_VERSION, INSTALL_DIR, OXID_REQUIRE_SIGNATURE=1 (fail when no signature can be checked).
 set -euo pipefail
 
 REPO="ops0-ai/oxid"
@@ -34,28 +37,39 @@ esac
 # Detect musl (Alpine, Void, etc.) vs glibc
 LIBC=""
 if [ "$OS" = "linux" ]; then
-  if ldd --version 2>&1 | grep -qi musl || [ -f /etc/alpine-release ]; then
+  # musl's ldd exits 1 for --version: read its output, not its status (pipefail).
+  if { ldd --version 2>&1 || true; } | grep -qi musl || [ -f /etc/alpine-release ]; then
     LIBC="-musl"
   fi
 fi
 
 ARTIFACT="oxid-${OS}${LIBC}-${ARCH}"
 
+# Every curl: HTTPS only (redirects too), TLS 1.2 or later, retried, never hanging on connect.
+dl() { curl --proto '=https' --tlsv1.2 -fSL --retry 3 --connect-timeout 30 "$@"; }
+# [[ =~ ]], not grep: grep would accept a value with a newline if any one line matched.
+valid_version() { [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; }
+
 # OXID_VERSION picks a release (such as v0.7.1-rc.1); otherwise the latest stable one
 if [ -n "${OXID_VERSION:-}" ]; then
   VERSION="v${OXID_VERSION#v}"
-  if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+  if ! valid_version "$VERSION"; then
     echo "Error: OXID_VERSION must look like v0.7.1 or v0.7.1-rc.1, got: ${OXID_VERSION}" >&2
     exit 1
   fi
 else
   echo "Fetching latest oxid release..."
-  VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | cut -d'"' -f4)
-fi
-
-if [ -z "$VERSION" ]; then
-  echo "Error: Could not determine latest version" >&2
-  exit 1
+  # The releases/latest page redirects to .../releases/tag/<tag>, without the API's rate limit.
+  LATEST=$(dl -sI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)
+  VERSION=${LATEST##*/}
+  if ! valid_version "$VERSION" && [ -n "${GITHUB_TOKEN:-}" ]; then
+    VERSION=$(dl -s -H "Authorization: Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/${REPO}/releases/latest" \
+      | grep '"tag_name"' | cut -d'"' -f4 || true)
+  fi
+  if ! valid_version "$VERSION"; then
+    echo "Error: could not determine the latest version (got: ${VERSION:-nothing}); set OXID_VERSION, or GITHUB_TOKEN to ask the API" >&2
+    exit 1
+  fi
 fi
 
 echo "Installing oxid ${VERSION} (${OS}/${ARCH})..."
@@ -72,12 +86,55 @@ else
   exit 1
 fi
 
-# Download $1, verify it against the published .sha256, then extract it into $TMPDIR
+VERIFY_DOC="https://github.com/${REPO}/blob/main/docs/verifying-a-release.md"
+# unsigned <why> [hint]: fatal under OXID_REQUIRE_SIGNATURE=1, otherwise one notice.
+unsigned() {
+  if [ "${OXID_REQUIRE_SIGNATURE:-}" = 1 ]; then
+    echo "Error: $1, and OXID_REQUIRE_SIGNATURE=1 is set; aborting install" >&2
+    exit 1
+  fi
+  echo "Notice: $1; only the checksum was checked.${2:+ $2}"
+}
+
+# verify <archive path> <archive url>: the keyless signature that release.yml made at this tag.
+verify() {
+  local file=$1 url=$2 out
+  case "$VERSION" in
+    v0.[0-9].* | v0.10.0-rc.1) unsigned "${VERSION} predates signed releases (0.10.0)"; return ;;
+  esac
+  if command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1 \
+    && gh attestation --help >/dev/null 2>&1; then
+    if ! gh attestation verify "$file" --repo "$REPO" \
+      --signer-workflow "${REPO}/.github/workflows/release.yml" --source-ref "refs/tags/${VERSION}" >/dev/null; then
+      echo "Error: signature verification FAILED for ${file##*/} (gh attestation verify); aborting install" >&2
+      exit 1
+    fi
+    echo "Signature verified (GitHub attestation by release.yml at ${VERSION})."
+  elif command -v cosign >/dev/null 2>&1; then
+    dl -s "${url}.sigstore.json" -o "${file}.sigstore.json" ||
+      { echo "Error: no signature bundle for ${file##*/}; aborting install" >&2; exit 1; }
+    if ! out=$(cosign verify-blob --bundle "${file}.sigstore.json" \
+      --certificate-identity "https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${VERSION}" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file" 2>&1); then
+      echo "$out" >&2
+      echo "Error: signature verification FAILED for ${file##*/} (cosign verify-blob); aborting install" >&2
+      exit 1
+    fi
+    echo "Signature verified (cosign bundle by release.yml at ${VERSION})."
+  else
+    unsigned "neither gh (signed in) nor cosign is on PATH" "To verify the signature by hand: ${VERIFY_DOC}"
+  fi
+}
+
+# Download $1, verify its checksum and signature, then extract it into $TMPDIR
 fetch() {
-  local artifact=$1
+  local artifact=$1 size bar=-s
   local url="https://github.com/${REPO}/releases/download/${VERSION}/${artifact}.tar.gz"
-  curl -fsSL "$url" -o "${TMPDIR}/${artifact}.tar.gz"
-  curl -fsSL "${url}.sha256" -o "${TMPDIR}/${artifact}.tar.gz.sha256"
+  size=$(dl -sI "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { if (n > 0) printf "%.1f MB", n / 1000000 }' || true)
+  echo "Downloading ${artifact}.tar.gz${size:+ (${size})}..."
+  [ -t 2 ] && bar=--progress-bar
+  dl "$bar" "$url" -o "${TMPDIR}/${artifact}.tar.gz"
+  dl -s "${url}.sha256" -o "${TMPDIR}/${artifact}.tar.gz.sha256"
 
   # The checksum file must cover exactly our archive (an empty file must not "pass").
   if ! grep -Eq "^[0-9a-fA-F]{64} [ *]${artifact}\.tar\.gz$" "${TMPDIR}/${artifact}.tar.gz.sha256" \
@@ -91,6 +148,7 @@ fetch() {
     exit 1
   fi
   echo "Checksum verified."
+  verify "${TMPDIR}/${artifact}.tar.gz" "$url"
 
   tar xzf "${TMPDIR}/${artifact}.tar.gz" -C "$TMPDIR"
 }

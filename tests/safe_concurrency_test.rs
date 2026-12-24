@@ -779,25 +779,16 @@ both!(
 /// refuses it as newer.
 fn release_0_10_0_round_trip(db: &Db) {
     let Ok(release) = std::env::var("OXID_TEST_RELEASE_0_10_0") else {
-        eprintln!("skipped: OXID_TEST_RELEASE_0_10_0 unset");
+        eprintln!(
+            "skipped: OXID_TEST_RELEASE_0_10_0 unset (the path of the released 0.10.0 binary)"
+        );
         return;
     };
     let w = World::new(db);
     let dir = w.path("upgrade");
     std::fs::create_dir_all(&dir).unwrap();
     write(&dir, &config(&[("kept", "0.10")]));
-    let old = |args: &[&str]| {
-        let cmd = w.cmd(&dir, args);
-        let mut real = Command::new(&release);
-        real.current_dir(&dir).args(cmd.get_args());
-        for (k, v) in cmd.get_envs() {
-            match v {
-                Some(v) => real.env(k, v),
-                None => real.env_remove(k),
-            };
-        }
-        real.stdin(Stdio::null()).output().unwrap()
-    };
+    let old = |args: &[&str]| released(&w, &release, &dir, args);
     ok(old(&["init"]));
     ok(old(&["apply", "-auto-approve"]));
     let o = w.run(&dir, &["plan", "-detailed-exitcode"]);
@@ -808,6 +799,140 @@ fn release_0_10_0_round_trip(db: &Db) {
     let t = fails(old(&["plan"]));
     assert!(t.contains("newer") || t.contains("schema"), "{t}");
 }
+/// `args` run by the released binary `bin` in `dir`, as [`World::cmd`] runs this one.
+fn released(w: &World, bin: &str, dir: &Path, args: &[&str]) -> Output {
+    let cmd = w.cmd(dir, args);
+    let mut real = Command::new(bin);
+    real.current_dir(dir).args(cmd.get_args());
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => real.env(k, v),
+            None => real.env_remove(k),
+        };
+    }
+    real.stdin(Stdio::null()).output().unwrap()
+}
+
+/// Every row of every table (and SQLite's schema), sorted: what a refused open must leave as
+/// it was.
+fn dump(w: &World, dir: &Path) -> Vec<String> {
+    #[cfg(feature = "postgres")]
+    if let Some((_, schema)) = w.env.iter().find(|(k, _)| *k == "OXID_DATABASE_SCHEMA") {
+        let tables = w.query(
+            dir,
+            &format!(
+                "SELECT table_name::text AS name FROM information_schema.tables \
+                 WHERE table_schema = '{schema}'"
+            ),
+        );
+        let mut rows: Vec<String> = Vec::new();
+        for t in tables {
+            let t = t["name"].as_str().unwrap().to_string();
+            let all = w.query(dir, &format!("SELECT * FROM \"{t}\""));
+            rows.extend(all.iter().map(|r| format!("{t}: {r}")));
+        }
+        rows.sort();
+        return rows;
+    }
+    let path = w.state().join("oxid.db");
+    let c =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut tables: Vec<String> = (c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'"))
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect();
+    tables.push("sqlite_master".into());
+    let mut rows = Vec::new();
+    for t in tables {
+        let mut q = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+        let n = q.column_count();
+        let mut all = q.query([]).unwrap();
+        while let Some(r) = all.next().unwrap() {
+            let values: Vec<String> = (0..n)
+                .map(|i| format!("{:?}", r.get::<_, rusqlite::types::Value>(i).unwrap()))
+                .collect();
+            rows.push(format!("{t}: {}", values.join(" | ")));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The newest schema version `bin` creates (a fresh SQLite state it initializes).
+fn schema_of(bin: &str) -> i64 {
+    let w = World::new(&Db::Sqlite);
+    let dir = w.path("probe");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, &config(&[("probe", "x")]));
+    ok(released(&w, bin, &dir, &["init"]));
+    let path = w.state().join("oxid.db");
+    let c =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+/// The downgrade (#46): state this build wrote, opened by the previous release (`OXID_PREV_BIN`).
+/// When this build's schema has a version that release lacks, it refuses with its "newer"
+/// message and changes nothing; when the schema is the same (a release without a migration),
+/// it reads the state and plans no changes.
+fn downgrade_to_the_previous_release(db: &Db) {
+    let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
+        eprintln!("skipped: OXID_PREV_BIN unset (the path of the previous released binary)");
+        return;
+    };
+    let w = World::new(db);
+    let dir = w.path("downgrade");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, &config(&[("a", "candidate"), ("b", "candidate")]));
+    ok(w.run(&dir, &["init"]));
+    ok(w.apply(&dir, &[]));
+    let ours: i64 = w.query(&dir, "SELECT MAX(version) AS v FROM schema_migrations")[0]["v"]
+        .as_i64()
+        .unwrap();
+    let theirs = schema_of(&prev);
+    let before = dump(&w, &dir);
+    assert!(
+        before.iter().any(|r| r.contains("terraform_data.b")),
+        "{before:?}"
+    );
+    let o = released(&w, &prev, &dir, &["plan", "-detailed-exitcode"]);
+    if theirs < ours {
+        let t = fails(o);
+        assert!(
+            t.contains(&format!(
+                "schema version {ours} is newer than this oxid supports"
+            )),
+            "{t}"
+        );
+        assert_eq!(dump(&w, &dir), before, "the refused open changed the state");
+    } else {
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "schema {ours} for both: {}",
+            text(&o)
+        );
+        assert!(text(&o).contains("No changes"), "{}", text(&o));
+    }
+    // This build still plans no changes either way.
+    let o = w.run(&dir, &["plan", "-detailed-exitcode"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}
+
+both!(
+    downgrade_to_the_previous_release,
+    downgrade_to_the_previous_release_sqlite,
+    downgrade_to_the_previous_release_postgres
+);
+
 #[test]
 #[ignore = "needs OXID_TEST_RELEASE_0_10_0, the released binary"]
 fn release_0_10_0_round_trip_sqlite() {

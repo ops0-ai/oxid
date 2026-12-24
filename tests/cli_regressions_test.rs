@@ -2,6 +2,9 @@
 //! verified on first use, so these tests need network access). Each test runs `oxid` in its own
 //! temporary directory (lock file, `.oxid` state and provider cache).
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -382,10 +385,14 @@ resource "time_sleep" "second" {
             && !errors.contains("letting them finish"),
         "{errors}"
     );
-    // No provider process outlives oxid (they share its process group).
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let group_alive = unsafe { libc::kill(-(child.id() as i32), 0) } == 0;
-    assert!(!group_alive, "provider processes left running");
+    // No provider process outlives oxid (they share its process group): the group empties
+    // once the providers it stopped have exited and been reaped, within 10 s on a busy host.
+    let group_alive = || unsafe { libc::kill(-(child.id() as i32), 0) } == 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while group_alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!group_alive(), "provider processes left running");
 
     // What the stopped provider reports is saved: the create when it finished first, nothing
     // when it cancelled (a busy machine). The next one never starts.
@@ -3862,8 +3869,7 @@ fn sync_history_rows_have_a_run_id() {
 /// saved as oxid's marks (`result`, `triggers["s"]`). Needs `tofu` (skipped without it).
 #[test]
 fn imported_and_synced_opentofu_secrets_stay_masked() {
-    if Command::new("tofu").arg("version").output().is_err() {
-        eprintln!("tofu not installed; skipping");
+    if common::require("tofu", "compares with what OpenTofu saves").is_none() {
         return;
     }
     let config = r#"
@@ -5235,7 +5241,7 @@ fn docker_up() -> bool {
 #[test]
 fn apply_uses_refreshed_values_of_unchanged_dependencies() {
     if !docker_up() {
-        eprintln!("skipped: docker unavailable");
+        common::skip_without_linux_containers("no Docker daemon for Linux containers");
         return;
     }
     struct Network(String);
@@ -6163,7 +6169,7 @@ resource "null_resource" "e" {{
 #[test]
 fn rows_of_the_previous_version_plan_no_changes() {
     let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
-        eprintln!("skipped: OXID_PREV_BIN unset");
+        eprintln!("skipped: OXID_PREV_BIN unset (an oxid binary older than typed values)");
         return;
     };
     let dir = project(
@@ -6472,7 +6478,7 @@ fn init_hints_at_gitignore_in_a_repository() {
         .current_dir(dir.path())
         .status();
     if !git.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: no git");
+        common::skip("`git init` failed (no git?)");
         return;
     }
     let out = ok(oxid(dir.path(), &["init"]));
@@ -6781,15 +6787,15 @@ variable "pw" {
     );
 }
 
-/// Rows written by the version before design 0003's step 5 (`OXID_PREV_BIN=<oxid built at
-/// 4cbbbbb>`; skipped without it) hold marks in a less precise form: a mark folded into the
+/// Rows written by the version before design 0003's step 5 (`OXID_STEP4_BIN=<oxid built at
+/// 4cbbbbb>`, a commit no release carries, so not `OXID_PREV_BIN`; skipped without it) hold marks in a less precise form: a mark folded into the
 /// whole value, or a whole attribute where only part is sensitive. This version plans "No
 /// changes" for them (exit 0 with `--detailed-exitcode`), and apply re-saves the precise marks
 /// with no provider call.
 #[test]
 fn rows_of_the_step_4_version_resave_their_marks_quietly() {
-    let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
-        eprintln!("skipped: OXID_PREV_BIN unset");
+    let Ok(prev) = std::env::var("OXID_STEP4_BIN") else {
+        eprintln!("skipped: OXID_STEP4_BIN unset (an oxid binary built at 4cbbbbb)");
         return;
     };
     let dir = project(
@@ -6933,7 +6939,7 @@ resource "null_resource" "n" {{ triggers = {{ pw = var.pw, d = var.d }} }}
 #[test]
 fn apply_saves_refreshed_state_of_unchanged_resources() {
     if !docker_up() {
-        eprintln!("skipped: docker unavailable");
+        common::skip_without_linux_containers("no Docker daemon for Linux containers");
         return;
     }
     let name = format!(
@@ -7522,7 +7528,7 @@ fn test_provider_function_needs_required_provider() {
 #[test]
 fn drift_shortens_multibyte_strings_on_a_character_boundary() {
     if !docker_up() {
-        eprintln!("skipped: docker unavailable");
+        common::skip_without_linux_containers("no Docker daemon for Linux containers");
         return;
     }
     struct Network(String);

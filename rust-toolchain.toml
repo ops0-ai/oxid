@@ -1,0 +1,7 @@
+# The compiler for CI, release builds and local work (rustup reads this file). Keep it equal to
+# mise.toml's rust; a bump is its own pull request, so a compiler change is tested before it
+# ships.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
