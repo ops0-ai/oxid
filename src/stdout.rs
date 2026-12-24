@@ -1,7 +1,8 @@
-//! `println!` and `print!` for the whole crate (they shadow std's). A closed stdout (`oxid apply
-//! | head`) must not kill a run that holds locks or has an open run row: once [`run_started`]
-//! (called before taking locks), output to it is dropped and the run finishes. Before that, it
-//! panics as std's does, and the panic hook exits quietly (141).
+//! `println!`, `print!`, `eprintln!` and `eprint!` for the whole crate (they shadow std's). A
+//! closed stdout or stderr (`oxid apply | head`, a log forwarder gone) must not kill a run that
+//! holds locks or has an open run row: once [`run_started`] (called before taking locks),
+//! output to it is dropped and the run finishes. Before that, it panics as std's does, and the
+//! panic hook exits quietly (141).
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,15 @@ pub fn is_run_started() -> bool {
 
 #[doc(hidden)]
 pub fn print(args: std::fmt::Arguments<'_>, newline: bool) {
-    let mut out = std::io::stdout().lock();
+    write(std::io::stdout().lock(), "stdout", args, newline);
+}
+
+#[doc(hidden)]
+pub fn eprint(args: std::fmt::Arguments<'_>, newline: bool) {
+    write(std::io::stderr().lock(), "stderr", args, newline);
+}
+
+fn write(mut out: impl Write, name: &str, args: std::fmt::Arguments<'_>, newline: bool) {
     let written = out.write_fmt(args).and_then(|()| {
         if newline {
             out.write_all(b"\n")
@@ -33,7 +42,7 @@ pub fn print(args: std::fmt::Arguments<'_>, newline: bool) {
             return;
         }
         drop(out);
-        panic!("failed printing to stdout: {e}");
+        panic!("failed printing to {name}: {e}");
     }
 }
 
@@ -50,5 +59,21 @@ macro_rules! println {
 macro_rules! print {
     ($($arg:tt)*) => {
         $crate::stdout::print(format_args!($($arg)*), false)
+    };
+}
+
+macro_rules! eprintln {
+    () => {
+        $crate::stdout::eprint(format_args!(""), true)
+    };
+    ($($arg:tt)*) => {
+        $crate::stdout::eprint(format_args!($($arg)*), true)
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => {
+        $crate::stdout::eprint(format_args!($($arg)*), false)
     };
 }

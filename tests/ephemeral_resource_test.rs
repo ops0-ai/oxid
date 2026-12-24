@@ -382,9 +382,13 @@ resource "terraform_data" "x" {{
 }
 
 /// Ctrl-C at the apply prompt (before the run holds its locks) closes what is open, here what
-/// the provider configuration read, and exits 130.
-#[test]
-fn interrupt_at_the_prompt_closes() {
+/// the provider configuration read, and exits 130. With `close_stdin`, stdin is closed right
+/// after the signal, as a cancelled CI job's is: the prompt reads EOF while the interrupt
+/// handler closes, and the interrupt still wins (exit 130, each object closed once). Before,
+/// the prompt took the EOF as "not yes" and cancelled (exit 1), closing a second time.
+/// Without it, stdin stays open until oxid exits (`Child::wait` would close it first, which
+/// made the plain test race the same way on slow runners).
+fn interrupt_at_the_prompt(close_stdin: bool) {
     use std::io::Read;
     let config = format!("{PROVIDERS}{HELD}\nresource \"terraform_data\" \"x\" {{}}\n");
     let p = Project::new(&Db::Sqlite, &config);
@@ -393,6 +397,7 @@ fn interrupt_at_the_prompt_closes() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let reader = {
@@ -416,15 +421,35 @@ fn interrupt_at_the_prompt_closes() {
     }
     // SAFETY: kill(2) on our own child.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-    let status = child.wait().unwrap();
+    if close_stdin {
+        drop(stdin.take());
+    }
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed().as_secs() < 240, "still running");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(stdin);
     reader.join().unwrap();
     let t = seen.lock().unwrap().clone();
     assert_eq!(status.code(), Some(130), "{t}");
-    // Opened again for this run's provider configuration, closed by the interrupt.
-    assert!(
-        t.contains("ephemeral.random_password.p: Close complete"),
-        "{t}"
-    );
+    // Opened again for this run's provider configuration, closed by the interrupt, once.
+    let address = "ephemeral.random_password.p";
+    let opened = t.matches(&format!("{address}: Open complete")).count();
+    let closed = t.matches(&format!("{address}: Close complete")).count();
+    assert!(closed >= 1 && closed == opened, "{t}");
+}
+
+#[test]
+fn interrupt_at_the_prompt_closes() {
+    interrupt_at_the_prompt(false);
+}
+
+#[test]
+fn interrupt_at_the_prompt_then_stdin_closed() {
+    interrupt_at_the_prompt(true);
 }
 
 /// Provider configurations that read ephemeral resources: a provider reading one of its own

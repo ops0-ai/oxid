@@ -1485,7 +1485,11 @@ async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Opti
         (&json!("succeeded"), &json!("plan"), &json!(3))
     );
     assert!(!row["completed_at"].is_null());
-    assert_eq!(row["completed_at"], row["started_at"]);
+    // At once (PostgreSQL stamps both with its clock, one call after the other).
+    assert!(
+        row["completed_at"].as_str() >= row["started_at"].as_str(),
+        "{row}"
+    );
     assert!(row["error_code"].is_null() && row["error_message"].is_null());
 
     let refused = b
@@ -1499,7 +1503,11 @@ async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Opti
         (&json!("refused"), &json!("lock_held"), &json!("held"))
     );
     assert!(!row["completed_at"].is_null());
-    assert_eq!(row["completed_at"], row["started_at"]);
+    // At once (PostgreSQL stamps both with its clock, one call after the other).
+    assert!(
+        row["completed_at"].as_str() >= row["started_at"].as_str(),
+        "{row}"
+    );
 
     let run = b.start_run(&ws, "apply", 2, &p).await.unwrap();
     let row = provenance_row(b, &run).await;
@@ -1513,12 +1521,16 @@ async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Opti
     // No UPDATE touches the provenance columns.
     b.release_holder(&ws, "prov-holder").await.unwrap();
     assert_eq!(provenance_row(b, &run).await["status"], "crashed");
-    b.complete_run(&run, "failed", 1, 1, Some("apply_failed"), None)
-        .await
-        .unwrap();
+    let finished = b
+        .complete_run(&run, "failed", 1, 1, Some("apply_failed"), None)
+        .await;
     let after = provenance_row(b, &run).await;
     check(&after);
-    assert_eq!(after["status"], "failed");
+    // PostgreSQL finishes only a running run: a crashed one stays crashed.
+    match db_user {
+        Some(_) => assert!(finished.is_err() && after["status"] == "crashed", "{after}"),
+        None => assert!(finished.is_ok() && after["status"] == "failed", "{after}"),
+    }
     let runs = b.list_runs(&ws, 50).await.unwrap();
     assert_eq!(
         runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),

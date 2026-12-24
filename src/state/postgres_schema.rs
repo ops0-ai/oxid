@@ -301,9 +301,20 @@ CREATE TABLE IF NOT EXISTS enforcement (
 )
 ";
 
-/// Migration 13's write functions (design 0008, 22.5), with `@S@` for oxid's schema: one batch,
-/// since PL/pgSQL bodies hold `;`.
+/// The write functions (design 0008, 22.5), with `@S@` for oxid's schema: one batch, since
+/// PL/pgSQL bodies hold `;`. Installed by migration 13, and again whenever the database's bundle
+/// is older than [`PG_FUNCTIONS_VERSION`].
 pub const PG_FUNCTIONS_SQL: &str = include_str!("postgres_functions.sql");
+
+/// The version of [`PG_FUNCTIONS_SQL`], apart from the migrations: raised whenever a body
+/// changes, so `migrate` installs the bodies again under the migration lock. No migration
+/// number, so older 0.11 binaries (bundle 1, no version recorded) keep opening the database;
+/// the bundle keeps every signature they call. Recorded as the comment of `oxid_commit`
+/// (`FUNCTIONS_COMMENT` and the version), which no older binary touches.
+pub const PG_FUNCTIONS_VERSION: i64 = 2;
+
+/// The comment that records the bundle's version, before the number.
+pub const FUNCTIONS_COMMENT: &str = "oxid write functions ";
 
 /// Tables only owners read: no query view, and writers get no SELECT on them.
 pub const PRIVATE_TABLES: &[&str] = &["writer_scopes", "enforcement"];

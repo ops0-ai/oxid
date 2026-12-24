@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// SIGPIPE stays ignored (Rust's default): with it fatal, a write to a provider's unix socket
-/// after the provider closed it killed oxid on Linux mid-run. A closed stdout (`oxid graph |
-/// head`) instead exits quietly with the status a SIGPIPE death gives, unless a run has
+/// after the provider closed it killed oxid on Linux mid-run. A closed stdout or stderr (`oxid
+/// graph | head`) instead exits quietly with the status a SIGPIPE death gives, unless a run has
 /// started (`stdout::run_started`): that finishes, its output dropped.
 fn quiet_broken_stdout() {
     let default = std::panic::take_hook();
@@ -18,7 +18,8 @@ fn quiet_broken_stdout() {
             .unwrap_or("");
         // Windows names a closed pipe "The pipe is being closed. (os error 232)" (or 109).
         let broken = ["Broken pipe", "(os error 232)", "(os error 109)"];
-        if msg.starts_with("failed printing to stdout") && broken.iter().any(|b| msg.contains(b)) {
+        let printing = ["failed printing to stdout", "failed printing to stderr"];
+        if printing.iter().any(|p| msg.starts_with(p)) && broken.iter().any(|b| msg.contains(b)) {
             telemetry::exit(141);
         }
         default(info);
@@ -1580,7 +1581,14 @@ async fn main() -> Result<()> {
     if let Some(e) = result.as_ref().err() {
         if e.downcast_ref::<state::lock::Interrupted>().is_some() {
             provider::transport::kill_live_providers();
-            eprintln!("\n{}", "Interrupted. State locks were released.".yellow());
+            let said = match LOCKS_NOT_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+                true => {
+                    "Interrupted. Its state locks could not be released (see above): run \
+                         `oxid state unlock --run <id>`, or other runs wait for them to expire."
+                }
+                false => "Interrupted. State locks were released.",
+            };
+            eprintln!("\n{}", said.yellow());
             telemetry::exit(130);
         }
     }
@@ -3897,6 +3905,24 @@ fn stale_hint(
     hint
 }
 
+/// `call` (a state call at the end of a run: its run row, releasing its locks) bounded on the
+/// client side, so a database gone silent does not hang the exit.
+async fn bounded_call<T>(call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let deadline = std::time::Duration::from_secs(30);
+    match tokio::time::timeout(deadline, call).await {
+        Ok(done) => done,
+        Err(_) => bail!("the state database did not answer within {deadline:?}"),
+    }
+}
+
+/// The error code of a failed apply or destroy run: `interrupted` when an interrupt stopped it.
+fn failed_code() -> &'static str {
+    match state::lock::signalled() {
+        true => "interrupted",
+        false => "apply_failed",
+    }
+}
+
 /// A run row being written: its id, operation, and when it began.
 struct Run {
     id: String,
@@ -3948,16 +3974,15 @@ async fn finish_run(
     // A refusal's, as `record_refusal` records it, or a failed apply's errors (masked)
     error_message: Option<&str>,
 ) -> Result<()> {
-    let written = backend
-        .complete_run(
-            &run.id,
-            status,
-            resources_succeeded,
-            resources_failed,
-            error_code,
-            error_message,
-        )
-        .await;
+    let written = bounded_call(backend.complete_run(
+        &run.id,
+        status,
+        resources_succeeded,
+        resources_failed,
+        error_code,
+        error_message,
+    ))
+    .await;
     telemetry::audit_run_completed(
         &run.id,
         run.operation,
@@ -5407,6 +5432,7 @@ async fn cmd_apply(
         )
         .await?;
         let run_id = run.id.as_str();
+        set_errored_sink(&cli.working_dir, &ws, run_id);
 
         let summary = match engine
             .apply(
@@ -5451,7 +5477,7 @@ async fn cmd_apply(
                     }
                     None => {
                         let message = run_error_message(&format!("{e:#}"));
-                        ("failed", "apply_failed", Some(message), e)
+                        ("failed", failed_code(), Some(message), e)
                     }
                 };
                 let _ = finish_run(
@@ -5543,7 +5569,7 @@ async fn cmd_apply(
             status,
             total_succeeded,
             summary.failed as i32,
-            (status == "failed").then_some("apply_failed"),
+            (status == "failed").then_some(failed_code()),
             failure_message(&summary.results).as_deref(),
         )
         .await?;
@@ -5682,6 +5708,24 @@ fn require_input(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// A prompt's answer, a line of stdin. An interrupt that came meanwhile wins over the EOF of a
+/// stdin closed by the same cancel (a CI job): the run is interrupted (exit 130), not cancelled
+/// (exit 1), and what is open is closed once, by the interrupt handler.
+fn read_answer() -> Result<String> {
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    if state::lock::signalled() {
+        if executor::ephemeral::exits_on_interrupt() {
+            // That handler closes what is open and exits the process.
+            loop {
+                std::thread::park();
+            }
+        }
+        return Err(state::lock::Interrupted.into());
+    }
+    Ok(input)
+}
+
 /// Asks to apply the plan shown; only `yes` is accepted.
 fn confirm_apply(cli: &Cli, workspace: &str) -> Result<bool> {
     require_input(cli)?;
@@ -5693,14 +5737,14 @@ fn confirm_apply(cli: &Cli, workspace: &str) -> Result<bool> {
     print!("  Enter a value: ");
     use std::io::Write;
     std::io::stdout().flush()?;
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
+    let input = read_answer()?;
     // Anything else fails the command ("Apply cancelled."), exit 1 as in OpenTofu.
     Ok(input.trim() == "yes")
 }
 
 /// Report operations journaled by a run that died before saving their outcome (and errored
-/// files not yet recovered). With `plan`, refuse to create anything at their addresses: the
+/// files not yet recovered). With `plan`, refuse any change at the address of one whose run is
+/// still marked running (it may be in flight), and to create anything at their addresses: the
 /// object may already exist.
 async fn check_pending(
     cli: &Cli,
@@ -5723,6 +5767,16 @@ async fn check_pending(
     let Some(plan) = plan else {
         return Ok(());
     };
+    let changing: Vec<&str> = (plan.changes.iter())
+        .filter(|c| {
+            !matches!(
+                c.action,
+                executor::engine::ResourceAction::NoOp | executor::engine::ResourceAction::Read
+            )
+        })
+        .map(|c| c.address.as_str())
+        .collect();
+    refuse_in_flight(backend, workspace_id, &pending, &changing).await?;
     let blocked: Vec<&str> = plan
         .changes
         .iter()
@@ -5756,6 +5810,68 @@ async fn check_pending(
         ));
     }
     Ok(())
+}
+
+/// Refuse any change at `changing` (addresses) where `pending` (non-deposed rows, from
+/// `list_pending_ops`) has an operation of a run still marked `running`: its locks expired, but
+/// it may be asleep or stopped with the provider call still in flight. Once that run is known
+/// dead (marked crashed), its rows are resolved as any crashed run's.
+async fn refuse_in_flight(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    pending: &[state::models::PendingOp],
+    changing: &[&str],
+) -> Result<()> {
+    let touched: Vec<&state::models::PendingOp> = (pending.iter())
+        .filter(|p| p.run_id.is_some() && changing.contains(&p.address.as_str()))
+        .collect();
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let running: std::collections::HashSet<String> = (backend.list_runs(workspace_id, 1000))
+        .await?
+        .into_iter()
+        .filter(|r| r.status == state::models::run_status::RUNNING)
+        .map(|r| r.id)
+        .collect();
+    let in_flight: Vec<&state::models::PendingOp> = (touched.into_iter())
+        .filter(|p| p.run_id.as_ref().is_some_and(|r| running.contains(r)))
+        .collect();
+    if in_flight.is_empty() {
+        return Ok(());
+    }
+    let mut addresses: Vec<&str> = in_flight.iter().map(|p| p.address.as_str()).collect();
+    addresses.sort();
+    addresses.dedup();
+    let ops: Vec<String> = (in_flight.iter())
+        .map(|p| {
+            let run = p.run_id.as_deref().unwrap_or("?");
+            format!("{} ({}, run {run})", p.address, p.action)
+        })
+        .collect();
+    let mut runs: Vec<&str> = in_flight
+        .iter()
+        .filter_map(|p| p.run_id.as_deref())
+        .collect();
+    runs.sort();
+    runs.dedup();
+    let unlock: Vec<String> = (runs.iter())
+        .map(|r| format!("`oxid state unlock --run {r}`"))
+        .collect();
+    Err(state::error::Refused::with_details(
+        "pending_operations",
+        format!(
+            "Refusing to change {}: another run's operation there is unfinished and its run is \
+             still marked running (its locks expired, so it may be asleep or stopped, with the \
+             provider call still in flight): {}. Wait for it to finish. If its process is gone, \
+             run {} (it is then marked crashed, and `oxid plan` says what to do about each \
+             operation).",
+            addresses.join(", "),
+            ops.join(", "),
+            unlock.join(", ")
+        ),
+        serde_json::json!({ "pending": addresses, "runs": runs }),
+    ))
 }
 
 fn report_pending(cli: &Cli, pending: &[state::models::PendingOp]) {
@@ -5831,69 +5947,125 @@ fn report_pending(cli: &Cli, pending: &[state::models::PendingOp]) {
     eprintln!();
 }
 
-/// After a run whose state writes failed: its unsaved objects are written to
-/// `<working dir>/errored-<run_id>.json` (owner-only), and the error to return names the file.
-fn state_write_failed(
-    cli: &Cli,
+/// The errored file of `run_id` sealed (as the workspace's keys say), or the sealing error.
+fn sealed_errored_file(
     ws: &state::models::Workspace,
     run_id: &str,
-    summary: &executor::engine::ApplySummary,
-) -> Option<anyhow::Error> {
-    let error = summary.state_error.as_ref()?;
-    if summary.unsaved.is_empty() {
-        return Some(anyhow::anyhow!(
-            "Failed to save state: {error}\nThe run stopped there; no object was left unsaved."
-        ));
-    }
+    error: &str,
+    unsaved: &[executor::journal::UnsavedObject],
+) -> Result<Vec<u8>> {
     let file = executor::journal::ErroredFile {
         format_version: executor::journal::ERRORED_FORMAT_VERSION,
         oxid_version: env!("CARGO_PKG_VERSION").to_string(),
         run_id: Some(run_id.to_string()),
         workspace: ws.name.clone(),
         workspace_id: ws.id.clone(),
-        error: error.clone(),
-        objects: summary.unsaved.clone(),
+        error: error.to_string(),
+        objects: unsaved.to_vec(),
     };
     let json = serde_json::to_vec_pretty(&file).unwrap_or_default();
-    let path = Path::new(&cli.working_dir).join(format!("errored-{run_id}.json"));
-    let n = summary.unsaved.len();
     let keys = state::keys::loaded(&ws.id);
-    let written = state::crypto::seal_file(
-        state::crypto::FileKind::Errored,
-        keys.as_deref(),
-        json.clone(),
-    )
-    .and_then(|sealed| write_private_file(&path, &sealed));
-    Some(match written {
-        Ok(()) => anyhow::anyhow!(
+    state::crypto::seal_file(state::crypto::FileKind::Errored, keys.as_deref(), json)
+}
+
+/// Where the errored file of `run_id` goes: `<working dir>/errored-<run_id>.json`, else an
+/// owner-only file in the temp directory (the working directory may be read-only).
+fn errored_paths(working_dir: &str, run_id: &str) -> [std::path::PathBuf; 2] {
+    [
+        Path::new(working_dir).join(format!("errored-{run_id}.json")),
+        std::env::temp_dir().join(format!("oxid-errored-{run_id}.json")),
+    ]
+}
+
+/// From here until [`clear_errored_sink`], each object a state write of run `run_id` leaves
+/// unsaved is written to its errored file at once (see `journal::set_errored_sink`): the file
+/// exists even if the process is stopped (a second Ctrl-C) before the run ends.
+fn set_errored_sink(working_dir: &str, ws: &state::models::Workspace, run_id: &str) {
+    let (working_dir, ws, run_id) = (working_dir.to_string(), ws.clone(), run_id.to_string());
+    executor::journal::set_errored_sink(Some(Box::new(move |failure| {
+        let mut unsaved = failure.unsaved.clone();
+        unsaved.sort_by_key(|o| o.redacted);
+        let error = failure.error.as_deref().unwrap_or_default();
+        if let Ok(sealed) = sealed_errored_file(&ws, &run_id, error, &unsaved) {
+            // Best effort: the run's end writes it again, and says where.
+            let _ = (errored_paths(&working_dir, &run_id).iter())
+                .any(|p| write_private_file(p, &sealed).is_ok());
+        }
+    })));
+}
+
+fn clear_errored_sink() {
+    executor::journal::set_errored_sink(None);
+}
+
+/// After a run whose state writes failed: its unsaved objects are written to
+/// `<working dir>/errored-<run_id>.json` (owner-only, or to the temp directory if that fails),
+/// and the error to return names the file.
+fn state_write_failed(
+    cli: &Cli,
+    ws: &state::models::Workspace,
+    run_id: &str,
+    summary: &executor::engine::ApplySummary,
+) -> Option<anyhow::Error> {
+    clear_errored_sink();
+    let error = summary.state_error.as_ref()?;
+    if summary.unsaved.is_empty() {
+        return Some(anyhow::anyhow!(
+            "Failed to save state: {error}\nThe run stopped there; no object was left unsaved."
+        ));
+    }
+    let n = summary.unsaved.len();
+    let sealed = sealed_errored_file(ws, run_id, error, &summary.unsaved);
+    let [path, temp] = errored_paths(&cli.working_dir, run_id);
+    let saved = |path: &Path| {
+        anyhow::anyhow!(
             "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in state; \
              they were written to {}. Fix the cause (e.g. free disk space), then run \
              `oxid state recover {}`.",
             path.display(),
             path.display()
-        ),
-        Err(e) => {
-            // Last resort, as OpenTofu prints the state it could not write: sealed for an
-            // encrypted workspace (it opens with the key provider), never in plain text.
-            match keys.as_deref() {
-                None => eprintln!("{}", String::from_utf8_lossy(&json)),
-                Some(k) => match state::crypto::seal_file(
-                    state::crypto::FileKind::Errored,
-                    Some(k),
-                    json.clone(),
-                ) {
-                    Ok(sealed) => eprintln!("{}", String::from_utf8_lossy(&sealed)),
-                    Err(_) => eprintln!("(the objects could not be sealed, so they are not shown)"),
-                },
-            }
-            anyhow::anyhow!(
-                "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in \
-                 state, and writing them to {} failed too ({e:#}); they are printed above: save \
-                 them to a file and run `oxid state recover <file>`.",
-                path.display()
-            )
+        )
+    };
+    let written = (sealed.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")))
+        .and_then(|sealed| write_private_file(&path, sealed));
+    let e = match written {
+        Ok(()) => {
+            // Written there by the sink too when the first write could not go to `path`.
+            let _ = std::fs::remove_file(&temp);
+            return Some(saved(&path));
         }
-    })
+        Err(e) => e,
+    };
+    if let Ok(sealed) = &sealed {
+        if write_private_file(&temp, sealed).is_ok() {
+            eprintln!(
+                "{} writing {} failed ({e:#}); the objects were written to {} instead.",
+                "warning:".yellow().bold(),
+                path.display(),
+                temp.display()
+            );
+            return Some(saved(&temp));
+        }
+    }
+    // Last resort, as OpenTofu prints the state it could not write: only sealed (an encrypted
+    // workspace's, which opens with the key provider), never in plain text, which would put
+    // secrets in a CI log. Unsealed, their journal rows stay, so plans report them.
+    let shown = match (state::keys::loaded(&ws.id), &sealed) {
+        (Some(_), Ok(sealed)) => {
+            eprintln!("{}", String::from_utf8_lossy(sealed));
+            "they are printed above: save them to a file and run `oxid state recover <file>`"
+        }
+        _ => {
+            "they are not printed (they hold secrets in plain text); their unfinished \
+             operations stay in the journal, which `oxid plan` reports with what to do"
+        }
+    };
+    Some(anyhow::anyhow!(
+        "Failed to save state: {error}\n\nThe run stopped. {n} object(s) it changed are not in \
+         state, and writing them to {} and to {} failed too ({e:#}); {shown}.",
+        path.display(),
+        temp.display()
+    ))
 }
 
 /// Best effort: a failed save only means the next run upgrades the state again.
@@ -6018,7 +6190,8 @@ async fn report_crashes(cli: &Cli, backend: &dyn StateBackend, workspace_id: &st
 
 /// Locks and `running` runs of oxid processes of this host that died (killed, crashed):
 /// released and marked crashed, with a warning. Other hosts' locks wait for their TTL.
-async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Result<()> {
+/// Returns the locks released.
+async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Result<usize> {
     let mut holders = backend.lock_holders(workspace_id).await?;
     let runs = backend.list_runs(workspace_id, 50).await?;
     holders.extend(
@@ -6028,21 +6201,29 @@ async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Resul
     );
     holders.sort();
     holders.dedup();
+    let mut total = 0;
     for holder in holders
         .iter()
         .filter(|h| state::lock::holder_is_dead_here(h))
     {
-        let released = backend.release_holder(workspace_id, holder).await?;
+        // Test hook (debug builds): a login that may not release that holder's locks.
+        let released = match executor::test_fault("reap-nothing", "run") {
+            true => 0,
+            false => backend.release_holder(workspace_id, holder).await?,
+        };
+        total += released;
         eprintln!(
             "{} the oxid process `{holder}` is gone (killed or crashed): released its {released} state lock(s) and marked its run crashed.",
             "warning:".yellow().bold()
         );
     }
-    Ok(())
+    Ok(total)
 }
 
 /// Take all-or-nothing locks on `addresses`, retrying with backoff (1s doubling to 16s, as
 /// OpenTofu) for up to `timeout` while another run holds one; then an error naming the holder.
+/// Ctrl-C, SIGTERM or SIGHUP while it waits returns [`state::lock::Interrupted`] (exit 130),
+/// no lock taken.
 async fn acquire_run_locks(
     backend: &dyn StateBackend,
     workspace_id: &str,
@@ -6053,9 +6234,22 @@ async fn acquire_run_locks(
         return Ok(Vec::new());
     }
     stdout::run_started();
+    // From here the pre-run interrupt handler stands aside (see `ephemeral::close_on_interrupt`).
+    let mut interrupts = state::lock::Interrupts::new()?;
     reap_dead_runs(backend, workspace_id).await?;
     let started = std::time::Instant::now();
     let mut delay = std::time::Duration::from_secs(1);
+    // Waits `d`, or returns at once on an interrupt. An attempt in progress is not cancelled
+    // (it may have taken the locks): one that came meanwhile is seen by the next wait, or,
+    // once the locks are taken, by `hold_locks` (see `state::lock::signalled`).
+    macro_rules! wait {
+        ($d:expr) => {
+            tokio::select! {
+                _ = tokio::time::sleep($d) => {}
+                _ = interrupts.next() => return Err(state::lock::Interrupted.into()),
+            }
+        };
+    }
     loop {
         let e = match backend
             .acquire_locks(
@@ -6080,7 +6274,7 @@ async fn acquire_run_locks(
                      oxid process (retry with -lock-timeout=<duration>)",
                 ));
             }
-            tokio::time::sleep(delay.min(limit - waited)).await;
+            wait!(delay.min(limit - waited));
             delay = (delay * 2).min(std::time::Duration::from_secs(16));
             continue;
         }
@@ -6092,8 +6286,11 @@ async fn acquire_run_locks(
         else {
             return Err(e);
         };
-        if state::lock::holder_is_dead_here(holder) {
-            reap_dead_runs(backend, workspace_id).await?;
+        // Again at once only if that freed something: a reap that released nothing (a login
+        // that may not release those locks) waits like any held lock.
+        if state::lock::holder_is_dead_here(holder)
+            && reap_dead_runs(backend, workspace_id).await? > 0
+        {
             continue;
         }
         if waited >= timeout {
@@ -6109,7 +6306,7 @@ async fn acquire_run_locks(
                 ),
             ));
         }
-        tokio::time::sleep(delay.min(timeout - waited)).await;
+        wait!(delay.min(timeout - waited));
         delay = (delay * 2).min(std::time::Duration::from_secs(16));
     }
 }
@@ -6140,12 +6337,23 @@ async fn with_workspace_lock<T>(
     done
 }
 
+/// Set when [`release_run_locks`] failed: an interrupted run then does not say its locks were
+/// released.
+static LOCKS_NOT_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 async fn release_run_locks(backend: &dyn StateBackend, locks: &[state::models::Lock]) {
     if locks.is_empty() {
         return;
     }
     let ids: Vec<String> = locks.iter().map(|l| l.lock_id.clone()).collect();
-    if let Err(e) = backend.release_locks(&ids).await {
+    // Test hook (debug builds): the database refuses the release.
+    let released = match executor::test_fault("fail-release", "run") {
+        true => Err(anyhow::anyhow!("injected release failure")),
+        false => bounded_call(backend.release_locks(&ids)).await,
+    };
+    if let Err(e) = released {
+        LOCKS_NOT_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
         eprintln!(
             "{} failed to release state locks: {e:#}. They expire after {} minutes (at once for the next run on this host), or run `oxid state unlock --run <id>`.",
             "warning:".yellow().bold(),
@@ -6207,6 +6415,29 @@ async fn store_outputs(
             None => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
         }
     }
+    // Outputs removed from the configuration are removed from state.
+    let configured: Vec<String> = workspace.outputs.iter().map(|o| o.name.clone()).collect();
+    // A PostgreSQL writer login whose scopes do not cover the root outputs (a module's), or
+    // that writes only inside a run (this one changed no resource), leaves them as they are,
+    // once said (design 0008, 22.6).
+    let retained = backend
+        .retain_outputs(workspace_id, "", &configured, fence)
+        .await
+        .map(|()| write);
+    let store = match retained {
+        // Unchanged outputs, and a login that may write only in a run: nothing to say.
+        Err(e) if !write && agent::codes::resolve(&e) == "state_write_failed" => false,
+        Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => {
+            eprintln!(
+                "{} root outputs were not stored: {e:#}",
+                "warning:".yellow().bold()
+            );
+            false
+        }
+        done => done.context("Failed to remove outputs no longer in the configuration")?,
+    };
+    // Before the rows are read: the values are stored only if no write comes in between.
+    let serial = backend.workspace_serial(workspace_id).await?;
     // Typed with their schemas' types, and marked as stored and by the schemas.
     let types = executor::engine::EvalScope::default().with_types(types);
     let resource_states: Arc<dashmap::DashMap<String, crate::cty::Value>> =
@@ -6301,27 +6532,6 @@ async fn store_outputs(
     }
     let eval_ctx = context();
 
-    // Outputs removed from the configuration are removed from state.
-    let configured: Vec<String> = workspace.outputs.iter().map(|o| o.name.clone()).collect();
-    // A PostgreSQL writer login whose scopes do not cover the root outputs (a module's), or
-    // that writes only inside a run (this one changed no resource), leaves them as they are,
-    // once said (design 0008, 22.6).
-    let retained = backend
-        .retain_outputs(workspace_id, "", &configured, fence)
-        .await
-        .map(|()| write);
-    let mut store = match retained {
-        // Unchanged outputs, and a login that may write only in a run: nothing to say.
-        Err(e) if !write && agent::codes::resolve(&e) == "state_write_failed" => false,
-        Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => {
-            eprintln!(
-                "{} root outputs were not stored: {e:#}",
-                "warning:".yellow().bold()
-            );
-            false
-        }
-        done => done.context("Failed to remove outputs no longer in the configuration")?,
-    };
     let outputs: Vec<_> = workspace
         .outputs
         .iter()
@@ -6378,8 +6588,9 @@ async fn store_outputs(
         .map(|(o, ..)| o.name.len())
         .max()
         .unwrap_or(10);
-    // Every output is attempted; failures to store are reported together.
+    // Stored together; failures to store are reported together.
     let mut unstored = Vec::new();
+    let mut stored = Vec::new();
     for (output, value, output_type) in values {
         // As the plan decided: declared sensitive, or stored sensitive (it stays so, masked and
         // encrypted). An undeclared reference to a secret was refused above.
@@ -6406,31 +6617,30 @@ async fn store_outputs(
         if !store {
             continue;
         }
-        let stored = async {
-            executor::journal::assert_no_ephemeral_bytes(&value_str)?;
-            backend
-                .set_output_typed(
-                    workspace_id,
-                    "",
-                    &output.name,
-                    &value_str,
-                    sensitive,
-                    Some(&output_type),
-                    fence,
-                )
-                .await
-        };
-        match stored.await {
-            // Not this login's to write (design 0008, 22.6): said once, the rest left too.
-            Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => {
-                eprintln!(
-                    "{} root outputs were not stored: {e:#}",
-                    "warning:".yellow().bold()
-                );
-                store = false;
-            }
+        match executor::journal::assert_no_ephemeral_bytes(&value_str) {
+            Ok(()) => stored.push((output.name.clone(), value_str, sensitive, output_type)),
             Err(e) => unstored.push(format!("output \"{}\": {e:#}", output.name)),
-            Ok(()) => {}
+        }
+    }
+    if !stored.is_empty() {
+        match backend
+            .set_outputs_if_serial(workspace_id, &stored, fence, serial)
+            .await
+        {
+            Ok(true) => {}
+            // Values from rows another run has changed since: the next apply stores them.
+            Ok(false) => eprintln!(
+                "{} root outputs were not stored: another run wrote this workspace's state \
+                 while they were evaluated, so they may not match it. The next apply stores \
+                 them.",
+                "warning:".yellow().bold()
+            ),
+            // Not this login's to write (design 0008, 22.6).
+            Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => eprintln!(
+                "{} root outputs were not stored: {e:#}",
+                "warning:".yellow().bold()
+            ),
+            Err(e) => unstored.push(format!("{e:#}")),
         }
     }
     if output::json_ui::enabled() {
@@ -6808,8 +7018,7 @@ async fn cmd_destroy(
         print!("  Enter a value: ");
         use std::io::Write;
         std::io::stdout().flush()?;
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
+        let input = read_answer()?;
         // Anything else fails the command, exit 1 as in OpenTofu (and as apply does).
         if input.trim() != "yes" {
             bail!("Destroy cancelled.");
@@ -6859,6 +7068,18 @@ async fn cmd_destroy(
             );
             return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
         }
+        // Under the locks: another run's operation still in flight at an address it destroys.
+        let pending: Vec<_> = (backend.list_pending_ops(&ws.id, state::lock::process_holder()))
+            .await?
+            .into_iter()
+            .filter(|p| p.action != state::models::DEPOSED_ACTION)
+            .collect();
+        let changing: Vec<&str> = (to_destroy.iter().chain(&forgotten))
+            .map(String::as_str)
+            .collect();
+        if let Err(e) = refuse_in_flight(&*backend, &ws.id, &pending, &changing).await {
+            return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
+        }
         let run = begin_run(
             &*backend,
             &ws.id,
@@ -6868,6 +7089,7 @@ async fn cmd_destroy(
         )
         .await?;
         let run_id = run.id.as_str();
+        set_errored_sink(&cli.working_dir, &ws, run_id);
         let destroyed = engine
             .destroy_excluding(
                 &workspace,
@@ -6886,7 +7108,7 @@ async fn cmd_destroy(
                 let message = run_error_message(&format!("{e:#}"));
                 let (status, code) = match refusal(&e) {
                     Some(r) => (state::models::run_status::REFUSED, r.code),
-                    None => ("failed", "apply_failed"),
+                    None => ("failed", failed_code()),
                 };
                 let _ = finish_run(&*backend, &run, status, 0, 0, Some(code), Some(&message)).await;
                 return Err(e);
@@ -6914,7 +7136,7 @@ async fn cmd_destroy(
             status,
             summary.destroyed as i32,
             summary.failed as i32,
-            (status == "failed").then_some("apply_failed"),
+            (status == "failed").then_some(failed_code()),
             failure_message(&summary.results).as_deref(),
         )
         .await?;
@@ -8000,8 +8222,7 @@ async fn cmd_encryption(
         }
         eprintln!("{question}");
         eprint!("  Type {answer:?} to continue: ");
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
+        let input = read_answer()?;
         if input.trim() != answer {
             bail!("Cancelled; nothing was changed.");
         }
@@ -8253,8 +8474,7 @@ async fn state_roles(cli: &Cli, backend: &PostgresBackend, command: &StateComman
                 print!("  Enter a value: ");
                 use std::io::Write;
                 std::io::stdout().flush()?;
-                let mut input = String::new();
-                std::io::stdin().read_line(&mut input)?;
+                let input = read_answer()?;
                 if input.trim() != "yes" {
                     bail!("setup-roles cancelled; nothing was changed.");
                 }
@@ -8435,8 +8655,7 @@ async fn replace_provider(
         print!("\n  Enter a value: ");
         use std::io::Write;
         std::io::stdout().flush()?;
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
+        let input = read_answer()?;
         if input.trim() != "yes" {
             bail!("Cancelled replacing providers.");
         }

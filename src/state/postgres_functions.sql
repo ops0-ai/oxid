@@ -2,6 +2,12 @@
 -- oxid makes on PostgreSQL goes through them. `@S@` is oxid's schema (an identifier, replaced
 -- before this runs as one batch).
 --
+-- Versioned apart from the tables (`postgres_schema::PG_FUNCTIONS_VERSION`, recorded as the
+-- comment of oxid_commit): a newer oxid installs its bodies again without a migration number,
+-- so older 0.11 binaries keep opening the database. Hence: never change or remove a signature
+-- an older binary calls; add an overload with another number of arguments (no defaults, which
+-- would make the calls ambiguous), and keep every function name an older binary knows.
+--
 -- Created SECURITY INVOKER: until `oxid state setup-roles`, a caller needs the table
 -- privileges itself. setup-roles makes the `oxid_*` functions SECURITY DEFINER, owned by the
 -- schema's owner role, and grants them, never the tables, to writers.
@@ -329,7 +335,8 @@ BEGIN
 END $f$;
 
 -- Design 22.5 rule 5 for a scoped login: a row's revision is the stored one, none, or the one
--- the run it names recorded in this workspace; else OXW05.
+-- a run of this login names recorded in this workspace; else OXW05. It binds a revision to the
+-- login's own claims (its runs' commit and tree), never to what another login recorded.
 CREATE OR REPLACE FUNCTION @S@.oxid__check_revision(ws text, address text,
     r @S@.resources) RETURNS void
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $f$
@@ -346,6 +353,7 @@ BEGIN
                        r.config_worktree, r.config_hash, r.config_run_id))
      OR EXISTS (SELECT 1 FROM @S@.runs x
                 WHERE x.id = r.config_run_id AND x.workspace_id = ws
+                  AND x.db_user = session_user::text
                   AND (x.config_commit, x.config_dirty, x.config_tree, x.config_worktree,
                        x.config_hash)
                       IS NOT DISTINCT FROM (r.config_commit, r.config_dirty, r.config_tree,
@@ -399,6 +407,14 @@ BEGIN
     END IF;
     existed := EXISTS (SELECT 1 FROM @S@.resources x
                        WHERE x.workspace_id = ws AND x.address = r.address);
+    -- A scoped login's `no-op` is one only when the row stays as it is; else the server's word.
+    IF scoped AND act = 'no-op' AND NOT EXISTS (
+        SELECT 1 FROM @S@.resources x WHERE x.workspace_id = ws AND x.address = r.address
+          AND x.status IS NOT DISTINCT FROM r.status
+          AND x.provider_source IS NOT DISTINCT FROM r.provider_source
+          AND x.attributes_json IS NOT DISTINCT FROM r.attributes_json) THEN
+      act := CASE WHEN existed THEN 'update' ELSE 'create' END;
+    END IF;
     IF jsonb_typeof(expected) = 'null' THEN
       INSERT INTO @S@.resources (id, workspace_id, module_path, resource_type, resource_name,
           resource_mode, provider_source, index_key, address, status, attributes_json,
@@ -817,10 +833,27 @@ BEGIN
   END LOOP;
 END $f$;
 
+-- oxid_set_outputs only while the workspace's serial is `expected_serial` (read before the rows
+-- the values were evaluated from), checked under the workspace row's lock, which every row
+-- write takes too: false, and nothing written, when another write came in between.
+CREATE OR REPLACE FUNCTION @S@.oxid_set_outputs(ws text, run_id text, holder text,
+    fenced boolean, ops jsonb, expected_serial bigint) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
+#variable_conflict error
+BEGIN
+  PERFORM @S@.oxid__guard();
+  IF (SELECT w.serial FROM @S@.workspaces w WHERE w.id = ws FOR UPDATE)
+     IS DISTINCT FROM expected_serial THEN
+    RETURN false;
+  END IF;
+  PERFORM @S@.oxid_set_outputs(ws, run_id, holder, fenced, ops);
+  RETURN true;
+END $f$;
+
 -- Locks (design 22.5): all or nothing, under the per-workspace advisory lock, expired ones
 -- reclaimed; the workspace lock conflicts with every lock. Each address must be in the
 -- login's scopes (the workspace lock: a whole-workspace scope), else OXW01 naming every one
--- outside them. A conflict raises OXW09. `ttl` NULL: no expiry.
+-- outside them. A conflict raises OXW09. `ttl` NULL: no expiry (unscoped logins only).
 CREATE OR REPLACE FUNCTION @S@.oxid_lock(ws text, addresses text[], holder text,
     operation text, ttl double precision, info text)
 RETURNS TABLE (resource_address text, lock_id text, locked_at timestamptz,
@@ -830,6 +863,7 @@ LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 DECLARE
   addrs text[] := ARRAY(SELECT DISTINCT a FROM unnest(addresses) a ORDER BY a);
   outside text[];
+  reclaimed text[];
   ts timestamptz;
   exp timestamptz;
   c record;
@@ -842,6 +876,11 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = 'a lock needs an address and a holder';
   END IF;
   IF NOT @S@.oxid__unscoped() THEN
+    -- A scoped login's locks always end (a lease, at most an hour: 6 run lock TTLs).
+    IF ttl IS NULL OR NOT (ttl > 0 AND ttl <= 3600) THEN
+      RAISE EXCEPTION USING ERRCODE = 'OXW04',
+        MESSAGE = 'a lock of a scoped database login needs a TTL of at most 3600 seconds';
+    END IF;
     outside := ARRAY(SELECT a FROM unnest(addrs) a WHERE NOT @S@.oxid__in_scope(ws, a));
     IF cardinality(outside) > 0 THEN
       RAISE EXCEPTION USING ERRCODE = 'OXW01',
@@ -855,8 +894,17 @@ BEGIN
   -- The database's clock, read after the advisory lock (now() would be stale after a wait).
   ts := clock_timestamp();
   exp := CASE WHEN ttl IS NULL THEN NULL ELSE ts + make_interval(secs => ttl) END;
-  DELETE FROM @S@.resource_locks l
-  WHERE l.workspace_id = ws AND l.expires_at IS NOT NULL AND l.expires_at < ts;
+  WITH gone AS (
+    DELETE FROM @S@.resource_locks l
+    WHERE l.workspace_id = ws AND l.expires_at IS NOT NULL AND l.expires_at < ts
+    RETURNING l.locked_by)
+  SELECT ARRAY(SELECT DISTINCT g.locked_by FROM gone g) INTO reclaimed;
+  -- A run whose locks all expired died where no one could tell (another host): crashed, its
+  -- completed_at unknown (NULL), as oxid_release_holder marks one.
+  UPDATE @S@.runs r SET status = 'crashed'
+  WHERE r.workspace_id = ws AND r.status = 'running' AND r.holder = ANY (reclaimed)
+    AND NOT EXISTS (SELECT 1 FROM @S@.resource_locks l
+                    WHERE l.workspace_id = ws AND l.locked_by = r.holder);
   SELECT l.resource_address, l.locked_by, l.locked_at INTO c FROM @S@.resource_locks l
   WHERE l.workspace_id = ws
     AND ('__workspace__' = ANY (addrs) OR l.resource_address = '__workspace__'
@@ -899,8 +947,9 @@ DECLARE
   n integer;
 BEGIN
   PERFORM @S@.oxid__guard();
-  IF ttl IS NULL OR NOT ttl > 0 THEN
-    RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = 'a renewal needs a positive TTL';
+  IF ttl IS NULL OR NOT ttl > 0 OR (ttl > 3600 AND NOT @S@.oxid__unscoped()) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OXW04',
+      MESSAGE = 'a renewal needs a positive TTL (at most 3600 seconds for a scoped login)';
   END IF;
   UPDATE @S@.resource_locks l SET expires_at = clock_timestamp() + make_interval(secs => ttl)
   WHERE l.lock_id = ANY (ids) AND (l.expires_at IS NULL OR l.expires_at >= clock_timestamp())
@@ -948,8 +997,9 @@ BEGIN
   RETURN n;
 END $f$;
 
--- A run row (design 22.5): `run` holds its columns by name. db_user is the login; a scoped
--- login needs a scope on the workspace.
+-- A run row (design 22.5): `run` holds its columns by name. db_user is the login and
+-- started_at the database's clock; a scoped login needs a scope on the workspace and begins
+-- only running runs.
 CREATE OR REPLACE FUNCTION @S@.oxid_begin_run(ws text, run jsonb) RETURNS void
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 #variable_conflict error
@@ -960,8 +1010,16 @@ BEGIN
   IF NOT @S@.oxid__unscoped() AND NOT @S@.oxid__any_scope(ws) THEN
     PERFORM @S@.oxid__refuse_scope(ws, NULL::text);
   END IF;
+  -- The database's clock for every login: runners' clocks differ (the stale-branch guard
+  -- compares these times with commit times).
+  r.started_at := clock_timestamp();
   IF NOT @S@.oxid__unscoped() THEN
-    r.started_at := clock_timestamp();
+    -- Only a running run: it ends through oxid_finish_run, which stamps its end.
+    IF r.status IS DISTINCT FROM 'running' THEN
+      RAISE EXCEPTION USING ERRCODE = 'OXW04',
+        MESSAGE = format('database login %s begins only running runs (not %s)', session_user,
+                         COALESCE(r.status, 'NULL'));
+    END IF;
     -- A retention-deleted run's id named by history or rows is not reused.
     IF r.id IS NULL OR r.id !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
        OR EXISTS (SELECT 1 FROM @S@.resource_history h WHERE h.run_id = r.id)
@@ -979,8 +1037,7 @@ BEGIN
       ci_run_url, vcs_commit, reason, plan_sha256, trace_id, oxid_version, provenance_json,
       cloud_identities, config_commit, config_dirty, config_tree, config_worktree, config_hash,
       allow_stale, db_user)
-  VALUES (r.id, ws, COALESCE(r.started_at, clock_timestamp()),
-      CASE WHEN r.status <> 'running' THEN COALESCE(r.started_at, clock_timestamp()) END,
+  VALUES (r.id, ws, r.started_at, CASE WHEN r.status <> 'running' THEN r.started_at END,
       r.status, r.operation, COALESCE(r.resources_planned, 0), r.error_code, r.error_message,
       r.holder, r.agent_id, r.invocation_id, r.initiator_kind, r.actor, r.actor_source,
       r.os_user, r.hostname, r.agent, r.agent_session, r.ci_system, r.ci_run_url, r.vcs_commit,
@@ -989,7 +1046,9 @@ BEGIN
       r.config_hash, r.allow_stale, session_user::text);
 END $f$;
 
--- Complete a run: a scoped login only its own running run, and only to a final status.
+-- Complete a run: a running one only (a crashed or finished run stays as recorded), a scoped
+-- login's own only, to a final status, at the database's clock (`completed_at` is ignored:
+-- kept for older callers).
 CREATE OR REPLACE FUNCTION @S@.oxid_finish_run(run_id text, status text, succeeded integer,
     failed integer, error_code text, error_message text, completed_at timestamptz)
 RETURNS void
@@ -1004,34 +1063,47 @@ BEGIN
   THEN
     RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = 'a run finishes with a final status';
   END IF;
-  UPDATE @S@.runs r SET completed_at = CASE WHEN scoped THEN clock_timestamp()
-                                             ELSE oxid_finish_run.completed_at END,
+  UPDATE @S@.runs r SET completed_at = clock_timestamp(),
       status = oxid_finish_run.status, resources_succeeded = succeeded,
       resources_failed = failed, error_code = oxid_finish_run.error_code,
       error_message = oxid_finish_run.error_message
-  WHERE r.id = run_id
-    AND (NOT scoped OR (r.db_user = session_user::text AND r.status = 'running'));
+  WHERE r.id = run_id AND r.status = 'running'
+    AND (NOT scoped OR r.db_user = session_user::text);
   GET DIAGNOSTICS n = ROW_COUNT;
-  IF scoped AND n = 0 THEN
+  IF n = 0 THEN
     RAISE EXCEPTION USING ERRCODE = 'OXW03',
-      MESSAGE = format('run %s is not a running run of database login %s', run_id,
-                       session_user);
+      MESSAGE = format('run %s is not a running run%s', run_id,
+                       CASE WHEN scoped THEN ' of database login ' || session_user ELSE '' END);
   END IF;
 END $f$;
 
--- Per-resource results of a run (rows with distinct addresses); a scoped login: its own
--- running run.
+-- Per-resource results of a run (a JSON array of rows with distinct addresses); a scoped
+-- login: its own running run, and addresses in its scopes.
 CREATE OR REPLACE FUNCTION @S@.oxid_run_results(run_id text, results jsonb) RETURNS void
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 #variable_conflict error
+DECLARE
+  ws text;
+  a text;
 BEGIN
   PERFORM @S@.oxid__guard();
-  IF NOT @S@.oxid__unscoped() AND NOT EXISTS (
-      SELECT 1 FROM @S@.runs r WHERE r.id = run_id AND r.db_user = session_user::text
-        AND r.status = 'running') THEN
-    RAISE EXCEPTION USING ERRCODE = 'OXW03',
-      MESSAGE = format('run %s is not a running run of database login %s', run_id,
-                       session_user);
+  IF jsonb_typeof(results) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = 'results must be a JSON array';
+  END IF;
+  IF NOT @S@.oxid__unscoped() THEN
+    SELECT r.workspace_id INTO ws FROM @S@.runs r
+    WHERE r.id = run_id AND r.db_user = session_user::text AND r.status = 'running';
+    IF NOT FOUND THEN
+      RAISE EXCEPTION USING ERRCODE = 'OXW03',
+        MESSAGE = format('run %s is not a running run of database login %s', run_id,
+                         session_user);
+    END IF;
+    SELECT x.resource_address INTO a FROM jsonb_to_recordset(results) AS x(resource_address text)
+    WHERE x.resource_address IS NULL OR NOT @S@.oxid__in_scope(ws, x.resource_address)
+    LIMIT 1;
+    IF FOUND THEN
+      PERFORM @S@.oxid__refuse_scope(ws, COALESCE(a, 'NULL'));
+    END IF;
   END IF;
   INSERT INTO @S@.run_resources AS t (run_id, resource_address, action, status, started_at,
       completed_at, error_message, diff_json)
@@ -1128,8 +1200,11 @@ BEGIN
 END $f$;
 
 -- An import's lineage and serial (design 0008, 10.3): the workspace's serial at least
--- `new_serial`, and its lineage `new_lineage` when given. A whole-workspace write: a scoped
--- login needs a whole-workspace scope and its own running run.
+-- `new_serial` (0 to 2^62), and its lineage `new_lineage` when given. A whole-workspace write: a
+-- scoped login needs a whole-workspace scope and its own running run, and changes the lineage
+-- only of a workspace that held no row before this transaction (an import into it). `fresh` is
+-- ignored (kept for older callers): it set every version back to 1 and the serial below the
+-- workspace's, so a saved plan could match again.
 CREATE OR REPLACE FUNCTION @S@.oxid_adopt_lineage(ws text, run_id text, holder text,
     new_lineage text, new_serial bigint, fresh boolean) RETURNS void
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
@@ -1145,19 +1220,24 @@ BEGIN
   IF scoped THEN
     PERFORM @S@.oxid__fence(ws, holder, ARRAY['__workspace__'], scoped);
   END IF;
-  -- `fresh` (the import into an empty workspace, in its transaction): the state's serial, as
-  -- SQLite stores it, not the count of rows the import wrote. Its rows are the workspace's
-  -- only ones and no plan has seen them, so they start at version 1 (versions stay at or
-  -- below the serial, so they never repeat).
-  IF fresh THEN
-    UPDATE @S@.resources r SET version = 1 WHERE r.workspace_id = ws;
+  IF new_serial IS NULL OR new_serial < 0 OR new_serial > 4611686018427387904 THEN
+    RAISE EXCEPTION USING ERRCODE = 'OXW04',
+      MESSAGE = format('serial %s is out of range (0 to 2^62)', COALESCE(new_serial::text, 'NULL'));
+  END IF;
+  -- A row from an earlier transaction (its xmin is not this one's): history, or a resource.
+  IF scoped AND NULLIF(new_lineage, '') IS NOT NULL
+     AND new_lineage IS DISTINCT FROM (SELECT w.lineage FROM @S@.workspaces w WHERE w.id = ws)
+     AND (EXISTS (SELECT 1 FROM @S@.resource_history h WHERE h.workspace_id = ws
+                    AND h.xmin::text <> (txid_current() % 4294967296)::text)
+          OR EXISTS (SELECT 1 FROM @S@.resources r WHERE r.workspace_id = ws
+                       AND r.xmin::text <> (txid_current() % 4294967296)::text)) THEN
+    RAISE EXCEPTION USING ERRCODE = 'OXW01',
+      MESSAGE = format('database login %s may change the lineage only of an empty workspace '
+                       '(an administrator adopts one for a workspace with state)', session_user);
   END IF;
   UPDATE @S@.workspaces w
   SET lineage = COALESCE(NULLIF(new_lineage, ''), w.lineage),
-      serial = CASE WHEN fresh THEN GREATEST(new_serial,
-                 CASE WHEN EXISTS (SELECT 1 FROM @S@.resources r WHERE r.workspace_id = ws)
-                      THEN 1 ELSE 0 END)
-               ELSE GREATEST(w.serial, new_serial) END,
+      serial = GREATEST(w.serial, new_serial),
       updated_at = clock_timestamp()
   WHERE w.id = ws;
 END $f$;
@@ -1198,6 +1278,36 @@ BEGIN
     ELSE
       RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = format('unknown table %s', op->>'table');
     END CASE;
+  END LOOP;
+END $f$;
+
+-- oxid_reseal fenced (0.11.2 on): the workspace lock of `holder` (the key change's) unexpired
+-- and the login's, held until the transaction ends, and each resource at the `version` read
+-- (OXW08 when it changed meanwhile). An expired lease fails with OXW02, writing nothing.
+CREATE OR REPLACE FUNCTION @S@.oxid_reseal(ws text, holder text, ops jsonb) RETURNS void
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
+#variable_conflict error
+DECLARE
+  op jsonb;
+BEGIN
+  PERFORM @S@.oxid__guard();
+  IF NOT @S@.oxid__unscoped() THEN
+    RAISE EXCEPTION USING ERRCODE = 'OXW01',
+      MESSAGE = format('database login %s may not re-encrypt workspace state: an '
+                       'administrator runs oxid state encryption', session_user);
+  END IF;
+  PERFORM @S@.oxid__fence(ws, holder, ARRAY['__workspace__'], false);
+  FOR op IN SELECT e.value FROM jsonb_array_elements(ops) e LOOP
+    IF op->>'table' = 'resources' THEN
+      UPDATE @S@.resources r SET attributes_json = op->'attributes_json',
+          private = (op->>'private')::bytea
+      WHERE r.id = op->>'id' AND r.workspace_id = ws AND r.version = (op->>'version')::bigint;
+      IF NOT FOUND THEN
+        PERFORM @S@.oxid__stale(ws, op->>'address', (op->>'version')::bigint);
+      END IF;
+    ELSE
+      PERFORM @S@.oxid_reseal(ws, jsonb_build_array(op));
+    END IF;
   END LOOP;
 END $f$;
 

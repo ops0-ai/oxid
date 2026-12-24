@@ -473,29 +473,40 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
     if let Some(dir) = &cfg.working_dir {
         cmd.current_dir(dir);
     }
+    // As a provider's: with its watchdog, and not while another's watchdog pipe may be
+    // inheritable (see `SPAWNING`).
+    let spawning = (crate::provider::transport::SPAWNING.lock()).unwrap_or_else(|p| p.into_inner());
     let mut child = crate::os_process::spawn_in_group(&mut cmd)
         .with_context(|| format!("{address}: local-exec: starting {:?} failed", argv[0]))?;
     let pid = child.id();
+    // Kills its process group if oxid dies first (`kill -9`), as a provider's.
+    #[cfg(unix)]
+    let watchdog = pid.and_then(crate::provider::transport::spawn_watchdog);
+    drop(spawning);
     if let Some(pid) = pid {
         crate::provider::transport::track_child(pid);
     }
-    // Untracked however this ends, also when its future is dropped early (the child then
-    // dies with it): an interrupt kills only children that are still ours.
-    struct Tracked(Option<u32>);
+    // Until it is reaped, the whole process group dies however this ends: an interrupt, or the
+    // future dropped early or by a panic (`kill_on_drop` kills only the command itself).
+    // Then untracked, and the watchdog (`kill_on_drop`) goes with it.
+    struct Tracked {
+        pid: Option<u32>,
+        #[cfg(unix)]
+        _watchdog: Option<tokio::process::Child>,
+    }
     impl Drop for Tracked {
         fn drop(&mut self) {
-            if let Some(pid) = self.0 {
+            if let Some(pid) = self.pid {
+                // Not reaped yet (`pid` is taken once it is).
+                crate::os_process::kill_group(pid);
                 crate::provider::transport::untrack_child(pid);
             }
         }
     }
-    let tracked = Tracked(pid);
-    let kill = |pid: Option<u32>| {
-        if let Some(pid) = pid {
-            // Not reaped yet: the child is waited for after this.
-            crate::os_process::kill_group(pid);
-            crate::provider::transport::untrack_child(pid);
-        }
+    let mut tracked = Tracked {
+        pid,
+        #[cfg(unix)]
+        _watchdog: watchdog,
     };
 
     // Both streams, line by line as they come.
@@ -532,11 +543,15 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
             },
             status = child.wait(), if !open => break status,
             _ = &mut interrupted => {
-                kill(pid);
+                drop(tracked);
                 bail!("{address}: local-exec: interrupted (the command was killed)");
             }
         }
     };
+    // Reaped: what it left running keeps running.
+    if let Some(pid) = tracked.pid.take() {
+        crate::provider::transport::untrack_child(pid);
+    }
     drop(tracked);
     let status = status.with_context(|| format!("{address}: local-exec: waiting failed"))?;
     if status.success() {

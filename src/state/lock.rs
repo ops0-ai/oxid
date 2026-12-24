@@ -282,7 +282,7 @@ pub fn parse_duration(s: &str) -> Result<std::time::Duration> {
     std::time::Duration::try_from_secs_f64(total).map_err(|_| invalid())
 }
 
-/// The run was stopped with Ctrl-C or SIGTERM (exit status 130).
+/// The run was stopped with Ctrl-C, SIGTERM or SIGHUP (exit status 130).
 #[derive(Debug, thiserror::Error)]
 #[error("interrupted")]
 pub struct Interrupted;
@@ -301,14 +301,47 @@ static INTERRUPT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Set with [`INTERRUPT`], for waiters that were not yet waiting.
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Returns on the first Ctrl-C or SIGTERM of a run (providers then get Stop), or at once if
-/// it already came.
+/// Returns on the first Ctrl-C, SIGTERM or SIGHUP of a run, or when its locks are lost
+/// (providers then get Stop), or at once if that already happened.
 pub async fn interrupted() {
     let notified = INTERRUPT.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
     if !INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
         notified.await;
+    }
+}
+
+/// Set as an interrupt is delivered: in the signal handler itself on unix (see
+/// [`note_interrupts`]), so code that sees another effect of the same cancel (a prompt reading
+/// the EOF of a closed stdin) knows of it first; by [`hold_locks`] elsewhere.
+static SIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an interrupt (Ctrl-C, SIGTERM, SIGHUP) came since [`note_interrupts`] (or since the
+/// last hold of locks ended).
+pub fn signalled() -> bool {
+    SIGNALLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Note every later SIGINT, SIGTERM and SIGHUP in [`signalled`]. Called only where tokio also
+/// listens for them (their default action is replaced for good either way).
+pub fn note_interrupts() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: the action only stores to an atomic, which is async-signal-safe.
+                let noted = unsafe {
+                    signal_hook_registry::register(signal, || {
+                        SIGNALLED.store(true, std::sync::atomic::Ordering::SeqCst)
+                    })
+                };
+                if let Err(e) = noted {
+                    tracing::warn!("cannot note signal {signal}: {e}");
+                }
+            }
+        });
     }
 }
 
@@ -321,11 +354,13 @@ pub fn request_stop() {
 /// their expiry is moved `ttl_secs` ahead, so a long run keeps them while a crashed one still
 /// loses them after the TTL. Releasing the locks stays with the caller, on every path.
 ///
-/// The first Ctrl-C (or SIGTERM) stops new operations and has providers asked to stop the
+/// The first Ctrl-C (or SIGTERM, or SIGHUP) stops new operations and has providers asked to stop the
 /// ones in progress (see [`interrupted`]); once those answer and what they report is saved,
-/// it returns [`Interrupted`]; a second one returns it at once. If the
-/// locks cannot be renewed (lost, or the database refuses or hangs until the next renewal is
-/// due), new operations stop and that error is returned after the rest finish.
+/// it returns [`Interrupted`]; a second one returns it at once. One that came while the locks
+/// were taken (see [`signalled`]) returns it before `work` starts. If the locks cannot be
+/// renewed (lost, or the database refuses or hangs until the next renewal is due), new
+/// operations stop and providers are asked to stop as on a first Ctrl-C, and that error is
+/// returned after the rest answer.
 pub async fn hold_locks<T>(
     backend: &dyn super::backend::StateBackend,
     lock_ids: &[String],
@@ -394,16 +429,25 @@ async fn hold<T>(
             if let Some(e) = failed {
                 let e = e.context(
                     "the state locks could not be renewed, so other runs may take them over; no new \
-                     operations start. Operations already sent to providers finish, but their outcome may \
-                     not be saved: run `oxid plan` to reconcile state with reality",
+                     operations start, and providers are asked to stop the operations in progress. \
+                     What they report may not be saved: run `oxid plan` to reconcile state with reality",
                 );
                 tracing::error!("{e:#}");
+                // As the first Ctrl-C: another run may soon change the same objects.
                 STOP.store(true, Ordering::SeqCst);
+                INTERRUPTED.store(true, Ordering::SeqCst);
+                INTERRUPT.notify_waiters();
                 *lost.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
                 std::future::pending::<()>().await;
             }
         }
     };
+    // An interrupt while the locks were taken: the work never starts.
+    let mut interrupts = Interrupts::new()?;
+    if SIGNALLED.load(Ordering::SeqCst) {
+        SIGNALLED.store(false, Ordering::SeqCst);
+        return Err(Interrupted.into());
+    }
     // A previous hold in this process (a library caller, a test) must not stop this one.
     STOP.store(false, Ordering::SeqCst);
     INTERRUPTED.store(false, Ordering::SeqCst);
@@ -412,10 +456,10 @@ async fn hold<T>(
     impl Drop for ResetInterrupted {
         fn drop(&mut self) {
             INTERRUPTED.store(false, Ordering::SeqCst);
+            SIGNALLED.store(false, Ordering::SeqCst);
         }
     }
     let _reset = ResetInterrupted;
-    let mut interrupts = Interrupts::new()?;
     let mut interrupted = false;
     tokio::pin!(work, heartbeat);
     loop {
@@ -444,6 +488,7 @@ async fn hold<T>(
                     return Err(Interrupted.into());
                 }
                 interrupted = true;
+                SIGNALLED.store(true, Ordering::SeqCst);
                 STOP.store(true, Ordering::SeqCst);
                 INTERRUPTED.store(true, Ordering::SeqCst);
                 INTERRUPT.notify_waiters();
@@ -465,12 +510,15 @@ async fn hold<T>(
     }
 }
 
-/// Ctrl-C and SIGTERM, listened to for the whole hold so none is missed between polls.
-struct Interrupts {
+/// Ctrl-C, SIGTERM and SIGHUP (a closed terminal or SSH session), listened to for the whole
+/// hold (or lock wait) so none is missed between polls.
+pub struct Interrupts {
     #[cfg(unix)]
     int: tokio::signal::unix::Signal,
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hup: tokio::signal::unix::Signal,
     /// Ctrl-C, Ctrl-Break and closing the console; `None` where no console handler could be
     /// set (then no console event can arrive either).
     #[cfg(windows)]
@@ -482,13 +530,15 @@ struct Interrupts {
 }
 
 impl Interrupts {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
+        note_interrupts();
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
             Ok(Self {
                 int: signal(SignalKind::interrupt())?,
                 term: signal(SignalKind::terminate())?,
+                hup: signal(SignalKind::hangup())?,
             })
         }
         #[cfg(windows)]
@@ -506,11 +556,12 @@ impl Interrupts {
 
     /// The next interrupt; `true` when it allows no graceful stop (the console window is
     /// closing, and Windows ends the process about 5 seconds after), as a second Ctrl-C.
-    async fn next(&mut self) -> bool {
+    pub async fn next(&mut self) -> bool {
         #[cfg(unix)]
         tokio::select! {
             _ = self.int.recv() => false,
             _ = self.term.recv() => false,
+            _ = self.hup.recv() => false,
         }
         #[cfg(windows)]
         match &mut self.console {

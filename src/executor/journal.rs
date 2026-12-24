@@ -219,6 +219,54 @@ pub struct StateFailure {
 /// Most writes saved in one transaction.
 const MAX_BATCH: usize = 256;
 
+/// Client-side bound on one state write: a little over the PostgreSQL session's
+/// `statement_timeout` (5 minutes), so a database gone silent (a failover, a partition) does not
+/// hang the run until the kernel gives up on the connection. Past it, whether the write was
+/// saved is unknown ([`CommitUnknown`]).
+const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60 + 30);
+
+/// Whether `e` says the state database cannot be reached (no connection, a broken one, no
+/// answer in time), rather than refusing this write: the writes queued after it then fail at
+/// once instead of each waiting for the same timeout.
+fn unreachable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        if c.is::<std::io::Error>() || c.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(e) = c.downcast_ref::<sqlx::Error>() {
+            return matches!(
+                e,
+                sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed
+            );
+        }
+        false
+    })
+}
+
+/// `write` bounded by [`WRITE_DEADLINE`].
+async fn bounded<T>(write: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    match tokio::time::timeout(WRITE_DEADLINE, write).await {
+        Ok(saved) => saved,
+        Err(elapsed) => Err(anyhow::Error::new(elapsed)
+            .context(CommitUnknown)
+            .context("the state database did not answer in time")),
+    }
+}
+
+/// Receives a run's [`StateFailure`] each time a write leaves an object unsaved (see
+/// [`set_errored_sink`]).
+pub type ErroredSink = Box<dyn Fn(&StateFailure) + Send + Sync>;
+
+static ERRORED_SINK: Mutex<Option<ErroredSink>> = Mutex::new(None);
+
+/// Have every object a state write leaves unsaved handed to `sink` at once, with all those
+/// so far (the CLI writes the errored file there, so it exists however the run ends); `None`
+/// stops it.
+pub fn set_errored_sink(sink: Option<ErroredSink>) {
+    *ERRORED_SINK.lock().unwrap_or_else(|p| p.into_inner()) = sink;
+}
+
 /// A state write queued for the writer task: a journal row, or an outcome
 /// ([`ChangeCommit`], owned).
 enum Queued {
@@ -295,6 +343,10 @@ async fn save_queued(
     mut queue: tokio::sync::mpsc::UnboundedReceiver<(Queued, Reply)>,
 ) {
     let run_id = run_id.as_deref();
+    // Set once a write found the database unreachable: every later one fails at once with it.
+    let mut down: Option<String> = None;
+    let not_tried =
+        |down: &str| anyhow::anyhow!("not saved: the state database is unreachable ({down})");
     while let Some(first) = queue.recv().await {
         let mut batch = vec![first];
         while batch.len() < MAX_BATCH {
@@ -303,11 +355,17 @@ async fn save_queued(
                 Err(_) => break,
             }
         }
+        if let Some(down) = &down {
+            for (_, reply) in batch {
+                let _ = reply.send(Err(not_tried(down)));
+            }
+            continue;
+        }
         let fault = |kind| batch.iter().any(|(q, _)| q.faulted(kind));
         if batch.len() > 1 && !fault("fail-save") {
             let writes: Vec<BatchWrite<'_>> =
                 batch.iter().map(|(q, _)| q.write(&ws_id, run_id)).collect();
-            let committed = match backend.commit_batch(&writes, fence).await {
+            let committed = match bounded(backend.commit_batch(&writes, fence)).await {
                 Ok(_) if fault("fail-commit") => Err(anyhow::Error::new(CommitUnknown)),
                 committed => committed,
             };
@@ -323,9 +381,21 @@ async fn save_queued(
                 // stale, so every write of it fails (fatal; objects go to the errored file).
                 Err(e) if e.downcast_ref::<CommitUnknown>().is_some() => {
                     drop(writes);
+                    if unreachable(&e) {
+                        down = Some(format!("{e:#}"));
+                    }
                     for (_, reply) in batch {
                         let _ = reply.send(Err(anyhow::anyhow!("{e:#}")));
                     }
+                    continue;
+                }
+                // Not one by one either: each would wait for the same timeout.
+                Err(e) if unreachable(&e) => {
+                    drop(writes);
+                    for (_, reply) in batch {
+                        let _ = reply.send(Err(anyhow::anyhow!("{e:#}")));
+                    }
+                    down = Some(format!("{e:#}"));
                     continue;
                 }
                 Err(e) => tracing::debug!(
@@ -337,18 +407,28 @@ async fn save_queued(
         }
         // One at a time: a failure is that write's own, and the others still save.
         for (q, reply) in batch {
+            if let Some(down) = &down {
+                let _ = reply.send(Err(not_tried(down)));
+                continue;
+            }
             let saved = match q.write(&ws_id, run_id) {
                 _ if q.faulted("fail-save") => Err(anyhow::anyhow!("injected state write failure")),
-                BatchWrite::Change(c) => match backend.commit_change(&c, fence).await {
+                BatchWrite::Change(c) => match bounded(backend.commit_change(&c, fence)).await {
                     Ok(_) if q.faulted("fail-commit") => Err(anyhow::Error::new(CommitUnknown)),
                     saved => saved,
                 },
                 // A batch of one: fenced like the rest.
-                w @ BatchWrite::Journal(_) => backend
-                    .commit_batch(std::slice::from_ref(&w), fence)
-                    .await
-                    .map(|_| None),
+                w @ BatchWrite::Journal(_) => {
+                    bounded(backend.commit_batch(std::slice::from_ref(&w), fence))
+                        .await
+                        .map(|_| None)
+                }
             };
+            if let Err(e) = &saved {
+                if unreachable(e) {
+                    down = Some(format!("{e:#}"));
+                }
+            }
             let _ = reply.send(saved);
         }
     }
@@ -565,7 +645,15 @@ impl StateWriter {
         crate::state::lock::request_stop();
         let mut f = self.failure.lock().unwrap_or_else(|p| p.into_inner());
         f.error.get_or_insert_with(|| format!("{error:#}"));
+        let more = unsaved.is_some();
         f.unsaved.extend(unsaved);
+        // Under the lock, so the last write has every object.
+        if let (true, Some(sink)) = (
+            more,
+            &*ERRORED_SINK.lock().unwrap_or_else(|p| p.into_inner()),
+        ) {
+            sink(&f);
+        }
     }
 
     fn ops(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenOp>> {

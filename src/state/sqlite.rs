@@ -102,6 +102,18 @@ impl SqliteBackend {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A run whose locks all expired died where no one could tell (another host): crashed,
+        // its completed_at unknown (NULL), as `release_holder` marks one.
+        tx.execute(
+            "UPDATE runs SET status = 'crashed'
+             WHERE workspace_id = ?1 AND status = 'running' AND holder IN (
+                 SELECT locked_by FROM resource_locks
+                 WHERE workspace_id = ?1 AND expires_at IS NOT NULL AND expires_at < ?2)
+               AND holder NOT IN (
+                 SELECT locked_by FROM resource_locks
+                 WHERE workspace_id = ?1 AND (expires_at IS NULL OR expires_at >= ?2))",
+            params![workspace_id, now],
+        )?;
         tx.execute(
             "DELETE FROM resource_locks
              WHERE workspace_id = ?1 AND expires_at IS NOT NULL AND expires_at < ?2",
@@ -1194,6 +1206,62 @@ impl StateBackend for SqliteBackend {
         }
         conn.commit()?;
         Ok(())
+    }
+
+    async fn workspace_serial(&self, workspace_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT serial FROM workspaces WHERE id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    async fn set_outputs_if_serial(
+        &self,
+        workspace_id: &str,
+        outputs: &[(String, String, bool, String)],
+        fence: Option<&str>,
+        serial: i64,
+    ) -> Result<bool> {
+        let k = keys::write_keys(self, workspace_id).await?;
+        let sealed = outputs
+            .iter()
+            .map(|(name, value, sensitive, _)| {
+                crypto::seal_output(k.as_deref(), "", name, value, *sensitive, &[])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_workspace_fence(&conn, workspace_id, fence)?;
+        let now: i64 = conn.query_row(
+            "SELECT serial FROM workspaces WHERE id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )?;
+        if now != serial {
+            return Ok(false);
+        }
+        for ((name, _, sensitive, output_type), value) in outputs.iter().zip(&sealed) {
+            conn.execute(
+                "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive, output_type)
+                 VALUES (?1, ?2, '', ?3, ?4, ?5, ?6)
+                 ON CONFLICT(workspace_id, module_path, output_name) DO UPDATE SET
+                    output_value = excluded.output_value, sensitive = excluded.sensitive,
+                    output_type = excluded.output_type",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    workspace_id,
+                    name,
+                    value,
+                    *sensitive as i32,
+                    output_type
+                ],
+            )?;
+            bump_serial(&conn, workspace_id)?;
+        }
+        conn.commit()?;
+        Ok(true)
     }
 
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {

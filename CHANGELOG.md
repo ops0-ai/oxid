@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased (0.11.2)
+
+- PostgreSQL's write functions are versioned apart from the table schema: an oxid that finds older ones installs its bodies under the migration lock, once, with no new migration number, so 0.11.0 and 0.11.1 runners keep opening the database. `docs/postgresql.md` has the rollout order for a shared database. (#42)
+- PostgreSQL: rolling out a 0.11 patch release no longer locks older 0.11 runners out (no migration number; a backup and `oxid state migrate` once, then the runners, as `docs/postgresql.md` describes). Whether read-only commands apply pending migrations is unchanged. (#52)
+- PostgreSQL: `oxid_adopt_lineage` ignores `fresh` (it reset row versions and could lower the serial), refuses a serial below 0 or above 2^62, and lets a scoped writer change the lineage only of a workspace that held no row before the import. (#55)
+- PostgreSQL: a re-encryption batch is written only under the key change's unexpired workspace lock and at the row versions it read; a lease lost while a batch waited fails the change, and a row written meanwhile stays as written. (#56)
+- Root outputs are stored in one write, only while the workspace's serial is the one read before the rows they were evaluated from; otherwise they are left for the next apply, with a warning. (#57)
+- PostgreSQL: a run started and completed is stamped by the database's clock for every login, so a runner's clock skew no longer moves run times. (#66)
+- PostgreSQL: a connection whose `search_path` is not `OXID_DATABASE_SCHEMA` (a pooler that drops the `options` startup parameter) is refused when oxid connects, before any read or write. (#92)
+- PostgreSQL: a migration waits at most 10 seconds for another session's table lock, then stops, names the sessions holding locks and changes nothing; it has no statement timeout under the migration lock. (#93)
+- A run whose locks expire after its process died on another host is marked `crashed` by the next lock acquisition, on SQLite and PostgreSQL. (#95)
+- PostgreSQL: a scoped writer begins only running runs (oxid records a saved plan's and a refused run by beginning and completing one), reports results only for addresses in its scopes, has a changed row recorded as an update rather than `no-op`, and names only its own runs as a row's revision. (#113)
+- PostgreSQL: any error after a state write that the server did not report (not only an I/O error) leaves the write's outcome unknown, so it is not replayed one write at a time. (#119)
+- PostgreSQL: only a running run can be completed, for every login: a crashed or finished run stays as recorded. (#120)
+- PostgreSQL: oxid sets READ COMMITTED on its connections, so a database or role whose default isolation is SERIALIZABLE no longer refuses every write. (#133)
+- PostgreSQL: two first `oxid init` runs at once both succeed, with the same workspace. (#134)
+- PostgreSQL: a scoped writer's locks need a TTL of at most an hour, when taken and when renewed. (#174)
+- Lost state locks now ask providers to stop the operations in progress, as a first Ctrl-C does, since another run may take the locks and change the same objects. (#40)
+- An apply or destroy is refused at any address where another run's unfinished operation (update, delete, replace-destroy as well as create) belongs to a run still marked running, whose locks expired but whose process may only be asleep, naming the run and `oxid state unlock --run`. Rows of crashed runs are handled as before. (#41)
+- Ctrl-C, SIGTERM and SIGHUP stop a command waiting for a state lock (`-lock-timeout`) at once with exit 130, taking no lock and leaving no run row; an interrupt that comes while the locks are taken stops the run before it starts. (#88)
+- SIGHUP (a closed terminal or SSH session) is handled as SIGTERM: the run stops gracefully, saves what providers report, records the run and releases its locks. (#89)
+- Ctrl-C at the apply prompt exits 130, closing each open ephemeral resource once, also when stdin is closed at the same moment (a cancelled CI job); the same holds for the other confirmation prompts. (#76)
+- An interrupted run no longer says its state locks were released when releasing them failed; it prints the unlock command instead. (#156)
+- A closed stderr no longer turns an interrupt or a run's error output into a crash: once a run has started, output to a closed stderr is dropped, as for stdout. (#157)
+- A run stopped by Ctrl-C, SIGTERM or SIGHUP is recorded with error code `interrupted` instead of `apply_failed`. (#159)
+- The lock wait no longer retries in a hot loop after reaping a dead holder released nothing (a login that may not release those locks): it backs off and honours `-lock-timeout`. (#121)
+- A `local-exec` command's process group is killed when oxid is killed (`kill -9`), by the watchdog providers already have, and when the run's task ends early or panics; the command is started like a provider, one start at a time. (#177)
+- When PostgreSQL becomes unreachable mid-run, the remaining state writes fail at once instead of each waiting for the pool, `OXID_PG_ACQUIRE_TIMEOUT_SECS` (1 to 600, default 30) sets how long the pool waits for a connection, and the errored-objects file is written as soon as a write fails, so it exists even after a second Ctrl-C. (#90)
+- State writes, the run's final record and the lock release are bounded on the client side, so a database that stops answering without closing the connection cannot hang the end of a run. (#91)
+- When the errored-objects file cannot be written to the working directory, it goes to an owner-only file in the temp directory and the error names it; unsaved state is never printed to stderr in plain text. (#176)
+
 ## v0.11.1 (2026-12-24)
 
 - **State import from the `azurerm` backend.** `oxid init`, `oxid sync`, `oxid import tfstate` without a path and `terraform_remote_state` read Azure Blob state as OpenTofu lays it out (`key` for `default`, `<key>env:<workspace>` for the others; other workspaces are listed after an import). Authentication follows OpenTofu's order: `access_key`, `sas_token`, then an Azure AD credential (client secret, OIDC, managed identity, AKS workload identity, the Azure CLI), used for the blob with `use_azuread_auth` or to list the account key through Resource Manager. `environment` and `metadata_host` select the cloud, and the `ARM_*` variables are read. Reads take no blob lease and leave one in place. A client certificate is refused by name. Tested against the Azurite emulator, not live Azure.

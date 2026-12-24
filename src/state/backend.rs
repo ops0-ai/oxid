@@ -374,6 +374,21 @@ pub trait StateBackend: Send + Sync {
     /// Clear all outputs for a module path.
     async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()>;
 
+    /// The workspace's serial, which every state write raises.
+    async fn workspace_serial(&self, workspace_id: &str) -> Result<i64>;
+
+    /// Root outputs (name, value, sensitive, cty type), fenced as `set_output`, in one
+    /// transaction and only while the workspace's serial is still `serial` (read before the rows
+    /// they were evaluated from): `Ok(false)`, nothing written, when another write came in
+    /// between, so stored outputs always come from one consistent set of rows.
+    async fn set_outputs_if_serial(
+        &self,
+        workspace_id: &str,
+        outputs: &[(String, String, bool, String)],
+        fence: Option<&str>,
+        serial: i64,
+    ) -> Result<bool>;
+
     // ─── Runs ───────────────────────────────────────────────────────────────
 
     /// Start a new execution run, recording who started it (`provenance`: the holder, as the
