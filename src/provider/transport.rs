@@ -82,23 +82,37 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
         .context("Failed to capture provider stdout")?;
 
     let mut reader = tokio::io::BufReader::new(stdout);
-    let mut handshake_line = String::new();
+    let mut handshake_line = Vec::new();
 
+    // As go-plugin's default start timeout.
     let read_result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        reader.read_line(&mut handshake_line),
+        std::time::Duration::from_secs(60),
+        read_line_capped(&mut reader, &mut handshake_line),
     )
     .await;
 
     match read_result {
         Ok(Ok(0)) => bail!("Provider exited before handshake"),
         Ok(Err(e)) => bail!("Failed to read provider handshake: {}", e),
-        Err(_) => bail!("Provider handshake timed out after 30 seconds"),
+        Err(_) => bail!("Provider handshake timed out after 60 seconds"),
         Ok(Ok(_)) => {}
     }
 
-    let handshake = parse_handshake(handshake_line.trim())?;
+    let handshake = parse_handshake(String::from_utf8_lossy(&handshake_line).trim())?;
     debug!("Provider handshake: {:?}", handshake);
+    // What the provider writes to stdout later goes to the debug log: with the pipe closed,
+    // its next write would kill it (SIGPIPE).
+    tokio::spawn(async move {
+        let mut line = Vec::new();
+        while read_line_capped(&mut reader, &mut line)
+            .await
+            .is_ok_and(|n| n > 0)
+        {
+            let text = String::from_utf8_lossy(&line);
+            debug!(target: "provider_stderr", "{}", crate::executor::eval::mask_run_secrets(text.trim_end()));
+            line.clear();
+        }
+    });
 
     let protocol_version = if handshake.app_protocol == 6 {
         ProtocolVersion::V6
@@ -111,10 +125,9 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
         );
     };
 
-    // Dial the provider's own socket, as OpenTofu does. go-plugin creates it in the user's
-    // temp dir, not writable by other users, so no one else can call the provider; a
-    // loopback proxy would let any local user in. Where go-plugin listens on loopback TCP
-    // (Windows), mutual TLS with the certificates of this handshake keeps others out.
+    // Dial the provider's own socket, as OpenTofu does, over mutual TLS with the certificates
+    // of this handshake: the socket's directory may be reachable by other users, and on
+    // Windows go-plugin listens on loopback TCP. A provider offering no TLS is refused.
     let tls = match (auto_mtls(), &handshake.server_cert) {
         (true, Some(cert)) => Some(tls_connector(cert)?),
         (true, None) => bail!(
@@ -181,15 +194,24 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
     Ok((protocol_version, channel))
 }
 
-/// Whether providers are reached over go-plugin's AutoMTLS: on Windows, where they listen on
-/// loopback TCP; debug builds also with `OXID_TEST_AUTOMTLS` (go-plugin then uses TLS on the
-/// unix socket too), so the TLS path is tested on every platform.
+/// The longest provider output line read at once: a longer one is read in pieces.
+const MAX_LINE: u64 = 64 << 10;
+
+/// Append the next line of `reader` (up to [`MAX_LINE`] bytes, the newline included) to `buf`:
+/// the bytes read, 0 at the end.
+pub(crate) async fn read_line_capped(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    reader.take(MAX_LINE).read_until(b'\n', buf).await
+}
+
+/// Whether providers are reached over go-plugin's AutoMTLS: always, as OpenTofu does. Without
+/// it anyone who can reach the socket (a loose umask, a shared temp dir on Linux) or the
+/// loopback port (Windows) could drive a provider holding this user's cloud credentials.
 fn auto_mtls() -> bool {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("OXID_TEST_AUTOMTLS").is_some() {
-        return true;
-    }
-    cfg!(windows)
+    true
 }
 
 /// This run's client certificate for AutoMTLS, as go-plugin makes it: ECDSA P-256,

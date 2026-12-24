@@ -227,7 +227,7 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
         .is_some_and(|c| c == "BlobNotFound");
     let state = match resp.status().as_u16() {
         200 => Some(
-            resp.text()
+            crate::provider::registry::read_text_capped(resp, crate::provider::registry::MAX_LARGE)
                 .await
                 .context("backend \"azurerm\": reading the state")?,
         ),
@@ -266,7 +266,9 @@ pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
         if !resp.status().is_success() {
             return Err(failed("listing the blobs", &resp));
         }
-        let xml = resp.text().await?;
+        let xml =
+            crate::provider::registry::read_text_capped(resp, crate::provider::registry::MAX_JSON)
+                .await?;
         // `<Name Encoded="true">` holds a percent-encoded name (one XML cannot carry).
         for (tag, rest) in xml.split("<Name").skip(1).filter_map(|s| s.split_once('>')) {
             let Some((name, _)) = rest.split_once("</Name>") else {

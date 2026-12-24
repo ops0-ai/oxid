@@ -53,7 +53,7 @@ pub fn open_append(path: &Path) -> io::Result<File> {
             FILE_GENERIC_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS,
         };
         // Append only, as std's `append(true)`; the DACL applies only if this creates it.
-        windows::create(path, FILE_GENERIC_WRITE & !FILE_WRITE_DATA, OPEN_ALWAYS)
+        windows::create(path, FILE_GENERIC_WRITE & !FILE_WRITE_DATA, OPEN_ALWAYS, 0)
     }
     #[cfg(not(windows))]
     {
@@ -65,13 +65,99 @@ pub fn open_append(path: &Path) -> io::Result<File> {
     }
 }
 
+/// [`open_append`] for a log file, which may hold secrets. A character device or a FIFO
+/// (`/dev/stderr`, a pipe; through a symbolic link too) is used as it is. Otherwise a symbolic
+/// link (not followed), what is not a regular file, and another user's file are refused; the
+/// user's own file that others may read or write is made 0600 first, with a note.
+// shortcut: on Windows only the link is refused, not a file whose DACL lets others read it;
+// reading the DACL's entries is the upgrade.
+pub fn open_log(path: &Path) -> io::Result<File> {
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} {why}", path.display()),
+        )
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS,
+        };
+        const REPARSE_POINT: u32 = 0x400;
+        let access = FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
+        let file = windows::create(path, access, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err(refuse(
+                "is a symbolic link or junction: give the file itself",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(refuse("is not a regular file"));
+        }
+        Ok(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        let stream =
+            |m: &std::fs::Metadata| m.file_type().is_char_device() || m.file_type().is_fifo();
+        let open = |follow: bool| {
+            let mut opts = OpenOptions::new();
+            opts.append(true).create(true).mode(0o600);
+            if !follow {
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            opts.open(path)
+        };
+        let file = match open(false) {
+            // `/dev/stderr` is a link (to `/proc/self/fd/2` on Linux): a link to a device or
+            // a FIFO is followed, the device checked again once open.
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                match std::fs::metadata(path).is_ok_and(|m| stream(&m)) {
+                    true => open(true)?,
+                    false => return Err(refuse("is a symbolic link: give the file itself")),
+                }
+            }
+            other => other?,
+        };
+        let meta = file.metadata()?;
+        if stream(&meta) {
+            return Ok(file);
+        }
+        if !meta.is_file() {
+            return Err(refuse("is not a regular file"));
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(refuse("belongs to another user"));
+        }
+        if meta.mode() & 0o077 != 0 {
+            // fchmod of the open descriptor: the file checked is the file changed.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            eprintln!(
+                "Note: {} was readable by other users (mode {:o}); it is now 0600",
+                path.display(),
+                meta.mode() & 0o777
+            );
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = refuse;
+        open_append(path)
+    }
+}
+
 /// Create the new file `path` for writing, owner-only (0600 on Unix); fails if it exists.
 pub fn create_new(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::GENERIC_WRITE;
         use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
-        windows::create(path, GENERIC_WRITE, CREATE_NEW)
+        windows::create(path, GENERIC_WRITE, CREATE_NEW, 0)
     }
     #[cfg(not(windows))]
     {
@@ -167,9 +253,14 @@ mod windows {
         }
     }
 
-    /// Open `path` with `access` and `disposition`, a new file getting the owner-only DACL
-    /// as it is created (no moment where it has the inherited one).
-    pub fn create(path: &Path, access: u32, disposition: u32) -> io::Result<std::fs::File> {
+    /// Open `path` with `access`, `disposition` and `flags` (`FILE_FLAG_*`), a new file
+    /// getting the owner-only DACL as it is created (no moment where it has the inherited one).
+    pub fn create(
+        path: &Path,
+        access: u32,
+        disposition: u32,
+        flags: u32,
+    ) -> io::Result<std::fs::File> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -186,7 +277,7 @@ mod windows {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 sa,
                 disposition,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | flags,
                 std::ptr::null_mut(),
             )
         })?;

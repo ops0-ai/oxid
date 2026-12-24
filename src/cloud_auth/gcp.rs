@@ -187,7 +187,10 @@ async fn token_response(req: reqwest::RequestBuilder, what: &str) -> Result<Stri
         .await
         .with_context(|| format!("Google token request ({what}) failed"))?;
     let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or_default();
+    let body =
+        crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
+            .await
+            .unwrap_or_default();
     if !status.is_success() {
         // The error code and description only: never the request.
         let why = body.get("error_description").or(body.get("error"));
@@ -237,7 +240,10 @@ async fn impersonate(
         .await
         .with_context(|| format!("impersonating {sa} failed"))?;
     let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or_default();
+    let body =
+        crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
+            .await
+            .unwrap_or_default();
     if !status.is_success() {
         let why = body.pointer("/error/message").unwrap_or(&Value::Null);
         bail!("Google refused impersonating {sa} ({status}): {why}");

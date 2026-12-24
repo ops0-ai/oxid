@@ -414,7 +414,8 @@ fn coded_diagnostic_with(
 
 /// An error as a diagnostic (see [`split_error`]), with its code.
 pub fn error(e: &anyhow::Error) {
-    let (summary, detail) = split_error(&format!("{e:#}"));
+    let text = crate::executor::eval::mask_run_secrets(&format!("{e:#}"));
+    let (summary, detail) = split_error(&text);
     let error = crate::cli_json::ErrorObject::from_error(e);
     let details = error.details.as_ref();
     let next = Some(error.next);

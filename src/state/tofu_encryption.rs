@@ -340,7 +340,8 @@ pub fn decrypt(
     target: Target,
     vars: VarLookup,
 ) -> Result<String> {
-    let envelope: Envelope = serde_json::from_str(json).context("invalid encrypted state")?;
+    let envelope: Envelope = serde_json::from_str(json)
+        .map_err(|e| crate::state::models::json_error("invalid encrypted state", &e))?;
     if envelope.encryption_version != VERSION {
         bail!(
             "invalid encrypted payload version: {} != {VERSION}",
@@ -940,7 +941,10 @@ impl Kp {
             resp = send(to).await.map_err(unreachable)?;
         }
         let status = resp.status();
-        let json: serde_json::Value = resp.json().await.unwrap_or_default();
+        let json =
+            crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
+                .await
+                .unwrap_or_default();
         if !status.is_success() {
             let errors = json["errors"].as_array().map(|e| {
                 e.iter()
@@ -1023,7 +1027,8 @@ async fn external(
     let write = async move {
         let _ = stdin.write_all(&data).await;
     };
-    let run = async { tokio::join!(write, child.wait_with_output()).1 };
+    let cap = crate::provider::registry::MAX_TOKEN;
+    let run = async { tokio::join!(write, crate::cloud_auth::output_capped(child, cap)).1 };
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), run)
         .await
         .map_err(|_| anyhow!("the external command did not finish within a minute"))??;

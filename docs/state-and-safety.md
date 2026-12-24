@@ -89,7 +89,12 @@ configuration from an untrusted source, or one an agent wrote, before it is appl
   `TF_APPEND_USER_AGENT` tagged), plus its own `environment`. From 0.11, neither providers nor
   provisioners receive oxid's own secrets: every `OXID_STATE_*` variable (passphrases, the
   encryption block, 0.10's `OXID_STATE_ENCRYPTION_KEY`), `TF_ENCRYPTION`, `OXID_DATABASE_URL`,
-  `OXID_QUERY_DATABASE_URL` and every `OXID_*PASSWORD*`. `PG*` variables and your cloud
+  `OXID_QUERY_DATABASE_URL` and every `OXID_*PASSWORD*`. From 0.11.2 neither do the state
+  backends' own credentials (`PG_CONN_STR`, `TF_HTTP_PASSWORD`, `TF_HTTP_USERNAME`,
+  `ARM_ACCESS_KEY`, `ARM_SAS_TOKEN`, `GOOGLE_BACKEND_CREDENTIALS`), nor `BAO_TOKEN` when an
+  `openbao` key provider is configured; the Azure CLI oxid runs gets the same environment.
+  What providers share with the backends cannot be removed (`AWS_*`, `ARM_CLIENT_SECRET`,
+  `GOOGLE_CREDENTIALS`, `TF_TOKEN_*`). `PG*` variables and your cloud
   credentials are passed on (the `postgresql` provider reads `PG*`: give oxid its login in
   `OXID_DATABASE_URL`, not in `PG*`). A provisioner that runs a nested `oxid` names what it needs
   in its own `environment` (`OXID_DATABASE_URL = var.db_url`), so it is explicit in the

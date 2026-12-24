@@ -40,7 +40,8 @@ const KID_CONTEXT_KEY: &str = "oxid_kid";
 /// A key provider, as the configuration names it.
 #[derive(Clone)]
 pub enum Provider {
-    Passphrase(String),
+    /// Wiped when dropped, as each clone is.
+    Passphrase(zeroize::Zeroizing<String>),
     AwsKms {
         key_id: String,
         region: Option<String>,
@@ -219,7 +220,7 @@ fn resolve_with(old: bool, placeholders: bool) -> Result<Option<KeyConfig>> {
             );
         }
         Ok(KeyConfig {
-            provider: Provider::Passphrase(p),
+            provider: Provider::Passphrase(p.into()),
             mode,
             enforced: false,
         })
@@ -274,7 +275,8 @@ fn resolve_with(old: bool, placeholders: bool) -> Result<Option<KeyConfig>> {
 type Vars = Box<dyn Fn(&str) -> Result<Option<String>>>;
 
 /// The `TF_VAR_<name>` of every variable a key provider of the encryption configuration reads
-/// (`passphrase = var.pass`): secrets that no child process receives (`provenance::child_env`).
+/// (`passphrase = var.pass`), and `BAO_TOKEN` with an `openbao` key provider: secrets that no
+/// child process receives (`provenance::child_env`). A key provider reads no `local`.
 pub fn key_variable_envs() -> Vec<String> {
     static ONCE: OnceLock<Vec<String>> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -285,9 +287,8 @@ pub fn key_variable_envs() -> Vec<String> {
                 blocks.push(c);
             }
         }
-        let mut out: Vec<String> = blocks
-            .iter()
-            .flat_map(|c| c.key_providers.iter())
+        let providers = || blocks.iter().flat_map(|c| c.key_providers.iter());
+        let mut out: Vec<String> = providers()
             .flat_map(|kp| kp.config.values())
             .filter_map(|e| match e {
                 Expression::Reference(p) if p.len() == 2 && p[0] == "var" => {
@@ -296,6 +297,10 @@ pub fn key_variable_envs() -> Vec<String> {
                 _ => None,
             })
             .collect();
+        // An `openbao` key provider without `token` reads BAO_TOKEN.
+        if providers().any(|kp| kp.kind == "openbao") {
+            out.push("BAO_TOKEN".to_string());
+        }
         out.sort();
         out.dedup();
         out
@@ -414,7 +419,7 @@ fn from_block(
     };
     let provider = match kp_kind.as_str() {
         "pbkdf2" => {
-            Provider::Passphrase(super::tofu_encryption::key_provider_passphrase(kp, vars)?)
+            Provider::Passphrase(super::tofu_encryption::key_provider_passphrase(kp, vars)?.into())
         }
         "aws_kms" => Provider::AwsKms {
             key_id: literal("kms_key_id")?.with_context(|| {
@@ -568,7 +573,7 @@ pub async fn wrap(p: &Provider, ws: &str, kid: &str, dek: &Dek) -> Result<(Vec<u
 /// The DEK of `row`, unwrapped by `p`. A wrong passphrase is `encryption_key_invalid`; a KMS
 /// that refuses is `encryption_key_missing` with the cloud's reason.
 pub async fn unwrap(p: &Provider, row: &KeyRow) -> Result<Dek> {
-    let dek = match p {
+    let dek = zeroize::Zeroizing::new(match p {
         Provider::Passphrase(pass) => {
             use aes_gcm::aead::{Aead, KeyInit, Payload};
             let meta: serde_json::Value =
@@ -645,7 +650,7 @@ pub async fn unwrap(p: &Provider, row: &KeyRow) -> Result<Dek> {
                 )
             })?
         }
-    };
+    });
     let dek: [u8; 32] = dek
         .as_slice()
         .try_into()
@@ -681,7 +686,19 @@ async fn aws_client(p: &Provider) -> Result<aws_sdk_kms::Client> {
     if let Some(profile) = profile {
         loader = loader.profile_name(profile);
     }
-    Ok(aws_sdk_kms::Client::new(&loader.load().await))
+    // As GCP KMS: a stalled endpoint fails the call instead of hanging the run.
+    let bound = match crate::executor::test_fault("short-timeout", "kms") {
+        true => std::time::Duration::from_secs(2),
+        false => std::time::Duration::from_secs(30),
+    };
+    let timeouts = aws_config::timeout::TimeoutConfig::builder()
+        .connect_timeout(std::time::Duration::from_secs(10).min(bound))
+        .operation_attempt_timeout(bound)
+        .operation_timeout(bound * 2)
+        .build();
+    Ok(aws_sdk_kms::Client::new(
+        &loader.timeout_config(timeouts).load().await,
+    ))
 }
 
 #[cfg(feature = "aws")]
@@ -867,7 +884,10 @@ pub(crate) async fn gcp_call(
         .await
         .map_err(|e| kms_refused(&provider, format!("{e}")))?;
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await.unwrap_or_default();
+    let json =
+        crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
+            .await
+            .unwrap_or_default();
     if !status.is_success() {
         let msg = json["error"]["message"].as_str().unwrap_or("").to_string();
         return Err(kms_refused(&provider, format!("HTTP {status}: {msg}")));

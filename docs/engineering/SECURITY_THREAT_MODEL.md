@@ -164,7 +164,7 @@ Result: **0 critical, 4 high, 8 medium, 10 low.**
 - **PostgreSQL `oxid query`.** It runs in a `READ ONLY` transaction with a bound `statement_timeout`. A detached connection means session state never returns to the pool. A login equal to the owner is refused. A role switch is detected and the results are discarded (`postgres.rs:1560-1662`).
 - **SQL identifiers.** Schema and role names are checked as identifiers (`postgres.rs:74-81,87-92,150`). The role password is quoted by the server with `format('%L')` and never echoed (`:164-204`). Connection errors pass through `redact_url` (`state/error.rs:44-56`).
 - **Workspace names.** `check_workspace_name` validates both `.workspace` and `OXID_WORKSPACE`. Workspace names are DB keys, never path components (`main.rs:669-701`).
-- **Provider transport.** The provider's own unix socket is dialed directly, with no loopback TCP proxy (`protocol.rs:316-341`). stdin is null, the handshake has a 30-second timeout, and child processes are killed on drop and on Ctrl-C (`protocol.rs:30-50,212-300`).
+- **Provider transport.** The provider's own unix socket (loopback TCP on Windows) is dialed directly, with no proxy, over go-plugin's mutual TLS on every platform since 0.11.2 (`transport.rs`). stdin is null, the handshake has a 60-second timeout, and child processes are killed on drop and on Ctrl-C (`protocol.rs:30-50,212-300`).
 - **Fault injection.** `OXID_TEST_FAULT` is compiled only under `debug_assertions` (`executor/mod.rs:12-24`).
 - **PostgreSQL display host.** Credentials are stripped before the URL is printed (`main.rs:615-625`).
 

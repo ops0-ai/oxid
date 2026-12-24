@@ -88,7 +88,7 @@ async fn api_get(client: &reqwest::Client, url: &str, token: &str) -> Result<Opt
     let status = resp.status();
     match status.as_u16() {
         200 => Ok(Some(
-            resp.json()
+            crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_JSON)
                 .await
                 .with_context(|| format!("GET {url}: not JSON"))?,
         )),
@@ -197,10 +197,10 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
     if !status.is_success() {
         bail!("downloading the HCP state version returned {status}");
     }
-    let body = resp
-        .text()
-        .await
-        .context("reading the HCP state version failed")?;
+    let body =
+        crate::provider::registry::read_text_capped(resp, crate::provider::registry::MAX_LARGE)
+            .await
+            .context("reading the HCP state version failed")?;
     Ok(Read {
         state: Some(body).filter(|b| !b.trim().is_empty()),
         source,

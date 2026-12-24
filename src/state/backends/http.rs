@@ -71,10 +71,12 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
     // As OpenTofu: 200 is the state, 204 and 404 (and an empty body) are none.
     let state = match status.as_u16() {
         200 => {
-            let body = resp
-                .text()
-                .await
-                .context("backend \"http\": reading the state")?;
+            let body = crate::provider::registry::read_text_capped(
+                resp,
+                crate::provider::registry::MAX_LARGE,
+            )
+            .await
+            .context("backend \"http\": reading the state")?;
             (!body.trim().is_empty()).then_some(body)
         }
         204 | 404 => None,

@@ -957,7 +957,8 @@ fn may_hold_credentials(url: &str) -> bool {
 
 /// Whether `name` is one of oxid's own secrets, which no provider or provisioner receives: every
 /// `OXID_STATE_*` (passphrases, the encryption block, 0.10's pgcrypto key), `TF_ENCRYPTION` (it
-/// can hold a passphrase), the database URLs and every `OXID_*PASSWORD*`. `PG*` stays: the
+/// can hold a passphrase), the database URLs, every `OXID_*PASSWORD*` and the state backends'
+/// own credentials ([`BACKEND_ONLY_SECRETS`]). `PG*` stays: the
 /// `postgresql` provider reads it. A provisioner that needs one names it in `environment`.
 pub fn is_oxid_secret_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -967,7 +968,18 @@ pub fn is_oxid_secret_var(name: &str) -> bool {
             "TF_ENCRYPTION" | "OXID_DATABASE_URL" | "OXID_QUERY_DATABASE_URL"
         )
         || (upper.starts_with("OXID_") && upper.contains("PASSWORD"))
+        || BACKEND_ONLY_SECRETS.contains(&upper.as_str())
 }
+
+/// Credentials only a state backend reads (`pg`, `http`, `azurerm`, `gcs`), never a provider.
+const BACKEND_ONLY_SECRETS: [&str; 6] = [
+    "PG_CONN_STR",
+    "TF_HTTP_PASSWORD",
+    "TF_HTTP_USERNAME",
+    "ARM_ACCESS_KEY",
+    "ARM_SAS_TOKEN",
+    "GOOGLE_BACKEND_CREDENTIALS",
+];
 
 /// A provider's environment changes, from the variable lookup `get`: the variables to set,
 /// and the names to remove (the collector headers, endpoints that may hold credentials, and

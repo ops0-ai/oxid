@@ -170,11 +170,24 @@ pub struct EncryptionConfig {
 }
 
 /// A labelled `key_provider` or `method` block.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EncryptionBlock {
     pub kind: String,
     pub name: String,
     pub config: HashMap<String, Expression>,
+}
+
+/// The argument names only: a `passphrase` or a key may be written literally.
+impl std::fmt::Debug for EncryptionBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut keys: Vec<&String> = self.config.keys().collect();
+        keys.sort();
+        f.debug_struct("EncryptionBlock")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("config", &keys)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `state`, `plan` or a remote state data source's block: `method`, `enforced`, `fallback`.

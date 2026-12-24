@@ -70,12 +70,12 @@ pub async fn cloud(settings: &Settings) -> Result<Cloud> {
     let req = crate::state::backends::client(false)?
         .get(url)
         .timeout(timeout(settings)?);
-    let doc: Value = send(req)
+    let doc = send(req)
         .await
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.without_url())
-        .with_context(|| format!("retrieving the Azure environment from metadata host {host}"))?
-        .json()
+        .with_context(|| format!("retrieving the Azure environment from metadata host {host}"))?;
+    let doc = crate::provider::registry::read_json_capped(doc, crate::provider::registry::MAX_JSON)
         .await
         .context("decoding the Azure metadata host's response")?;
     let field = |p: &str| doc.pointer(p).and_then(|v| v.as_str()).map(str::to_string);
@@ -281,7 +281,10 @@ async fn oidc_request_token(client: &reqwest::Client, settings: &Settings) -> Re
     if !status.is_success() {
         bail!("backend \"azurerm\": the OIDC token request returned {status}");
     }
-    let body: Value = resp.json().await.context("the OIDC token response")?;
+    let body =
+        crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
+            .await
+            .context("the OIDC token response")?;
     body.get("value")
         .and_then(|v| v.as_str())
         .map(str::to_string)
@@ -383,23 +386,53 @@ async fn cli_token(settings: &Settings, resource: &str) -> Result<String> {
         .context("`az account get-access-token` returned no accessToken")
 }
 
+/// How long an Azure CLI call may take, as the external key command.
+const AZ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `az <args>`'s JSON output.
 async fn az(args: &[&str]) -> Result<Value> {
     // Windows installs the Azure CLI as `az.cmd`, which Go's PATH lookup (PATHEXT) finds
     // and a plain `az` does not.
     let program = if cfg!(windows) { "az.cmd" } else { "az" };
-    let out = tokio::process::Command::new(program)
+    // The environment providers get: none of oxid's own secrets (`provenance::child_env`).
+    let (set, remove) = crate::provenance::child_env(|k| std::env::var(k).ok());
+    let mut cmd = tokio::process::Command::new(program);
+    for k in remove {
+        cmd.env_remove(k);
+    }
+    let child = cmd
+        .envs(set)
         .args(args)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .context(
             "backend \"azurerm\": no Azure credentials found (and the Azure CLI `az` is not on \
              PATH): set `access_key` (ARM_ACCESS_KEY), `sas_token` (ARM_SAS_TOKEN), `client_id`, \
              `client_secret` and `tenant_id`, `use_oidc`, `use_msi`, or install the Azure CLI \
              and run `az login`",
         )?;
+    // A login waiting on a browser, or a broken proxy, would otherwise hang the run.
+    let bound = match crate::executor::test_fault("short-timeout", "az") {
+        true => std::time::Duration::from_secs(2),
+        false => AZ_TIMEOUT,
+    };
+    let what = format!("`az {}`", args[..2].join(" "));
+    let out = tokio::time::timeout(
+        bound,
+        super::output_capped(child, crate::provider::registry::MAX_TOKEN),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "backend \"azurerm\": the Azure CLI ({what}) did not finish within {} s: run it \
+                 yourself to see what it waits for (an expired `az login`, a proxy)",
+            bound.as_secs()
+        )
+    })?
+    .with_context(|| format!("backend \"azurerm\": the Azure CLI ({what})"))?;
     if !out.status.success() {
         bail!(
             "backend \"azurerm\": `az {}` failed (run `az login`): {}",
@@ -455,7 +488,10 @@ pub async fn list_keys(settings: &Settings, cloud: &Cloud, account: &str) -> Res
         .map_err(|e| e.without_url())
         .context("listing the storage account's access keys")?;
     let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or_default();
+    let body =
+        crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
+            .await
+            .unwrap_or_default();
     if !status.is_success() {
         let why = body.pointer("/error/message").unwrap_or(&Value::Null);
         bail!("backend \"azurerm\": listing the access keys of {account} returned {status}: {why}");
@@ -473,7 +509,10 @@ async fn token_response(req: reqwest::RequestBuilder, what: &str) -> Result<Stri
         .map_err(|e| e.without_url())
         .with_context(|| format!("Azure token request ({what}) failed"))?;
     let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or_default();
+    let body =
+        crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
+            .await
+            .unwrap_or_default();
     if !status.is_success() {
         // The error code and description only: never the request.
         let why = body.get("error_description").or(body.get("error"));

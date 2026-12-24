@@ -1611,7 +1611,8 @@ async fn main() -> Result<()> {
     // `main` returns and which end only when the provider does (it hung there before).
     provider::transport::kill_live_providers();
     telemetry::shutdown();
-    result
+    // The error Rust prints on return, masked as every other sink is.
+    result.map_err(|e| anyhow::anyhow!(executor::eval::mask_run_secrets(&format!("{e:?}"))))
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -1850,16 +1851,13 @@ async fn open_backend_as(working_dir: &str, announce: bool) -> Result<Box<dyn St
             connection_string,
             schema,
         } => {
-            let display_host = connection_string
-                .split('@')
-                .next_back()
-                .unwrap_or("(hidden)");
+            let shown = state::error::redact_url(&connection_string);
             if announce {
                 eprintln!(
                     "  {} Using {} backend ({}, schema: {})",
                     "→".blue(),
                     "PostgreSQL".bold(),
-                    display_host.split('?').next().unwrap_or(display_host),
+                    shown.rsplit('@').next().unwrap_or("(hidden)"),
                     schema
                 );
             }
@@ -8942,8 +8940,9 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
     let bytes = std::fs::read(file).with_context(|| format!("Failed to read {file}"))?;
     let sealed = state::crypto::file_envelope(&bytes).is_some();
     let bytes = state::crypto::open_file(state::crypto::FileKind::Errored, bytes)?;
-    let data: executor::journal::ErroredFile = serde_json::from_slice(&bytes)
-        .with_context(|| format!("{file} is not an oxid errored-objects file"))?;
+    let data: executor::journal::ErroredFile = serde_json::from_slice(&bytes).map_err(|e| {
+        state::models::json_error(&format!("{file} is not an oxid errored-objects file"), &e)
+    })?;
     if data.format_version != executor::journal::ERRORED_FORMAT_VERSION {
         bail!(
             "{file} has format version {}; this oxid reads version {}",

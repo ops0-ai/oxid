@@ -62,7 +62,7 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
     let status = resp.status();
     let state = match status.as_u16() {
         200 => Some(
-            resp.text()
+            crate::provider::registry::read_text_capped(resp, crate::provider::registry::MAX_LARGE)
                 .await
                 .context("backend \"gcs\": reading the state")?,
         ),
@@ -115,14 +115,15 @@ pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
         if let Some(t) = &page {
             u.query_pairs_mut().append_pair("pageToken", t);
         }
-        let resp: serde_json::Value = client
+        let resp = client
             .get(u)
             .bearer_auth(&token)
             .send()
             .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .error_for_status()?;
+        let resp =
+            crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_JSON)
+                .await?;
         for item in resp["items"].as_array().into_iter().flatten() {
             let name = item["name"].as_str().and_then(|n| n.strip_prefix(&prefix));
             if let Some(ws) = name.and_then(|n| n.strip_suffix(".tfstate")) {

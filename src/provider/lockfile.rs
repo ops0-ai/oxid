@@ -27,6 +27,7 @@ pub struct LockFile {
 
 /// Fully qualified, lowercase provider address as Terraform writes it.
 pub fn provider_address(host: &str, namespace: &str, provider_type: &str) -> String {
+    let host = super::registry::normalize_host(host);
     format!("{}/{}/{}", host, namespace, provider_type).to_lowercase()
 }
 

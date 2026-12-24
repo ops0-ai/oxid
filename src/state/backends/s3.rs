@@ -83,13 +83,23 @@ async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<St
                 .with_context(|| format!("Failed to fetch state from s3://{bucket}/{key}"));
         }
     };
-    let body = resp
-        .body
-        .collect()
+    let cap = crate::provider::registry::MAX_LARGE;
+    let too_large = || anyhow::anyhow!("the S3 state file is larger than {} MiB", cap >> 20);
+    if resp.content_length().is_some_and(|l| l > cap as i64) {
+        return Err(too_large());
+    }
+    let (mut stream, mut body) = (resp.body, Vec::new());
+    while let Some(chunk) = stream
+        .try_next()
         .await
-        .context("Failed to read S3 response body")?;
-    let state_json = String::from_utf8(body.into_bytes().to_vec())
-        .context("S3 state file contains invalid UTF-8")?;
+        .context("Failed to read S3 response body")?
+    {
+        if body.len().saturating_add(chunk.len()) > cap {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let state_json = String::from_utf8(body).context("S3 state file contains invalid UTF-8")?;
     Ok(Some(state_json))
 }
 

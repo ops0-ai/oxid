@@ -287,15 +287,30 @@ New in 0.10.0. As in OpenTofu, with one difference:
   other value is a warning, and `TRACE` is used.
 - `TF_LOG_PATH`, read only when `TF_LOG` is set, appends those lines to that file (created
   owner-only, 0600) instead of stderr, which then shows warnings only (unless `--verbose`). A path that cannot be
-  opened is a warning; the run goes on.
+  opened is a warning; the run goes on. From 0.11.2 a symbolic link to a file and a file of another
+  user are refused this way (`--log-file` refuses them with an error); your own existing file
+  that others may read is made 0600, with a note, and then used. Devices and FIFOs
+  (`/dev/stderr`, `/dev/null`, a pipe) are used as before.
 - `TF_LOG_PROVIDER` sets the level of what providers write to stderr (their warnings and
   errors show always; their other lines are logged at debug, so `TF_LOG_PROVIDER=DEBUG` or
   `TRACE` shows them). **The difference:**
   `TF_LOG` alone does not raise it, so a CI job that sets `TF_LOG=DEBUG` for OpenTofu does not
-  start printing provider output, which oxid cannot mask. `--verbose` shows everything at debug.
+  start printing provider output. `--verbose` shows everything at debug. From 0.11.2 every line,
+  provider output included, is masked with the run's secrets (sensitive variables and stored
+  sensitive values) wherever it is written; a secret oxid was never told about is not.
 - Providers inherit all three, as before.
 
 `--log-file` is unchanged and independent of them.
+
+#### `OXID_PROVIDER_RPC_TIMEOUT`
+
+New in 0.11.2. How long oxid waits for a provider to answer a call other than
+ApplyResourceChange (which waits for the resource's `timeouts`, plus a grace period), the schema,
+functions and ephemeral resources: plan, refresh, data source reads, imports, validation,
+configuration and state upgrades. The default is 20 minutes, long enough for a provider backing
+off a throttled cloud API; a duration such as `90s` or `1h` changes it. Past it oxid sends the
+provider Stop (which also asks it to cancel its other calls in progress), and the error names
+the call, what it was for and how long oxid waited. OpenTofu sets no such limit.
 
 #### Terraform/OpenTofu Log Bridge
 

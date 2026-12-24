@@ -110,7 +110,8 @@ base64 = "0.22"
 
 # Decrypting OpenTofu-encrypted state (src/state/tofu_encryption.rs): RustCrypto, aes-gcm
 # already in Cargo.lock through pgp.
-aes-gcm = "0.10.3"
+# `zeroize`: the GHASH key is wiped when a cipher is dropped.
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
 # Wiping state data keys and key-encryption keys (src/state/crypto.rs, src/state/keys.rs);
 # already in Cargo.lock through aes-gcm.
@@ -180,6 +181,12 @@ rand = "0.8"
 # Decoding what the test collector receives (tests/telemetry_test.rs); prost 0.14 is otlp's own
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
 prost014 = { package = "prost", version = "=0.14.6" }
+
+# Arithmetic on untrusted numbers (state serials, function arguments, sizes) panics on overflow
+# in release builds too, as in the tests, instead of wrapping silently. Measured: a plan of 3000
+# resources took the same time (0.31 s either way) and a release build about as long.
+[profile.release]
+overflow-checks = true
 
 # Debug builds (the tests): the hash and cipher crates optimized. Importing OpenTofu-encrypted
 # state derives its key with PBKDF2-SHA512 at 600000 iterations, which unoptimized sha2 turns

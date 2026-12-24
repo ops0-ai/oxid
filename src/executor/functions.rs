@@ -1761,14 +1761,30 @@ pub(crate) fn read_text_file(path: &str, env: &FnEnv) -> Result<String> {
 }
 
 fn read_file(path: &str, env: &FnEnv) -> Result<Vec<u8>> {
+    use std::io::Read;
     let p = file_path(path)?;
-    let data = std::fs::read(&p).map_err(|e| match e.kind() {
+    let failed = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => anyhow!(
             "no file exists at {path}; this function works only with files that are \
              distributed as part of the configuration source code"
         ),
         _ => anyhow!("failed to read {path}: {e}"),
-    })?;
+    };
+    let file = std::fs::File::open(&p).map_err(failed)?;
+    // A device or a FIFO (`/dev/zero`) may never end; a directory fails to read, as before.
+    let meta = file.metadata().map_err(failed)?;
+    if !meta.is_file() && !meta.is_dir() {
+        bail!("failed to read {path}: not a regular file");
+    }
+    let cap = crate::provider::registry::MAX_LARGE as u64;
+    if meta.len() > cap {
+        bail!("failed to read {path}: larger than {} MiB", cap >> 20);
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(cap + 1).read_to_end(&mut data).map_err(failed)?;
+    if data.len() as u64 > cap {
+        bail!("failed to read {path}: larger than {} MiB", cap >> 20);
+    }
     if let Some(reads) = &env.reads {
         use sha2::Digest;
         let digest = hex::encode(sha2::Sha256::digest(&data));
@@ -2118,13 +2134,22 @@ fn textdecode(s: &str, enc: &str) -> Result<Json> {
     Ok(string(text))
 }
 
+/// The largest text `base64gunzip` makes: a few KiB of gzip can expand a thousandfold.
+const MAX_GUNZIP: usize = 256 << 20;
+
 fn gunzip(s: &str) -> Result<Json> {
     use std::io::Read;
     let bytes = base64_decode(s)?;
     let mut out = Vec::new();
     flate2::read::MultiGzDecoder::new(bytes.as_slice())
+        .take(MAX_GUNZIP as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| anyhow!("failed to gunzip bytestream: {e}"))?;
+    if out.len() > MAX_GUNZIP {
+        return Err(unsupported(
+            "base64gunzip: a result larger than 256 MiB is not supported",
+        ));
+    }
     Ok(string(utf8(out)?))
 }
 
@@ -2658,7 +2683,7 @@ fn yamldecode(src: &str) -> Result<Json> {
         bail!("missing start of document");
     }
     let mut anchors: BTreeMap<String, Option<Json>> = BTreeMap::new();
-    let v = yaml_value(&mut it, &mut anchors, 0)?;
+    let v = yaml_value(&mut it, &mut anchors, 0, &mut 0)?;
     match it.next() {
         Some(Event::DocumentEnd) => {}
         Some(Event::DocumentStart) => bail!("only a single document is allowed"),
@@ -2672,10 +2697,25 @@ fn yamldecode(src: &str) -> Result<Json> {
 
 type Events = std::iter::Peekable<std::vec::IntoIter<super::libyaml::Event>>;
 
+/// The most values a yamldecode result may hold, each alias counting every value it repeats:
+/// nested aliases otherwise expand a small document exponentially.
+const YAML_MAX_NODES: usize = 1_000_000;
+
+/// The values in `v`, itself included.
+fn json_nodes(v: &Json) -> usize {
+    1 + match v {
+        Json::Array(a) => a.iter().map(json_nodes).sum(),
+        Json::Object(o) => o.values().map(json_nodes).sum(),
+        _ => 0,
+    }
+}
+
+/// `nodes`: the values produced so far (see [`YAML_MAX_NODES`]).
 fn yaml_value(
     it: &mut Events,
     anchors: &mut BTreeMap<String, Option<Json>>,
     depth: usize,
+    nodes: &mut usize,
 ) -> Result<Json> {
     use super::libyaml::Event;
     if depth > 500 {
@@ -2683,6 +2723,16 @@ fn yaml_value(
             "yamldecode: nesting deeper than 500 is not supported",
         ));
     }
+    let mut count = |n: usize| match nodes.checked_add(n).filter(|t| *t <= YAML_MAX_NODES) {
+        Some(t) => {
+            *nodes = t;
+            Ok(())
+        }
+        None => Err(unsupported(
+            "yamldecode: a document holding more than 1000000 values (aliases repeat theirs) \
+             is not supported",
+        )),
+    };
     let begin = |anchors: &mut BTreeMap<String, Option<Json>>, a: &str| {
         if !a.is_empty() {
             anchors.insert(a.to_string(), None);
@@ -2700,6 +2750,7 @@ fn yaml_value(
             value,
             style,
         }) => {
+            count(1)?;
             begin(anchors, &anchor);
             // The merge key as a value is the string "<<".
             let v = yaml_scalar(&tag, &value, style)?.unwrap_or_else(|| string("<<"));
@@ -2707,7 +2758,7 @@ fn yaml_value(
             Ok(v)
         }
         Some(Event::Alias(name)) => match anchors.get(&name) {
-            Some(Some(v)) => Ok(v.clone()),
+            Some(Some(v)) => count(json_nodes(v)).map(|_| v.clone()),
             Some(None) => bail!("cannot refer to anchor {name:?} from inside its own definition"),
             None => bail!("reference to undefined anchor {name:?}"),
         },
@@ -2715,6 +2766,7 @@ fn yaml_value(
             if !tag.is_empty() && tag != format!("{YAML_TAG}map") {
                 bail!("can't interpret mapping as {tag}");
             }
+            count(1)?;
             begin(anchors, &anchor);
             let mut m = serde_json::Map::new();
             loop {
@@ -2731,7 +2783,7 @@ fn yaml_value(
                         }
                         let key = match yaml_scalar(&tag, &value, style)? {
                             None => {
-                                match yaml_value(it, anchors, depth + 1)? {
+                                match yaml_value(it, anchors, depth + 1, nodes)? {
                                     Json::Object(o) => m.extend(o),
                                     other => {
                                         bail!("cannot merge {} into mapping", type_name(&other))
@@ -2745,7 +2797,7 @@ fn yaml_value(
                             Some(Json::Bool(b)) => b.to_string(),
                             Some(_) => bail!("only strings are allowed as mapping keys"),
                         };
-                        let v = yaml_value(it, anchors, depth + 1)?;
+                        let v = yaml_value(it, anchors, depth + 1, nodes)?;
                         m.insert(key, v);
                     }
                     _ => bail!("only strings are allowed as mapping keys"),
@@ -2759,13 +2811,14 @@ fn yaml_value(
             if !tag.is_empty() && tag != format!("{YAML_TAG}seq") {
                 bail!("can't interpret sequence as {tag}");
             }
+            count(1)?;
             begin(anchors, &anchor);
             let mut items = Vec::new();
             while it.peek() != Some(&Event::SequenceEnd) {
                 if it.peek().is_none() {
                     bail!("expecting value but found end of stream");
                 }
-                items.push(yaml_value(it, anchors, depth + 1)?);
+                items.push(yaml_value(it, anchors, depth + 1, nodes)?);
             }
             it.next();
             let v = Json::Array(items);

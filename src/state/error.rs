@@ -84,12 +84,18 @@ impl Refused {
 pub struct CommitUnknown;
 
 /// Hide credentials and query parameters in a database URL before printing it:
-/// `postgres://user:pass@host/db?password=x` -> `postgres://user:***@host/db`.
+/// `postgres://user:pass@host/db?password=x` -> `postgres://user:***@host/db`. Text that is not
+/// a URL (the keyword form `host=... password=...`) is not shown at all.
 pub fn redact_url(url: &str) -> String {
-    let url = url.split('?').next().unwrap_or("");
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://").filter(|(s, _)| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    }) else {
+        return "(a connection string that is not a postgres:// URL, not shown)".to_string();
     };
+    let rest = rest.split('?').next().unwrap_or("");
     match rest.rsplit_once('@') {
         Some((userinfo, host)) => {
             let user = userinfo.split(':').next().unwrap_or("");

@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use tokio::io::AsyncBufReadExt;
 use tokio::process::Child;
 use tonic::transport::Channel;
 use tracing::{debug, error, info, warn};
@@ -17,10 +16,11 @@ pub struct ProviderConnection {
     pub protocol_version: ProtocolVersion,
     v5_client: Option<V5Client<Channel>>,
     v6_client: Option<V6Client<Channel>>,
-    child: Child,
-    pid: Option<u32>,
+    /// Behind locks: [`Self::stop`] takes `&self`, as RPCs in flight share the connection.
+    child: tokio::sync::Mutex<Child>,
+    pid: std::sync::Mutex<Option<u32>>,
     /// Kills the provider if oxid dies (see `transport::spawn_watchdog`).
-    watchdog: Option<Child>,
+    watchdog: tokio::sync::Mutex<Option<Child>>,
     /// Sends Stop on the first interrupt (see `state::lock::interrupted`).
     on_interrupt: tokio::task::JoinHandle<()>,
     schema: Option<std::sync::Arc<ProviderSchema>>,
@@ -70,7 +70,7 @@ const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 impl Drop for ProviderConnection {
     fn drop(&mut self) {
         self.on_interrupt.abort();
-        if let Some(pid) = self.pid {
+        if let Some(pid) = *self.pid.get_mut().unwrap_or_else(|p| p.into_inner()) {
             super::transport::untrack_child(pid);
         }
     }
@@ -381,10 +381,12 @@ pub fn hclog_level(line: &str) -> Option<&str> {
 /// escaped; formatted only when shown, so debug lines cost nothing unless logged.
 struct Escaped<'a>(&'a str);
 
+/// Masked with the run's secrets when shown (a provider logging request bodies at DEBUG), only
+/// then: most lines are never shown.
 impl std::fmt::Display for Escaped<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use std::fmt::Write;
-        for c in self.0.chars() {
+        for c in crate::executor::eval::mask_run_secrets(self.0).chars() {
             match c.is_control() {
                 true => write!(f, "{}", c.escape_debug())?,
                 false => f.write_char(c)?,
@@ -464,7 +466,139 @@ fn apply_timed_out(type_name: &str, deadline: std::time::Duration) -> anyhow::Er
     )
 }
 
+/// How long oxid waits for a provider RPC other than ApplyResourceChange (which has
+/// [`apply_deadline`]), GetProviderSchema, functions and ephemeral resources: long, as OpenTofu
+/// sets no client deadline and a provider's SDK may back off for minutes on a throttled API;
+/// only a provider that never answers is cut off. `OXID_PROVIDER_RPC_TIMEOUT` (`90s`, `1h`)
+/// overrides it.
+const RPC_DEFAULT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+fn rpc_deadline() -> Result<std::time::Duration> {
+    match std::env::var("OXID_PROVIDER_RPC_TIMEOUT") {
+        Ok(v) if !v.trim().is_empty() => crate::state::lock::parse_duration(v.trim())
+            .ok()
+            .filter(|d| !d.is_zero())
+            .with_context(|| {
+                format!(
+                    "OXID_PROVIDER_RPC_TIMEOUT={v:?} is not a duration (for example 90s, 20m, 1h)"
+                )
+            }),
+        _ => Ok(RPC_DEFAULT_DEADLINE),
+    }
+}
+
+/// Read a provider's stderr to its end, logging each line (see the comments): a provider
+/// whose pipe fills blocks. Public for the tests.
+#[doc(hidden)]
+pub async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin) {
+    let mut reader = tokio::io::BufReader::new(stderr);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        // A line past the cap is handled in pieces; bytes that are not UTF-8 are
+        // replaced, never the end of the drain (the pipe would fill and block it).
+        match super::transport::read_line_capped(&mut reader, &mut bytes).await {
+            Ok(0) => break, // EOF
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&bytes);
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    // Provider stderr is JSON-structured logs (go-hclog format).
+                    // Only surface warn/error/fatal at warn level; everything else
+                    // goes to debug to avoid flooding the terminal.
+                    // Most lines are debug/trace: settle those from the level alone
+                    // (a full parse of each was about half of plan CPU).
+                    let quiet = hclog_level(trimmed)
+                        .is_some_and(|l| !matches!(l, "warn" | "error" | "fatal"));
+                    let parsed = match quiet {
+                        true => None,
+                        false => serde_json::from_str::<serde_json::Value>(trimmed).ok(),
+                    };
+                    let level = parsed
+                        .as_ref()
+                        .and_then(|p| p.get("@level"))
+                        .and_then(|l| l.as_str());
+                    // A function logs its error, which the call reports (or
+                    // `try` catches).
+                    let function_error = parsed.as_ref().is_some_and(|p| {
+                        p.get("tf_rpc").and_then(|m| m.as_str()) == Some("CallFunction")
+                    });
+                    let is_important = if quiet || function_error {
+                        false
+                    } else if parsed.is_some() {
+                        matches!(level, Some("warn" | "error" | "fatal"))
+                    } else {
+                        // Non-JSON output — only show lines that look like actual
+                        // errors (panic, fatal, stack traces). Provider startup
+                        // messages and debug/trace/info lines are suppressed.
+                        let upper = trimmed.to_uppercase();
+                        upper.contains("PANIC")
+                            || upper.contains("FATAL")
+                            || upper.starts_with("GOROUTINE ")
+                            || upper.starts_with("[ERROR]")
+                            || upper.starts_with("[WARN]")
+                    };
+                    if is_important {
+                        // As oxid's own log lines read: not raw JSON, and escaped.
+                        let text = parsed.as_ref().and_then(hclog_text);
+                        let text = text.unwrap_or_else(|| escape_controls(trimmed));
+                        let text = crate::executor::eval::mask_run_secrets(&text);
+                        match level {
+                            Some("error" | "fatal") => {
+                                error!(target: "provider_stderr", "{}", text)
+                            }
+                            _ => warn!(target: "provider_stderr", "{}", text),
+                        }
+                    } else {
+                        debug!(target: "provider_stderr", "{}", Escaped(trimmed));
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 impl ProviderConnection {
+    /// `call`, the RPC `rpc` for `target`, bounded by [`rpc_deadline`]. A provider that does
+    /// not answer in time is sent Stop, and the error says which RPC and how long oxid waited.
+    /// Debug builds: the fault `hang-rpc:<rpc>` makes the answer never arrive, and
+    /// `slow-rpc:<rpc>` makes it arrive 35 seconds late (past the 30 s of 0.11.1).
+    async fn bounded<T>(
+        &self,
+        rpc: &str,
+        target: &str,
+        call: impl std::future::Future<Output = T>,
+    ) -> Result<T> {
+        let deadline = rpc_deadline()?;
+        let started = std::time::Instant::now();
+        let call = async {
+            let answer = call.await;
+            if crate::executor::test_fault("hang-rpc", rpc) {
+                std::future::pending::<()>().await;
+            }
+            if crate::executor::test_fault("slow-rpc", rpc) {
+                tokio::time::sleep(std::time::Duration::from_secs(35)).await;
+            }
+            answer
+        };
+        match tokio::time::timeout(deadline, call).await {
+            Ok(answer) => Ok(answer),
+            Err(_) => {
+                let (v5, v6) = (self.v5_client.clone(), self.v6_client.clone());
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(STOP_TIMEOUT, send_stop(v5, v6)).await;
+                });
+                bail!(
+                    "{rpc} for {target}: the provider did not answer within {}s, so oxid sent it \
+                     Stop. A slow cloud API can take longer: set OXID_PROVIDER_RPC_TIMEOUT (for \
+                     example 1h) to wait longer",
+                    started.elapsed().as_secs()
+                )
+            }
+        }
+    }
+
     /// Start a provider binary and establish a gRPC connection.
     pub async fn start(binary_path: &Path) -> Result<Self> {
         let super::transport::Spawned {
@@ -478,71 +612,7 @@ impl ProviderConnection {
             .stderr
             .take()
             .context("Failed to capture provider stderr")?;
-        tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break, // EOF
-                    Ok(_) => {
-                        let trimmed = line.trim_end();
-                        if !trimmed.is_empty() {
-                            // Provider stderr is JSON-structured logs (go-hclog format).
-                            // Only surface warn/error/fatal at warn level; everything else
-                            // goes to debug to avoid flooding the terminal.
-                            // Most lines are debug/trace: settle those from the level alone
-                            // (a full parse of each was about half of plan CPU).
-                            let quiet = hclog_level(trimmed)
-                                .is_some_and(|l| !matches!(l, "warn" | "error" | "fatal"));
-                            let parsed = match quiet {
-                                true => None,
-                                false => serde_json::from_str::<serde_json::Value>(trimmed).ok(),
-                            };
-                            let level = parsed
-                                .as_ref()
-                                .and_then(|p| p.get("@level"))
-                                .and_then(|l| l.as_str());
-                            // A function logs its error, which the call reports (or
-                            // `try` catches).
-                            let function_error = parsed.as_ref().is_some_and(|p| {
-                                p.get("tf_rpc").and_then(|m| m.as_str()) == Some("CallFunction")
-                            });
-                            let is_important = if quiet || function_error {
-                                false
-                            } else if parsed.is_some() {
-                                matches!(level, Some("warn" | "error" | "fatal"))
-                            } else {
-                                // Non-JSON output — only show lines that look like actual
-                                // errors (panic, fatal, stack traces). Provider startup
-                                // messages and debug/trace/info lines are suppressed.
-                                let upper = trimmed.to_uppercase();
-                                upper.contains("PANIC")
-                                    || upper.contains("FATAL")
-                                    || upper.starts_with("GOROUTINE ")
-                                    || upper.starts_with("[ERROR]")
-                                    || upper.starts_with("[WARN]")
-                            };
-                            if is_important {
-                                // As oxid's own log lines read: not raw JSON, and escaped.
-                                let text = parsed.as_ref().and_then(hclog_text);
-                                let text = text.unwrap_or_else(|| escape_controls(trimmed));
-                                let text = crate::executor::eval::mask_run_secrets(&text);
-                                match level {
-                                    Some("error" | "fatal") => {
-                                        error!(target: "provider_stderr", "{}", text)
-                                    }
-                                    _ => warn!(target: "provider_stderr", "{}", text),
-                                }
-                            } else {
-                                debug!(target: "provider_stderr", "{}", Escaped(trimmed));
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        tokio::spawn(drain_stderr(stderr));
 
         let (protocol_version, channel) = super::transport::connect(&mut child).await?;
 
@@ -583,9 +653,9 @@ impl ProviderConnection {
             protocol_version,
             v5_client,
             v6_client,
-            child,
-            pid,
-            watchdog,
+            child: tokio::sync::Mutex::new(child),
+            pid: std::sync::Mutex::new(pid),
+            watchdog: tokio::sync::Mutex::new(watchdog),
             on_interrupt,
             schema: None,
         })
@@ -634,7 +704,6 @@ impl ProviderConnection {
         config: &serde_json::Value,
     ) -> Result<()> {
         info!("Sending Configure RPC...");
-        let timeout_dur = std::time::Duration::from_secs(30);
         let provider_type = self.schema()?.provider_type()?;
         let config_msgpack = to_msgpack(config, &provider_type, "configuration")
             .context("provider configuration")?;
@@ -642,7 +711,7 @@ impl ProviderConnection {
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
-                let client = self.v5_client.as_mut().context("No v5 client")?;
+                let mut client = self.v5_client.clone().context("No v5 client")?;
                 let request = super::tfplugin5::configure::Request {
                     terraform_version: terraform_version.to_string(),
                     config: Some(super::tfplugin5::DynamicValue {
@@ -651,9 +720,9 @@ impl ProviderConnection {
                     }),
                     client_capabilities: Some(capabilities_v5()),
                 };
-                let response = tokio::time::timeout(timeout_dur, client.configure(request))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Configure RPC timed out after 30s"))?
+                let response = self
+                    .bounded("Configure", "provider", client.configure(request))
+                    .await?
                     .context("Configure RPC failed")?;
                 let mut diagnostics = response.into_inner().diagnostics;
                 if let Some(detail) = echoed.clone() {
@@ -667,7 +736,7 @@ impl ProviderConnection {
                 check_diagnostics_v5(&diagnostics)?;
             }
             ProtocolVersion::V6 => {
-                let client = self.v6_client.as_mut().context("No v6 client")?;
+                let mut client = self.v6_client.clone().context("No v6 client")?;
                 let request = super::tfplugin6::configure_provider::Request {
                     terraform_version: terraform_version.to_string(),
                     config: Some(super::tfplugin6::DynamicValue {
@@ -676,11 +745,14 @@ impl ProviderConnection {
                     }),
                     client_capabilities: Some(capabilities_v6()),
                 };
-                let response =
-                    tokio::time::timeout(timeout_dur, client.configure_provider(request))
-                        .await
-                        .map_err(|_| anyhow::anyhow!("ConfigureProvider RPC timed out after 30s"))?
-                        .context("ConfigureProvider RPC failed")?;
+                let response = self
+                    .bounded(
+                        "ConfigureProvider",
+                        "provider",
+                        client.configure_provider(request),
+                    )
+                    .await?
+                    .context("ConfigureProvider RPC failed")?;
                 let mut diagnostics = response.into_inner().diagnostics;
                 if let Some(detail) = echoed.clone() {
                     diagnostics.push(super::tfplugin6::Diagnostic {
@@ -712,8 +784,6 @@ impl ProviderConnection {
             config.as_object().map(|m| m.keys().collect::<Vec<_>>())
         );
 
-        let timeout_dur = std::time::Duration::from_secs(30);
-
         let ty = self.schema()?.resource_type(type_name)?;
         let null_val = serde_json::Value::Null;
         let prior = to_msgpack(prior_state.unwrap_or(&null_val), &ty, "prior state")?;
@@ -738,22 +808,16 @@ impl ProviderConnection {
                     client_capabilities: Some(capabilities_v5()),
                     prior_identity: None,
                 };
-                let response =
-                    tokio::time::timeout(timeout_dur, client.plan_resource_change(request))
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "PlanResourceChange RPC timed out after 30s for {}",
-                                type_name
-                            )
-                        })?
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "PlanResourceChange RPC failed for {}: {}",
-                                type_name,
-                                e
-                            )
-                        })?;
+                let response = self
+                    .bounded(
+                        "PlanResourceChange",
+                        type_name,
+                        client.plan_resource_change(request),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        anyhow::anyhow!("PlanResourceChange RPC failed for {}: {}", type_name, e)
+                    })?;
                 let inner = response.into_inner();
                 // Log the error details for debugging
                 for d in &inner.diagnostics {
@@ -811,22 +875,16 @@ impl ProviderConnection {
                     client_capabilities: Some(capabilities_v6()),
                     prior_identity: None,
                 };
-                let response =
-                    tokio::time::timeout(timeout_dur, client.plan_resource_change(request))
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "PlanResourceChange RPC timed out after 30s for {}",
-                                type_name
-                            )
-                        })?
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "PlanResourceChange RPC failed for {}: {}",
-                                type_name,
-                                e
-                            )
-                        })?;
+                let response = self
+                    .bounded(
+                        "PlanResourceChange",
+                        type_name,
+                        client.plan_resource_change(request),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        anyhow::anyhow!("PlanResourceChange RPC failed for {}: {}", type_name, e)
+                    })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
                 let (planned_state, write_only) = self.normalize_state(
@@ -1015,7 +1073,6 @@ impl ProviderConnection {
         current_state: &serde_json::Value,
         private: &[u8],
     ) -> Result<ReadResult> {
-        let timeout_dur = std::time::Duration::from_secs(30);
         let ty = self.schema()?.resource_type(type_name)?;
         let current = to_msgpack(current_state, &ty, "current state")?;
 
@@ -1030,11 +1087,9 @@ impl ProviderConnection {
                     client_capabilities: Some(capabilities_v5()),
                     current_identity: None,
                 };
-                let response = tokio::time::timeout(timeout_dur, client.read_resource(request))
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("ReadResource RPC timed out after 30s for {}", type_name)
-                    })?
+                let response = self
+                    .bounded("ReadResource", type_name, client.read_resource(request))
+                    .await?
                     .map_err(|e| {
                         anyhow::anyhow!("ReadResource RPC failed for {}: {}", type_name, e)
                     })?;
@@ -1062,11 +1117,9 @@ impl ProviderConnection {
                     client_capabilities: Some(capabilities_v6()),
                     current_identity: None,
                 };
-                let response = tokio::time::timeout(timeout_dur, client.read_resource(request))
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("ReadResource RPC timed out after 30s for {}", type_name)
-                    })?
+                let response = self
+                    .bounded("ReadResource", type_name, client.read_resource(request))
+                    .await?
                     .map_err(|e| {
                         anyhow::anyhow!("ReadResource RPC failed for {}: {}", type_name, e)
                     })?;
@@ -1095,13 +1148,6 @@ impl ProviderConnection {
         version: i64,
         raw_json: &[u8],
     ) -> Result<serde_json::Value> {
-        let timeout_dur = std::time::Duration::from_secs(30);
-        let timed_out = || {
-            anyhow::anyhow!(
-                "UpgradeResourceState RPC timed out after 30s for {}",
-                type_name
-            )
-        };
         let failed =
             |e| anyhow::anyhow!("UpgradeResourceState RPC failed for {}: {}", type_name, e);
         let ty = self.schema()?.resource_type(type_name)?;
@@ -1119,12 +1165,15 @@ impl ProviderConnection {
                         flatmap: Default::default(),
                     }),
                 };
-                let inner =
-                    tokio::time::timeout(timeout_dur, client.upgrade_resource_state(request))
-                        .await
-                        .map_err(|_| timed_out())?
-                        .map_err(failed)?
-                        .into_inner();
+                let inner = self
+                    .bounded(
+                        "UpgradeResourceState",
+                        type_name,
+                        client.upgrade_resource_state(request),
+                    )
+                    .await?
+                    .map_err(failed)?
+                    .into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
                 inner
                     .upgraded_state
@@ -1141,12 +1190,15 @@ impl ProviderConnection {
                         flatmap: Default::default(),
                     }),
                 };
-                let inner =
-                    tokio::time::timeout(timeout_dur, client.upgrade_resource_state(request))
-                        .await
-                        .map_err(|_| timed_out())?
-                        .map_err(failed)?
-                        .into_inner();
+                let inner = self
+                    .bounded(
+                        "UpgradeResourceState",
+                        type_name,
+                        client.upgrade_resource_state(request),
+                    )
+                    .await?
+                    .map_err(failed)?
+                    .into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
                 inner
                     .upgraded_state
@@ -1175,13 +1227,6 @@ impl ProviderConnection {
         source_private: &[u8],
         target_type: &str,
     ) -> Result<(serde_json::Value, Vec<u8>)> {
-        let timeout_dur = std::time::Duration::from_secs(30);
-        let timed_out = || {
-            anyhow::anyhow!(
-                "MoveResourceState RPC timed out after 30s for {}",
-                target_type
-            )
-        };
         let failed = |e: tonic::Status| match e.code() {
             tonic::Code::Unimplemented => anyhow::anyhow!(
                 "Unable to Move Resource State: the provider of {target_type} does not support \
@@ -1205,9 +1250,13 @@ impl ProviderConnection {
                     source_private: source_private.to_vec(),
                     ..Default::default()
                 };
-                let inner = tokio::time::timeout(timeout_dur, client.move_resource_state(request))
-                    .await
-                    .map_err(|_| timed_out())?
+                let inner = self
+                    .bounded(
+                        "MoveResourceState",
+                        target_type,
+                        client.move_resource_state(request),
+                    )
+                    .await?
                     .map_err(failed)?
                     .into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
@@ -1231,9 +1280,13 @@ impl ProviderConnection {
                     source_private: source_private.to_vec(),
                     ..Default::default()
                 };
-                let inner = tokio::time::timeout(timeout_dur, client.move_resource_state(request))
-                    .await
-                    .map_err(|_| timed_out())?
+                let inner = self
+                    .bounded(
+                        "MoveResourceState",
+                        target_type,
+                        client.move_resource_state(request),
+                    )
+                    .await?
                     .map_err(failed)?
                     .into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
@@ -1269,9 +1322,16 @@ impl ProviderConnection {
                     provider_meta: Some(null_dynamic_v5()),
                     client_capabilities: Some(capabilities_v5()),
                 };
-                let response = client.read_data_source(request).await.map_err(|e| {
-                    anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
-                })?;
+                let response = self
+                    .bounded(
+                        "ReadDataSource",
+                        type_name,
+                        client.read_data_source(request),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
+                    })?;
                 let inner = response.into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
                 inner
@@ -1288,9 +1348,16 @@ impl ProviderConnection {
                     provider_meta: None,
                     client_capabilities: Some(capabilities_v6()),
                 };
-                let response = client.read_data_source(request).await.map_err(|e| {
-                    anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
-                })?;
+                let response = self
+                    .bounded(
+                        "ReadDataSource",
+                        type_name,
+                        client.read_data_source(request),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
+                    })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
                 inner
@@ -1405,9 +1472,16 @@ impl ProviderConnection {
                     client_capabilities: Some(capabilities_v5()),
                     identity: None,
                 };
-                let response = client.import_resource_state(request).await.map_err(|e| {
-                    anyhow::anyhow!("ImportResourceState RPC failed for {}: {}", type_name, e)
-                })?;
+                let response = self
+                    .bounded(
+                        "ImportResourceState",
+                        type_name,
+                        client.import_resource_state(request),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        anyhow::anyhow!("ImportResourceState RPC failed for {}: {}", type_name, e)
+                    })?;
                 let inner = response.into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
                 let mut results = Vec::new();
@@ -1435,9 +1509,16 @@ impl ProviderConnection {
                     client_capabilities: Some(capabilities_v6()),
                     identity: None,
                 };
-                let response = client.import_resource_state(request).await.map_err(|e| {
-                    anyhow::anyhow!("ImportResourceState RPC failed for {}: {}", type_name, e)
-                })?;
+                let response = self
+                    .bounded(
+                        "ImportResourceState",
+                        type_name,
+                        client.import_resource_state(request),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        anyhow::anyhow!("ImportResourceState RPC failed for {}: {}", type_name, e)
+                    })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
                 let mut results = Vec::new();
@@ -1476,9 +1557,13 @@ impl ProviderConnection {
                     config: Some(dynamic_v5(config)),
                     client_capabilities: Some(capabilities_v5()),
                 };
-                let response = client
-                    .validate_resource_type_config(request)
-                    .await
+                let response = self
+                    .bounded(
+                        "ValidateResourceTypeConfig",
+                        type_name,
+                        client.validate_resource_type_config(request),
+                    )
+                    .await?
                     .map_err(|e| {
                         anyhow::anyhow!(
                             "ValidateResourceTypeConfig RPC failed for {}: {}",
@@ -1495,9 +1580,13 @@ impl ProviderConnection {
                     config: Some(dynamic_v6(config)),
                     client_capabilities: Some(capabilities_v6()),
                 };
-                let response = client
-                    .validate_resource_config(request)
-                    .await
+                let response = self
+                    .bounded(
+                        "ValidateResourceConfig",
+                        type_name,
+                        client.validate_resource_config(request),
+                    )
+                    .await?
                     .map_err(|e| {
                         anyhow::anyhow!(
                             "ValidateResourceConfig RPC failed for {}: {}",
@@ -1512,8 +1601,9 @@ impl ProviderConnection {
     }
 
     /// Gracefully stop the provider.
-    pub async fn stop(&mut self) -> Result<()> {
-        if let Some(pid) = self.pid.take() {
+    pub async fn stop(&self) -> Result<()> {
+        let pid = self.pid.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(pid) = pid {
             super::transport::untrack_child(pid);
         }
         self.on_interrupt.abort();
@@ -1533,14 +1623,15 @@ impl ProviderConnection {
             );
         }
         // The watchdog first: once the provider is reaped its pid may be reused.
-        if let Some(mut watchdog) = self.watchdog.take() {
+        if let Some(mut watchdog) = self.watchdog.lock().await.take() {
             let _ = watchdog.kill().await;
         }
         // Its whole group (what it started too), then reap it.
-        if let Some(pid) = self.child.id() {
+        let mut child = self.child.lock().await;
+        if let Some(pid) = child.id() {
             crate::os_process::kill_group(pid);
         }
-        let _ = self.child.kill().await;
+        let _ = child.kill().await;
         Ok(())
     }
 
