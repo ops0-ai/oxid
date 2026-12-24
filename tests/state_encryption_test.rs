@@ -604,23 +604,31 @@ fn test_enable_existing_workspace_resumes_postgres() {
 fn key_change_keeps_its_lease(db: &Db) {
     let (mut p, _) = project(db);
     p.unset_env("OXID_STATE_PASSPHRASE");
+    // As `enable_existing`: PostgreSQL's sensitive outputs under 0.10's pgcrypto key.
+    p.set_env(
+        "OXID_STATE_ENCRYPTION_KEY",
+        "pgcrypto-key-of-0-10-0123456789",
+    );
     p.ok(&["init"]);
     p.ok(&["apply", "-auto-approve"]);
     p.set_env("OXID_STATE_PASSPHRASE", PASS);
-    // A 1 s lease, and batches of 600 ms each (three tables hold rows): about 1.8 s in all.
+    // A 4 s lease, and batches of 2 s each (three tables hold rows): about 6 s in all, so
+    // the lease lapses unless it is renewed between batches (2 s to spare on a busy machine).
     let mut child = p
         .cmd(
             &["state", "encryption", "enable", "-auto-approve"],
             &[
-                ("OXID_TEST_LOCK_TTL_SECS", "1"),
+                ("OXID_TEST_LOCK_TTL_SECS", "4"),
                 ("OXID_TEST_FAULT", "slow-encryption-batch:all"),
             ],
         )
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let mut seen = 0;
+    let start = std::time::Instant::now();
+    let mut seen = Vec::new();
+    let mut expired = None;
     while child.try_wait().unwrap().is_none() {
         let expiry = p.query(&format!(
             "SELECT CAST(expires_at AS TEXT) FROM resource_locks WHERE resource_address = '{}'",
@@ -632,13 +640,22 @@ fn key_change_keeps_its_lease(db: &Db) {
             let at = chrono::DateTime::parse_from_rfc3339(&e)
                 .or_else(|_| chrono::DateTime::parse_from_str(&e, "%Y-%m-%d %H:%M:%S%.f%#z"))
                 .unwrap_or_else(|_| panic!("expires_at {e:?}"));
-            assert!(at > now, "the key change's lock expired while it ran: {e}");
-            seen += 1;
+            if at <= now && expired.is_none() {
+                expired = Some(format!("{e} at {now}"));
+            }
+            seen.push(format!("{:?}: {e}", start.elapsed()));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(child.wait().unwrap().success());
-    assert!(seen > 0, "the lock was never seen");
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        expired.is_none(),
+        "the key change's lock expired while it ran: {expired:?}\n{}\n{err}",
+        seen.join("\n")
+    );
+    assert!(o.status.success(), "{err}");
+    assert!(!seen.is_empty(), "the lock was never seen");
 }
 
 #[test]
