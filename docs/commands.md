@@ -902,22 +902,23 @@ tofu plan                                  # No changes.
 leaves a partial file and never replaces one: if a `terraform.tfstate` from before oxid is
 still there, move it away first (or export to another name). For a remote backend, push it after `init`:
 `terraform state push terraform.tfstate`. A workspace imported from Terraform state keeps that
-state's lineage and serial, and each export writes a serial one above every one before it (oxid
-raises the workspace's serial past what `tofu state push` leaves in the backend), so the push
-needs no `-force`, also right after the import, and a Terraform apply between export and push
-makes `tofu state push` refuse it. Because such a push takes it without question, export first
-reads the Terraform state the configuration's backend holds now (where `tofu state push` writes)
-and refuses (`backend_changed`) unless it has the lineage oxid read and a serial no higher than
-the one oxid last imported or synced, or exactly the resources and outputs this export writes
-(already pushed). It fails closed: refused too when that state cannot be read, when the
-workspace was imported with `-backend-config` (oxid does not keep those settings), when the
-backend settings changed since the import, and when the backend holds no state while oxid holds
-one (imported from a file or standard input). After an export was pushed and oxid changed the
+state's lineage. Export first reads the Terraform state the configuration's backend holds now
+(where `tofu state push` writes) and refuses (`backend_changed`) unless it has the lineage oxid
+read and the serial oxid last imported or synced (a lower one, a restored backup, is refused
+too), or exactly the resources and outputs this export writes (already pushed). The export's
+serial is one above the serial it read there, so the push needs no `-force`, also right after
+the import and after oxid applied, and a Terraform apply between export and push makes
+`tofu state push` refuse it. With no backend state to go by (`-force`, or nothing there), the
+serial is one above every serial oxid imported, synced or wrote. The check fails closed: refused
+too when that state cannot be read, when the workspace was imported with `-backend-config`
+(oxid does not keep those settings), when the backend settings changed since the import, when
+another Terraform workspace is selected (`TF_WORKSPACE` or `.terraform/environment`), and when
+the backend holds no state while oxid holds one (imported from a file or standard input). After an export was pushed and oxid changed the
 state again, the next export is refused the same way. `oxid state export -force` exports anyway,
 for a human only (refused in agent mode). `oxid apply -take-over` runs the same check just before
 it takes over (`-force` too); it is one read, not a lock on the backend. `oxid state pull` is
 this same command writing to stdout: it runs the check, records a `state export` run and raises
-the serial; use `oxid state list` or `oxid show` only to look. A workspace imported by oxid 0.10
+oxid's serial to the one it wrote; use `oxid state list` or `oxid show` only to look. A workspace imported by oxid 0.10
 has its own random lineage: its first push needs `tofu state push -force`. An empty workspace
 that was never imported or applied is not exported (its empty state pushed over Terraform's would
 remove every resource): `--allow-empty-state` writes it anyway.
