@@ -219,11 +219,29 @@ pub struct StateFailure {
 /// Most writes saved in one transaction.
 const MAX_BATCH: usize = 256;
 
+/// How long the PostgreSQL pool waits for a connection (`OXID_PG_ACQUIRE_TIMEOUT_SECS`, 30 s
+/// when unset or invalid; also 30 s without PostgreSQL support).
+pub fn acquire_wait() -> std::time::Duration {
+    #[cfg(feature = "postgres")]
+    if let Ok(wait) = crate::state::postgres::acquire_timeout(
+        std::env::var(crate::state::postgres::ACQUIRE_TIMEOUT_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        return wait;
+    }
+    std::time::Duration::from_secs(30)
+}
+
 /// Client-side bound on one state write: a little over the PostgreSQL session's
-/// `statement_timeout` (5 minutes), so a database gone silent (a failover, a partition) does not
-/// hang the run until the kernel gives up on the connection. Past it, whether the write was
-/// saved is unknown ([`CommitUnknown`]).
-const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60 + 30);
+/// `statement_timeout` (5 minutes), or the pool's wait for a connection and 30 s if that is
+/// longer, so a database gone silent (a failover, a partition) does not hang the run until the
+/// kernel gives up on the connection. Past it, whether the write was saved is unknown
+/// ([`CommitUnknown`]).
+fn write_deadline() -> std::time::Duration {
+    let statement = std::time::Duration::from_secs(5 * 60 + 30);
+    statement.max(acquire_wait() + std::time::Duration::from_secs(30))
+}
 
 /// Whether `e` says the state database cannot be reached (no connection, a broken one, no
 /// answer in time), rather than refusing this write: the writes queued after it then fail at
@@ -244,9 +262,9 @@ fn unreachable(e: &anyhow::Error) -> bool {
     })
 }
 
-/// `write` bounded by [`WRITE_DEADLINE`].
+/// `write` bounded by [`write_deadline`].
 async fn bounded<T>(write: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    match tokio::time::timeout(WRITE_DEADLINE, write).await {
+    match tokio::time::timeout(write_deadline(), write).await {
         Ok(saved) => saved,
         Err(elapsed) => Err(anyhow::Error::new(elapsed)
             .context(CommitUnknown)

@@ -408,11 +408,15 @@ BEGIN
     existed := EXISTS (SELECT 1 FROM @S@.resources x
                        WHERE x.workspace_id = ws AND x.address = r.address);
     -- A scoped login's `no-op` is one only when the row stays as it is; else the server's word.
+    -- Sealed values (`oxenc:1:`, a random nonce each) differ on every write whatever they
+    -- hold: attributes holding one are not compared.
     IF scoped AND act = 'no-op' AND NOT EXISTS (
         SELECT 1 FROM @S@.resources x WHERE x.workspace_id = ws AND x.address = r.address
           AND x.status IS NOT DISTINCT FROM r.status
           AND x.provider_source IS NOT DISTINCT FROM r.provider_source
-          AND x.attributes_json IS NOT DISTINCT FROM r.attributes_json) THEN
+          AND (x.attributes_json IS NOT DISTINCT FROM r.attributes_json
+               OR strpos(x.attributes_json::text, '"oxenc:1:') > 0
+               OR strpos(r.attributes_json::text, '"oxenc:1:') > 0)) THEN
       act := CASE WHEN existed THEN 'update' ELSE 'create' END;
     END IF;
     IF jsonb_typeof(expected) = 'null' THEN

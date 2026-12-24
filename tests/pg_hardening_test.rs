@@ -385,6 +385,122 @@ async fn test_non_owner_is_told_to_ask_the_owner_to_migrate() {
     env.drop().await;
 }
 
+/// The bodies installed again after setup-roles: a database migrated by 0.11.1 and enforced
+/// (setup-roles, a scoped writer) is migrated by the owner with this oxid. Every function stays
+/// SECURITY DEFINER where it was (helpers never), with its grants and search_path, and the
+/// writer writes with 0.11.1's calls and the new overloads; the query role still reads.
+#[tokio::test]
+async fn test_function_reinstall_after_setup_roles_keeps_enforcement() {
+    let Some(env) = Env::new().await else { return };
+    let s = env.schema.clone();
+    env.exec(&format!(
+        "DROP FUNCTION {s}.oxid_set_outputs(text, text, text, boolean, jsonb, bigint);
+         DROP FUNCTION {s}.oxid_reseal(text, text, jsonb);"
+    ))
+    .await;
+    env.exec(&include_str!("fixtures/postgres_functions_0_11_1.sql").replace("@S@", &s))
+        .await;
+    env.exec(&format!(
+        "COMMENT ON FUNCTION {s}.oxid_commit(text, text, text, boolean, jsonb) IS NULL"
+    ))
+    .await;
+    let ws = env.admin.create_workspace("prod").await.unwrap();
+    let w = env.writer("w", whole("prod")).await;
+    env.admin.setup_query_role(None).await.unwrap();
+
+    // The owner (a member of the owner role) migrates with this oxid.
+    env.admin.migrate(false).await.unwrap();
+    assert_eq!(env.bundle_comment().await, json!("oxid write functions 2"));
+    let writers = writers_role_name(&env.database, &s);
+    let functions = sqlx::query_as::<_, (String, bool, Option<Vec<String>>, bool, bool, bool)>(
+        r"SELECT p.oid::regprocedure::text, p.prosecdef, p.proconfig,
+                has_function_privilege($2, p.oid, 'EXECUTE'),
+                EXISTS (SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee = 0),
+                p.proname LIKE 'oxid\_\_%'
+         FROM pg_proc p WHERE p.pronamespace = $1::regnamespace AND p.proname LIKE 'oxid\_%'",
+    )
+    .bind(&s)
+    .bind(&writers)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert!(functions.len() > 20, "{functions:?}");
+    for (f, definer, config, writers_execute, public, helper) in functions {
+        assert_eq!(definer, !helper, "{f}: SECURITY DEFINER");
+        assert_eq!(writers_execute, !helper, "{f}: EXECUTE for the writers");
+        assert!(!public, "{f}: granted to PUBLIC");
+        assert_eq!(
+            config,
+            Some(vec!["search_path=pg_catalog, pg_temp".to_string()]),
+            "{f}"
+        );
+    }
+
+    // The writer, with 0.11.1's calls (commit, the 5-argument outputs) and the new overloads.
+    let h = process_holder();
+    let run = w.backend.start_run(&ws, "apply", 1, &prov()).await.unwrap();
+    w.backend
+        .acquire_locks(&ws, &[WORKSPACE_LOCK_ADDRESS.into()], h, 300)
+        .await
+        .unwrap();
+    let r = row(&ws, "terraform_data.a");
+    w.backend
+        .commit_change(
+            &ChangeCommit {
+                workspace_id: &ws,
+                address: "terraform_data.a",
+                run_id: Some(&run),
+                write: RowWrite::Upsert(&r, None),
+                history_action: "create",
+                history_attributes: None,
+                clears: JournalClear::Nothing,
+                journal: None,
+            },
+            Some(h),
+        )
+        .await
+        .unwrap();
+    w.backend
+        .set_output(&ws, "", "o", "\"1\"", false, Some(h))
+        .await
+        .unwrap();
+    let serial = w.backend.workspace_serial(&ws).await.unwrap();
+    let out = vec![(
+        "o".to_string(),
+        "\"2\"".to_string(),
+        false,
+        "\"string\"".to_string(),
+    )];
+    assert!(w
+        .backend
+        .set_outputs_if_serial(&ws, &out, Some(h), serial)
+        .await
+        .unwrap());
+    // The fenced reseal runs (as the owner) and refuses a scoped login, as the old one does.
+    let reseal = |n: usize| match n {
+        2 => format!("SELECT {}('{ws}', '[]'::jsonb)", env.f("oxid_reseal")),
+        _ => format!(
+            "SELECT {}('{ws}', '{h}', '[]'::jsonb)",
+            env.f("oxid_reseal")
+        ),
+    };
+    assert_eq!(sql(&w.pool, &reseal(2)).await, "OXW01");
+    assert_eq!(sql(&w.pool, &reseal(3)).await, "OXW01");
+    w.backend
+        .complete_run(&run, "succeeded", 1, 0, None, None)
+        .await
+        .unwrap();
+
+    // The query role still reads the state.
+    let (_, rows) = env
+        .admin
+        .query_with_columns("SELECT address FROM resources")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    env.drop().await;
+}
+
 // ─── The functions' checks ───
 
 /// #55: a whole-workspace writer can no longer reset versions and the serial (`fresh`), swap a
@@ -614,6 +730,21 @@ async fn test_scoped_runs_history_and_results_follow_what_was_written() {
         .await,
         json!("update")
     );
+    // A sealed value is new ciphertext on every write (a random nonce): a no-op stays one.
+    let mut sealed = changed.clone();
+    sealed.attributes_json = json!({"id": a, "size": "oxenc:1:k1:AAAA"}).to_string();
+    let version = change(&sealed, version).await.unwrap().unwrap();
+    let mut resealed = sealed.clone();
+    resealed.attributes_json = json!({"id": a, "size": "oxenc:1:k1:BBBB"}).to_string();
+    let version = change(&resealed, version).await.unwrap().unwrap();
+    assert_eq!(
+        env.scalar(&format!(
+            "SELECT action FROM resource_history WHERE workspace_id = '{ws}' AND address = '{a}'
+             ORDER BY captured_at DESC LIMIT 1"
+        ))
+        .await,
+        json!("no-op")
+    );
     // Another login's run, which recorded commit c1, is no revision for this login's row.
     let mut theirs = prov();
     theirs.revision.commit = Some("c1".into());
@@ -738,6 +869,56 @@ async fn expired_locks_mark_runs_crashed(b: &dyn StateBackend) {
         (after[0].status.as_str(), after[0].error_code.as_deref()),
         ("crashed", Some("unlocked"))
     );
+}
+
+/// A crashed run whose lease expired, its holder holding no lock any more: release_holder
+/// settles it as unlocked, for an unscoped login and for the scoped login that owns it (and
+/// leaves another login's run as it was).
+#[tokio::test]
+async fn test_release_holder_without_locks_settles_lease_expired() {
+    let Some(env) = Env::new().await else { return };
+    let ws = env.admin.create_workspace("prod").await.unwrap();
+    let w = env.writer("w", whole("prod")).await;
+    let holder = |n: &str| RunProvenance {
+        holder: format!("ci@runner-{n} pid=1 host=elsewhere-{n} id=0000000{n}"),
+        ..Default::default()
+    };
+    let lost = |id: &str| {
+        format!(
+            "UPDATE runs SET status = 'crashed', error_code = 'lease_expired' WHERE id = '{id}'"
+        )
+    };
+    let pool = &env.pool;
+    let code = |id: String| async move {
+        scalar(
+            pool,
+            &format!("SELECT error_code FROM runs WHERE id = '{id}'"),
+        )
+        .await
+    };
+    let (mine, admins, theirs) = (holder("1"), holder("2"), holder("3"));
+    let my_run = w.backend.start_run(&ws, "apply", 0, &mine).await.unwrap();
+    let admin_run = env.admin.start_run(&ws, "apply", 0, &admins).await.unwrap();
+    let their_run = env.admin.start_run(&ws, "apply", 0, &theirs).await.unwrap();
+    for id in [&my_run, &admin_run, &their_run] {
+        env.exec(&lost(id)).await;
+    }
+    assert_eq!(
+        w.backend.release_holder(&ws, &mine.holder).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        w.backend.release_holder(&ws, &theirs.holder).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        env.admin.release_holder(&ws, &admins.holder).await.unwrap(),
+        0
+    );
+    assert_eq!(code(my_run).await, json!("unlocked"));
+    assert_eq!(code(admin_run).await, json!("unlocked"));
+    assert_eq!(code(their_run).await, json!("lease_expired"));
+    env.drop().await;
 }
 
 /// #57: root outputs are stored only while the workspace's serial is the one read before the

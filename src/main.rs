@@ -1583,6 +1583,7 @@ async fn main() -> Result<()> {
     if let Some(e) = result.as_ref().err() {
         if e.downcast_ref::<state::lock::Interrupted>().is_some() {
             provider::transport::kill_live_providers();
+            finish_dropped_run(&cli.working_dir).await;
             let (taken, kept) = (
                 LOCKS_TAKEN.load(std::sync::atomic::Ordering::SeqCst),
                 LOCKS_NOT_RELEASED.load(std::sync::atomic::Ordering::SeqCst),
@@ -3917,16 +3918,7 @@ fn stale_hint(
 async fn bounded_call<T>(call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     // The pool's wait for a connection (PostgreSQL, `OXID_PG_ACQUIRE_TIMEOUT_SECS`), then 30 s
     // for the statement itself.
-    #[cfg(feature = "postgres")]
-    let acquire = state::postgres::acquire_timeout(
-        std::env::var(state::postgres::ACQUIRE_TIMEOUT_ENV)
-            .ok()
-            .as_deref(),
-    )
-    .unwrap_or(std::time::Duration::from_secs(30));
-    #[cfg(not(feature = "postgres"))]
-    let acquire = std::time::Duration::from_secs(30);
-    let deadline = acquire + std::time::Duration::from_secs(30);
+    let deadline = executor::journal::acquire_wait() + std::time::Duration::from_secs(30);
     match tokio::time::timeout(deadline, call).await {
         Ok(done) => done,
         Err(_) => bail!("the state database did not answer within {deadline:?}"),
@@ -3944,8 +3936,46 @@ fn failed_code() -> &'static str {
 /// A run row being written: its id, operation, and when it began.
 struct Run {
     id: String,
+    workspace_id: String,
     operation: &'static str,
     started: std::time::Instant,
+}
+
+/// The run this process has begun and not finished: (workspace id, run id). An exit that skips
+/// `finish_run` (a second Ctrl-C) finishes it there, so it is not left `running` with no lock
+/// (nothing would ever reap it, and its operations would keep blocking their addresses).
+static OPEN_RUN: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn open_run() -> std::sync::MutexGuard<'static, Option<(String, String)>> {
+    OPEN_RUN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// After a second interrupt (the work was dropped): finish the open run as interrupted, or, if
+/// the database refuses, mark this process's runs crashed (`release_holder`). Bounded; best
+/// effort.
+async fn finish_dropped_run(working_dir: &str) {
+    let Some((workspace_id, run_id)) = open_run().take() else {
+        return;
+    };
+    let finished = async {
+        let backend = open_backend_as(working_dir, false).await?;
+        let message = "interrupted twice: stopped at once, without waiting for providers";
+        let failed =
+            (backend.complete_run(&run_id, "failed", 0, 0, Some("interrupted"), Some(message)))
+                .await;
+        if failed.is_err() {
+            backend
+                .release_holder(&workspace_id, state::lock::process_holder())
+                .await?;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = bounded_call(finished).await {
+        eprintln!(
+            "{} run {run_id} could not be recorded as finished ({e:#}); run `oxid state unlock --run {run_id}`.",
+            "warning:".yellow().bold()
+        );
+    }
 }
 
 /// Start a run: its row, the root span's `oxid.run.id`, and the `run.started` audit event.
@@ -3963,8 +3993,10 @@ async fn begin_run(
         .await?;
     record_on_root(&id, provenance);
     telemetry::audit_run_started(provenance, &id, operation);
+    *open_run() = Some((workspace_id.to_string(), id.clone()));
     Ok(Run {
         id,
+        workspace_id: workspace_id.to_string(),
         operation,
         started,
     })
@@ -4001,6 +4033,17 @@ async fn finish_run(
         error_message,
     ))
     .await;
+    if open_run().as_ref().is_some_and(|(_, id)| *id == run.id) {
+        *open_run() = None;
+    }
+    // Its own row refused (crashed meanwhile, `lease_expired`, while this machine slept): its
+    // operations are over now, so it is marked as such (`unlocked`), not left blocking them.
+    if written.is_err() {
+        let released = backend.release_holder(&run.workspace_id, state::lock::process_holder());
+        if let Err(e) = bounded_call(released).await {
+            tracing::warn!(error = %format!("{e:#}"), "Failed to release this run's holder");
+        }
+    }
     telemetry::audit_run_completed(
         &run.id,
         run.operation,
@@ -5313,7 +5356,7 @@ async fn cmd_apply(
                     .await;
                     let (status, code) = match &stored {
                         Ok(()) => ("succeeded", None),
-                        Err(_) => ("failed", Some("apply_failed")),
+                        Err(_) => ("failed", Some(failed_code())),
                     };
                     let done = finish_run(&*backend, &run, status, 0, 0, code, None).await;
                     stored?;
@@ -5744,7 +5787,7 @@ fn require_input(cli: &Cli) -> Result<()> {
 /// (exit 1), and what is open is closed once, by the interrupt handler.
 fn read_answer() -> Result<String> {
     let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
+    let read = std::io::stdin().read_line(&mut input);
     if state::lock::signalled() {
         if executor::ephemeral::exits_on_interrupt() {
             // That handler closes what is open and exits the process.
@@ -5754,6 +5797,7 @@ fn read_answer() -> Result<String> {
         }
         return Err(state::lock::Interrupted.into());
     }
+    read?;
     Ok(input)
 }
 
@@ -5850,6 +5894,14 @@ async fn check_pending(
     Ok(())
 }
 
+/// Whether run `r` may still have operations in flight: marked `running`, or crashed because its
+/// locks expired (`lease_expired`: its process may only have been asleep or stopped).
+fn possibly_in_flight(r: &state::models::RunRecord) -> bool {
+    r.status == state::models::run_status::RUNNING
+        || (r.status == state::models::run_status::CRASHED
+            && r.error_code.as_deref() == Some("lease_expired"))
+}
+
 /// Refuse any change at `changing` (addresses) where `pending` (non-deposed rows, from
 /// `list_pending_ops`) has an operation of a run that may still be in flight: one marked
 /// `running`, or crashed because its locks expired (`lease_expired`: its process may be asleep
@@ -5871,16 +5923,13 @@ async fn refuse_in_flight(
     let mut ids: Vec<String> = touched.iter().filter_map(|p| p.run_id.clone()).collect();
     ids.sort();
     ids.dedup();
-    let running: std::collections::HashSet<String> = (backend.get_runs(workspace_id, &ids))
+    let blocking: Vec<state::models::RunRecord> = (backend.get_runs(workspace_id, &ids))
         .await?
         .into_iter()
-        .filter(|r| {
-            r.status == state::models::run_status::RUNNING
-                || (r.status == state::models::run_status::CRASHED
-                    && r.error_code.as_deref() == Some("lease_expired"))
-        })
-        .map(|r| r.id)
+        .filter(possibly_in_flight)
         .collect();
+    let running: std::collections::HashSet<String> =
+        blocking.iter().map(|r| r.id.clone()).collect();
     let in_flight: Vec<&state::models::PendingOp> = (touched.into_iter())
         .filter(|p| p.run_id.as_ref().is_some_and(|r| running.contains(r)))
         .collect();
@@ -5905,6 +5954,23 @@ async fn refuse_in_flight(
     let unlock: Vec<String> = (runs.iter())
         .map(|r| format!("`oxid state unlock --run {r}`"))
         .collect();
+    // What is known of each: whether it still renews a lock (it is alive somewhere).
+    let live = backend.lock_holders(workspace_id).await?;
+    let states: Vec<String> = (blocking.iter())
+        .filter(|r| runs.contains(&r.id.as_str()))
+        .map(|r| {
+            let renewing = r.holder.as_ref().is_some_and(|h| live.contains(h));
+            let state = match (r.status.as_str(), renewing) {
+                (state::models::run_status::RUNNING, true) => "is running and renews its locks",
+                (state::models::run_status::RUNNING, false) => {
+                    "is still marked running, but holds no unexpired lock (its locks expired)"
+                }
+                (_, true) => "was marked crashed when its locks expired, yet renews a lock again",
+                _ => "was marked crashed when its locks expired",
+            };
+            format!("run {} {state}", r.id)
+        })
+        .collect();
     let clear: Vec<String> = (addresses.iter())
         .map(|a| format!("`oxid state pending clear {a}`"))
         .collect();
@@ -5912,12 +5978,13 @@ async fn refuse_in_flight(
         "pending_operations",
         format!(
             "Refusing to change {}: another run's operation there is unfinished, and that run \
-             may still be going (its locks expired, so it may be asleep or stopped, with the \
-             provider call still in flight): {}. Wait for it to finish. Once its process is \
-             known to be gone, run {} (then `oxid plan` says what to do about each operation), \
-             or resolve the operation by hand and run {}.",
+             may still be going (if its locks expired, it may be asleep or stopped, with the \
+             provider call still in flight): {} ({}). Wait for it to finish. Once its process \
+             is known to be gone, run {} (then `oxid plan` says what to do about each \
+             operation), or resolve the operation by hand and run {}.",
             addresses.join(", "),
             ops.join(", "),
+            states.join("; "),
             unlock.join(", "),
             clear.join(", ")
         ),
@@ -6022,9 +6089,13 @@ fn sealed_errored_file(
 /// Where the errored file of `run_id` goes: `<working dir>/errored-<run_id>.json`, else an
 /// owner-only file in the temp directory (the working directory may be read-only).
 fn errored_paths(working_dir: &str, run_id: &str) -> [std::path::PathBuf; 2] {
+    // The temp directory is shared: a name no one can guess (so none can take it first), the
+    // same for this process's writes.
+    static SUFFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let suffix = SUFFIX.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
     [
         Path::new(working_dir).join(format!("errored-{run_id}.json")),
-        std::env::temp_dir().join(format!("oxid-errored-{run_id}.json")),
+        std::env::temp_dir().join(format!("oxid-errored-{run_id}-{suffix}.json")),
     ]
 }
 
@@ -6245,9 +6316,15 @@ async fn report_crashes(cli: &Cli, backend: &dyn StateBackend, workspace_id: &st
 async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Result<usize> {
     let mut holders = backend.lock_holders(workspace_id).await?;
     let runs = backend.list_runs(workspace_id, 50).await?;
+    // Also a run marked crashed when its locks expired (`lease_expired`): if its process is
+    // gone from this host, its operations are over (`release_holder` marks it `unlocked`).
     holders.extend(
         runs.into_iter()
-            .filter(|r| r.status == state::models::run_status::RUNNING)
+            .filter(|r| {
+                r.status == state::models::run_status::RUNNING
+                    || (r.status == state::models::run_status::CRASHED
+                        && r.error_code.as_deref() == Some("lease_expired"))
+            })
             .filter_map(|r| r.holder),
     );
     holders.sort();
@@ -7892,7 +7969,26 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     let holder = found.holder.with_context(|| {
                     format!("Run {run} was recorded by an older oxid; release its locks by address.")
                 })?;
-                    let released = backend.release_holder(&ws.id, &holder).await?;
+                    // Test hook (debug builds): a login that may not release that run.
+                    let released = match executor::test_fault("unlock-nothing", "run") {
+                        true => 0,
+                        false => backend.release_holder(&ws.id, &holder).await?,
+                    };
+                    // A run another login's (a scoped PostgreSQL writer's) is not this one's to
+                    // release: it would stay as it was, still blocking its addresses.
+                    let now = backend.get_runs(&ws.id, std::slice::from_ref(run)).await?;
+                    if let Some(r) = now.iter().find(|r| possibly_in_flight(r)) {
+                        bail!(
+                            "Run {run} is still {}{}: this login may not release it (released \
+                             {released} lock(s)). Its own database login, or an administrator, \
+                             must run `oxid state unlock --run {run}`.",
+                            r.status,
+                            r.error_code
+                                .as_deref()
+                                .map(|c| format!(" ({c})"))
+                                .unwrap_or_default()
+                        );
+                    }
                     output::formatter::print_success(&format!(
                         "Released {released} lock(s) of run {run}."
                     ));
