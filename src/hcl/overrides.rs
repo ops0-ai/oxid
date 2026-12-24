@@ -19,33 +19,39 @@ pub(crate) struct File {
     pub lines: Lines,
 }
 
-/// Merge the override file `body` (read from `path`) into `files`, the module's primary files.
-/// What an override may add without a base (a default provider configuration, `terraform`
-/// settings) goes into a file of its own, attributed to `path`, at the end of `files`.
-pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()> {
-    let at = path.display().to_string();
-    for (kind, summary, detail) in [
-        (
-            "backend",
-            "Duplicate backend configuration",
-            "Each override file may have only one backend configuration.",
-        ),
-        (
-            "cloud",
-            "Duplicate cloud configurations",
-            "A module may have only one 'cloud' block configuring a cloud backend.",
-        ),
-    ] {
-        let n = (body.blocks().filter(|b| b.identifier() == "terraform"))
-            .flat_map(|t| t.body.blocks())
-            .filter(|b| b.identifier() == kind)
-            .count();
-        if n > 1 {
-            bail!("{at}: {summary}: {detail}");
+/// Merge the override file `body` (read from `path`, its top-level blocks starting at `lines`;
+/// none for JSON) into `files`, the module's primary files. What an override may add without a
+/// base (a default provider configuration, `terraform` settings) goes into a file of its own,
+/// attributed to `path`, at the end of `files`.
+pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body, lines: &[usize]) -> Result<()> {
+    let at_block = |i: usize| match lines.get(i) {
+        Some(line) => format!("{}:{line}", path.display()),
+        None => path.display().to_string(),
+    };
+    let mut body = body;
+    refuse_duplicate_backends(&body, &at_block)?;
+    let terraform = || (body.blocks()).filter(|b| b.identifier() == "terraform");
+    // OpenTofu applies the file's backend, then its cloud block, which then wins.
+    let has_cloud = terraform().any(|t| t.body.blocks().any(|b| b.identifier() == "cloud"));
+    // The file's `required_version` constraints replace all of the module's.
+    let has_version = terraform().any(|t| {
+        t.body
+            .attributes()
+            .any(|a| a.key.as_str() == "required_version")
+    });
+    if has_cloud {
+        for t in body.blocks_mut().filter(|b| b.identifier() == "terraform") {
+            t.body.0.retain(|s| name(s) != "backend");
+        }
+    }
+    if has_version {
+        for t in terraform_blocks(files) {
+            t.body.0.retain(|s| name(s) != "required_version");
         }
     }
 
-    for structure in body.into_inner() {
+    for (index, structure) in body.into_inner().into_iter().enumerate() {
+        let at = at_block(index);
         let o = match structure {
             Structure::Block(b) => b,
             Structure::Attribute(a) => bail!(
@@ -53,6 +59,7 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
                 a.key
             ),
         };
+        refuse_labels(&o, &at)?;
         let labels: Vec<String> = o.labels.iter().map(|l| l.as_str().to_string()).collect();
         let same = |b: &Block| {
             b.identifier() == o.identifier()
@@ -61,7 +68,8 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
                     .map(|l| l.as_str())
                     .eq(labels.iter().map(String::as_str))
         };
-        match (o.identifier(), labels.as_slice()) {
+        let ident = o.identifier().to_string();
+        match (ident.as_str(), labels.as_slice()) {
             (kind @ ("resource" | "data" | "ephemeral"), [t, n]) => {
                 let (summary, noun, block) = match kind {
                     "resource" => ("Missing resource to override", "resource", "a resource"),
@@ -82,9 +90,9 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
                          can only override {block} block defined in a primary configuration file."
                     )
                 })?;
-                let managed = kind == "resource";
-                if merge_resource(block_mut(files, (f, i)), o, managed, &at)? {
-                    // The provisioners are the override's now: their lines are not known.
+                if merge_resource(block_mut(files, (f, i)), o, kind, &at)? {
+                    // The provisioners are the override's now, from another file: a location
+                    // holds one file, so they get their block's (`At::provisioner`).
                     if let Some(lines) = files[f].lines.provisioners.get_mut(i) {
                         lines.clear();
                     }
@@ -99,20 +107,29 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
                     )
                 })?;
                 let mut items = Vec::new();
+                let mut lifecycle = false;
                 for s in o.body.into_inner() {
                     match s {
                         Structure::Attribute(a) if a.key.as_str() == "depends_on" => {
                             refuse_depends_on(&a, &at)?
                         }
                         // `enabled` is not merged.
-                        Structure::Block(b) if b.identifier() == "lifecycle" => {}
+                        Structure::Block(b) if b.identifier() == "lifecycle" => {
+                            if std::mem::replace(&mut lifecycle, true) {
+                                bail!("{at}: {DUPLICATE_LIFECYCLE}");
+                            }
+                            check_lifecycle(&b, "module", &at)?;
+                        }
                         Structure::Attribute(a)
                             if a.key.as_str() == "providers"
                                 && matches!(&a.expr, Expression::Object(o) if o.is_empty()) => {}
                         s => items.push(s),
                     }
                 }
-                replace(&mut block_mut(files, base).body, items);
+                let repetition = repetition(&items);
+                let base = block_mut(files, base);
+                replace(&mut base.body, items);
+                resolve_repetition(&mut base.body, repetition, "module");
             }
             ("variable", [n]) => {
                 let base = find(files, same).ok_or_else(|| {
@@ -122,8 +139,23 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
                          that was already declared in a primary configuration file."
                     )
                 })?;
-                refuse_conditions(&o.body, &at)?;
-                replace(&mut block_mut(files, base).body, o.body.into_inner());
+                refuse_conditions(&o.body, false, &at)?;
+                let base = block_mut(files, base);
+                let ty = |b: &Body| b.attributes().find(|a| a.key.as_str() == "type").cloned();
+                if let Some(new) = ty(&o.body) {
+                    // OpenTofu takes the new type but keeps the old type's defaults.
+                    let old = ty(&base.body);
+                    if has_type_default(&new.expr) || old.is_some_and(|a| has_type_default(&a.expr))
+                    {
+                        bail!(
+                            "{at}: variable \"{n}\": overriding a `type` that has or gets \
+                             `optional()` defaults is not supported yet (OpenTofu keeps the \
+                             original type's defaults with the new type). Declare the type in \
+                             one file."
+                        );
+                    }
+                }
+                replace(&mut base.body, o.body.into_inner());
             }
             ("output", [n]) => {
                 let base = find(files, same).ok_or_else(|| {
@@ -133,13 +165,17 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
                          already defined in a primary configuration file."
                     )
                 })?;
-                refuse_conditions(&o.body, &at)?;
+                refuse_conditions(&o.body, true, &at)?;
                 let mut items = Vec::new();
                 for s in o.body.into_inner() {
                     match s {
                         Structure::Attribute(a) if a.key.as_str() == "depends_on" => {
                             refuse_depends_on(&a, &at)?
                         }
+                        // An empty `description` or `deprecated` sets nothing.
+                        Structure::Attribute(a)
+                            if matches!(a.key.as_str(), "description" | "deprecated")
+                                && matches!(&a.expr, Expression::String(s) if s.is_empty()) => {}
                         s => items.push(s),
                     }
                 }
@@ -187,7 +223,7 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
                     *old.expect("found above") = attr;
                 }
             }
-            ("terraform", []) => merge_terraform(files, path, o)?,
+            ("terraform", []) => merge_terraform(files, path, o, &at)?,
             ("moved", _) => bail!(
                 "{at}: Cannot override 'moved' blocks: Records of moved objects can appear only \
                  in normal files, not in override files."
@@ -211,11 +247,87 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body) -> Result<()
     Ok(())
 }
 
+const DUPLICATE_LIFECYCLE: &str =
+    "Duplicate lifecycle block: This resource already has a lifecycle block.";
+
+/// HCL's refusal of a top-level block with the wrong number of labels.
+fn refuse_labels(o: &Block, at: &str) -> Result<()> {
+    let kind = o.identifier();
+    let names = match kind {
+        "resource" | "data" | "ephemeral" => "type, name",
+        "variable" | "output" | "module" | "provider" | "check" => "name",
+        "terraform" | "locals" | "moved" | "import" | "removed" => "",
+        _ => return Ok(()),
+    };
+    let want = names.split(", ").filter(|n| !n.is_empty()).count();
+    match o.labels.len() {
+        n if n < want => bail!(
+            "{at}: Missing name for {kind}: All {kind} blocks must have {want} labels ({names})."
+        ),
+        n if n > want && want == 0 => {
+            bail!("{at}: Extraneous label for {kind}: No labels are expected for {kind} blocks.")
+        }
+        n if n > want => bail!(
+            "{at}: Extraneous label for {kind}: Only {want} labels ({names}) are expected for \
+             {kind} blocks."
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// OpenTofu's refusal of a second `backend` or `cloud` block in one override file.
+fn refuse_duplicate_backends(body: &Body, at_block: &dyn Fn(usize) -> String) -> Result<()> {
+    for (kind, summary, detail, noun) in [
+        (
+            "backend",
+            "Duplicate backend configuration",
+            "Each override file may have only one backend configuration.",
+            "A backend",
+        ),
+        (
+            "cloud",
+            "Duplicate cloud configurations",
+            "A module may have only one 'cloud' block configuring a cloud backend.",
+            "A cloud backend",
+        ),
+    ] {
+        // The top-level position of each `terraform` block holding one.
+        let mut seen = body.iter().enumerate().flat_map(|(i, s)| match s {
+            Structure::Block(t) if t.identifier() == "terraform" => {
+                let n = t.body.blocks().filter(|b| b.identifier() == kind).count();
+                vec![i; n]
+            }
+            _ => Vec::new(),
+        });
+        if let (Some(first), Some(second)) = (seen.next(), seen.next()) {
+            bail!(
+                "{}: {summary}: {detail} {noun} was previously configured at {}.",
+                at_block(second),
+                at_block(first)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// OpenTofu refuses a `depends_on` in an override; an empty one sets nothing and is dropped.
 fn refuse_depends_on(a: &hcl::Attribute, at: &str) -> Result<()> {
     match &a.expr {
         Expression::Array(deps) if deps.is_empty() => Ok(()),
         _ => bail!("{at}: Unsupported override: The depends_on argument may not be overridden."),
+    }
+}
+
+/// Whether a type constraint gives an attribute a default (`optional(type, default)`).
+fn has_type_default(e: &Expression) -> bool {
+    match e {
+        Expression::FuncCall(f) => {
+            (f.name.name.as_str() == "optional" && f.args.len() == 2)
+                || f.args.iter().any(has_type_default)
+        }
+        Expression::Array(items) => items.iter().any(has_type_default),
+        Expression::Object(o) => o.values().any(has_type_default),
+        _ => false,
     }
 }
 
@@ -240,17 +352,21 @@ fn replace(base: &mut Body, items: Vec<Structure>) {
     base.0.extend(items);
 }
 
-/// Merge an override `resource`, `data` or `ephemeral` block (`managed`: a resource) into its
-/// base. Returns whether the override replaced the provisioners.
-fn merge_resource(base: &mut Block, o: Block, managed: bool, at: &str) -> Result<bool> {
+/// Merge an override `resource`, `data` or `ephemeral` block (`kind`) into its base. Returns
+/// whether the override replaced the provisioners.
+fn merge_resource(base: &mut Block, o: Block, kind: &str, at: &str) -> Result<bool> {
     let mut items = Vec::new();
+    let mut lifecycle = false;
     for s in o.body.into_inner() {
         match s {
             Structure::Attribute(a) if a.key.as_str() == "depends_on" => refuse_depends_on(&a, at)?,
             Structure::Block(lc) if lc.identifier() == "lifecycle" => {
-                refuse_conditions(&lc.body, at)?;
+                if std::mem::replace(&mut lifecycle, true) {
+                    bail!("{at}: {DUPLICATE_LIFECYCLE}");
+                }
+                check_lifecycle(&lc, kind, at)?;
                 // Data and ephemeral resources merge nothing from `lifecycle`.
-                if managed {
+                if kind == "resource" {
                     merge_lifecycle(&mut base.body, lc.body);
                 }
             }
@@ -258,8 +374,97 @@ fn merge_resource(base: &mut Block, o: Block, managed: bool, at: &str) -> Result
         }
     }
     let provisioners = items.iter().any(|s| name(s) == "provisioner");
+    let repetition = repetition(&items);
     replace(&mut base.body, items);
+    resolve_repetition(&mut base.body, repetition, kind);
     Ok(provisioners)
+}
+
+/// Whether override `items` set `count` or `for_each`, and only one of them (the loader refuses
+/// both, as OpenTofu does).
+fn repetition(items: &[Structure]) -> bool {
+    let set = |k: &str| items.iter().any(|s| name(s) == k);
+    set("count") != set("for_each")
+}
+
+/// After an override set `count` or `for_each` (`set`), what OpenTofu 1.11.5 expands when the
+/// merged block has more than one of `count`, `for_each` and `lifecycle { enabled }`: for a
+/// resource, `count`, then `enabled`, then `for_each`; for a module call, `count`, then
+/// `for_each`, then `enabled`. The others are dropped, as OpenTofu ignores them.
+fn resolve_repetition(body: &mut Body, set: bool, kind: &str) {
+    if !set {
+        return;
+    }
+    let has = |b: &Body, k: &str| b.0.iter().any(|s| name(s) == k);
+    let enabled = |b: &Body| {
+        b.blocks()
+            .any(|lc| lc.identifier() == "lifecycle" && has(&lc.body, "enabled"))
+    };
+    let drop_enabled = |b: &mut Body| {
+        for lc in b.blocks_mut().filter(|lc| lc.identifier() == "lifecycle") {
+            lc.body.0.retain(|s| name(s) != "enabled");
+        }
+    };
+    if has(body, "count") {
+        body.0.retain(|s| name(s) != "for_each");
+        drop_enabled(body);
+    } else if kind == "module" {
+        if has(body, "for_each") {
+            drop_enabled(body);
+        }
+    } else if enabled(body) {
+        body.0.retain(|s| name(s) != "for_each");
+    }
+}
+
+/// OpenTofu's checks of an override's `lifecycle` block, for a `kind` block: the arguments its
+/// schema knows, those valid for the kind, and no condition blocks.
+fn check_lifecycle(lc: &Block, kind: &str, at: &str) -> Result<()> {
+    for a in lc.body.attributes() {
+        let k = a.key.as_str();
+        let known = match kind {
+            "module" => k == "enabled",
+            _ => matches!(
+                k,
+                "create_before_destroy"
+                    | "prevent_destroy"
+                    | "ignore_changes"
+                    | "replace_triggered_by"
+                    | "enabled"
+            ),
+        };
+        if !known {
+            bail!("{at}: Unsupported argument: An argument named \"{k}\" is not expected here.");
+        }
+        match kind {
+            "data" if k != "enabled" => bail!(
+                "{at}: Invalid data resource lifecycle argument: The lifecycle argument \"{k}\" \
+                 is defined only for managed resources (\"resource\" blocks), and is not valid \
+                 for data resources."
+            ),
+            "ephemeral" if k != "enabled" => bail!(
+                "{at}: Invalid lifecycle configuration for ephemeral resource: The lifecycle \
+                 argument \"{k}\" cannot be used in ephemeral resources. This is meant to be \
+                 used strictly in \"resource\" blocks."
+            ),
+            _ => {}
+        }
+    }
+    if kind == "module" {
+        if let Some(b) = lc.body.blocks().next() {
+            let t = b.identifier();
+            bail!("{at}: Unsupported block type: Blocks of type \"{t}\" are not expected here.");
+        }
+    }
+    if let Some(b) = lc
+        .body
+        .blocks()
+        .find(|b| !matches!(b.identifier(), "precondition" | "postcondition"))
+    {
+        let t = b.identifier();
+        bail!("{at}: Unsupported block type: Blocks of type \"{t}\" are not expected here.");
+    }
+    refuse_conditions(&lc.body, false, at)
 }
 
 /// A resource's `lifecycle` merged argument by argument: `create_before_destroy`,
@@ -307,8 +512,8 @@ fn merge_lifecycle(base: &mut Body, o: Body) {
 }
 
 /// OpenTofu's refusal of a `precondition`, `postcondition` or `validation` block in an override
-/// (directly in `body`).
-fn refuse_conditions(body: &Body, at: &str) -> Result<()> {
+/// (directly in `body`; an `output`'s postcondition is refused as in any file).
+fn refuse_conditions(body: &Body, output: bool, at: &str) -> Result<()> {
     if let Some(b) = body.blocks().find(|b| {
         matches!(
             b.identifier(),
@@ -316,15 +521,22 @@ fn refuse_conditions(body: &Body, at: &str) -> Result<()> {
         )
     }) {
         let t = b.identifier();
+        if output && t == "postcondition" {
+            bail!(
+                "{at}: Postconditions are not allowed: Output values can only have \
+                 preconditions, not postconditions."
+            );
+        }
         bail!("{at}: Can't override {t} blocks: Override files cannot override \"{t}\" blocks.");
     }
     Ok(())
 }
 
-/// The `terraform` settings of an override: `required_version` and the backend (`backend` or
-/// `cloud`, either replacing both) replace the base's; each `required_providers` entry replaces
-/// the entry of that name. OpenTofu takes nothing else from an override file's `terraform` block.
-fn merge_terraform(files: &mut Vec<File>, path: &Path, o: Block) -> Result<()> {
+/// The `terraform` settings of an override: `required_version` (the module's were removed by
+/// [`merge`]: each of the file's is added) and the backend (`backend` or `cloud`, either replacing
+/// both) replace the base's; each `required_providers` entry replaces the entry of that name.
+/// OpenTofu takes nothing else from an override file's `terraform` block.
+fn merge_terraform(files: &mut Vec<File>, path: &Path, o: Block, at: &str) -> Result<()> {
     let is = |id: &'static str| move |b: &Block| b.identifier() == id;
     // The first `terraform` block, added when the module has none.
     let target = |files: &mut Vec<File>| match find(files, is("terraform")) {
@@ -334,11 +546,12 @@ fn merge_terraform(files: &mut Vec<File>, path: &Path, o: Block) -> Result<()> {
     for s in o.body.into_inner() {
         match s {
             Structure::Attribute(a) if a.key.as_str() == "required_version" => {
-                for t in terraform_blocks(files) {
-                    t.body.0.retain(|s| name(s) != "required_version");
-                }
-                let t = target(files);
-                block_mut(files, t).body.0.push(a.into());
+                // A block of its own: every block's constraint applies.
+                add(
+                    files,
+                    path,
+                    Block::builder("terraform").add_attribute(a).build(),
+                );
             }
             Structure::Block(b) if matches!(b.identifier(), "backend" | "cloud") => {
                 for t in terraform_blocks(files) {
@@ -373,9 +586,8 @@ fn merge_terraform(files: &mut Vec<File>, path: &Path, o: Block) -> Result<()> {
                 }
             }
             Structure::Block(b) if b.identifier() == "encryption" => bail!(
-                "{}: an `encryption` block in an override file is not supported yet: move it into \
-                 the module's primary files.",
-                path.display()
+                "{at}: an `encryption` block in an override file is not supported yet: move it \
+                 into the module's primary files."
             ),
             _ => {}
         }

@@ -393,6 +393,53 @@ fn refusals() {
             "terraform {\n  backend \"local\" {}\n}\nterraform {\n  backend \"local\" {}\n}\n",
             "Duplicate backend configuration",
         ),
+        (
+            "terraform {}\n",
+            "terraform {\n  cloud {}\n}\n\nterraform {\n  cloud {}\n}\n",
+            "override.tf:5: Duplicate cloud configurations: A module may have only one 'cloud' \
+             block configuring a cloud backend. A cloud backend was previously configured at ",
+        ),
+        (
+            "resource \"terraform_data\" \"a\" {}\n",
+            "resource \"terraform_data\" \"a\" {\n  lifecycle {\n    bogus = true\n  }\n}\n",
+            "override.tf:1: Unsupported argument: An argument named \"bogus\" is not expected here.",
+        ),
+        (
+            "resource \"terraform_data\" \"a\" {}\n",
+            "resource \"terraform_data\" \"a\" {\n  lifecycle {}\n  lifecycle {}\n}\n",
+            "Duplicate lifecycle block",
+        ),
+        (
+            "data \"terraform_remote_state\" \"a\" {}\n",
+            "data \"terraform_remote_state\" \"a\" {\n  lifecycle {\n    \
+             create_before_destroy = true\n  }\n}\n",
+            "Invalid data resource lifecycle argument",
+        ),
+        (
+            "output \"o\" { value = 1 }\n",
+            "output \"o\" {\n  postcondition {\n    condition     = true\n    error_message = \
+             \"x\"\n  }\n}\n",
+            "Postconditions are not allowed: Output values can only have preconditions, not \
+             postconditions.",
+        ),
+        (
+            "resource \"terraform_data\" \"a\" {}\n",
+            "\nresource \"terraform_data\" {}\n",
+            "override.tf:2: Missing name for resource: All resource blocks must have 2 labels \
+             (type, name).",
+        ),
+        // OpenTofu keeps the old type's defaults with the new type (it then plans
+        // `{a = "base", b = null}` here): refused rather than planned differently.
+        (
+            "variable \"v\" {\n  type = object({ a = optional(string, \"base\") })\n}\n",
+            "variable \"v\" {\n  type = object({ a = optional(string), b = optional(string) })\n}\n",
+            "overriding a `type` that has or gets `optional()` defaults is not supported yet",
+        ),
+        (
+            "variable \"v\" {\n  type = object({ a = optional(string) })\n}\n",
+            "variable \"v\" {\n  type = object({ a = optional(string, \"over\") })\n}\n",
+            "overriding a `type` that has or gets `optional()` defaults is not supported yet",
+        ),
     ];
     for (main, over, want) in cases {
         let e = load_err(&[("main.tf", main), ("override.tf", over)]);
@@ -415,6 +462,83 @@ fn refusals() {
         ("override.tf", "output \"o\" {\n  depends_on = []\n}\n"),
     ]);
     assert_eq!(ws.outputs.len(), 1);
+}
+
+/// What OpenTofu 1.11.5 does with the merges the review checked against it: `count` from an
+/// override beats a base `lifecycle { enabled }` (`a[0]`, `a[1]`), a base `enabled` beats an
+/// override's `for_each` on a resource (one instance) but not on a module call (two), the
+/// file's cloud block beats its backend, every `required_version` of the file applies, and an
+/// empty output `description` sets nothing.
+#[test]
+fn merges_checked_against_tofu() {
+    let ws = load(&[
+        (
+            "main.tf",
+            r#"
+resource "terraform_data" "c" {
+  lifecycle { enabled = true }
+}
+resource "terraform_data" "f" {
+  lifecycle { enabled = false }
+}
+module "m" {
+  source = "./m"
+  lifecycle { enabled = true }
+}
+output "o" {
+  value       = 1
+  description = "base"
+}
+terraform {
+  required_version = ">= 0.1"
+  backend "local" {}
+}
+"#,
+        ),
+        ("m/main.tf", "resource \"terraform_data\" \"r\" {}\n"),
+        (
+            "override.tf",
+            r#"
+resource "terraform_data" "c" {
+  count = 2
+}
+resource "terraform_data" "f" {
+  for_each = toset(["x", "y"])
+}
+module "m" {
+  for_each = toset(["x", "y"])
+}
+output "o" {
+  description = ""
+}
+terraform {
+  cloud {
+    organization = "o"
+  }
+  required_version = ">= 1.0"
+}
+terraform {
+  backend "local" {}
+  required_version = "< 2.0"
+}
+"#,
+        ),
+    ]);
+    let c = resource(&ws, "c");
+    assert!(c.count.is_some() && c.lifecycle.enabled.is_none(), "{c:?}");
+    let f = resource(&ws, "f");
+    assert!(
+        f.for_each.is_none() && f.lifecycle.enabled.is_some(),
+        "{f:?}"
+    );
+    let m = &ws.modules[0];
+    assert!(m.for_each.is_some() && m.enabled.is_none(), "{m:?}");
+    assert_eq!(ws.outputs[0].description.as_deref(), Some("base"));
+    let tf = ws.terraform_settings.unwrap();
+    // oxid reads a `cloud` block as its backend too.
+    let cloud = matches!(&tf.backend, Some(BackendConfig::Other { backend_type, .. }) if backend_type == "cloud");
+    assert!(tf.cloud.is_some() && cloud, "{tf:?}");
+    assert_eq!(tf.required_version.as_deref(), Some(">= 1.0, < 2.0"));
 }
 
 /// A `.tf.json` override of a native-syntax file, and `x_override.tofu` loaded instead of

@@ -216,6 +216,10 @@
   after making or changing an object is saved as it is; the scan for root ephemeral variables'
   values runs only before provider calls (plan files, plan JSON, planned objects) and its error
   names the attribute.
+  `check`, condition and validation blocks. An `encryption` block in an override file, and an
+  override of a variable `type` where either type has `optional()` defaults, stay refused.
+- **Every `required_version` is checked.** With several `terraform` blocks, oxid warned only about
+  the first constraint; it now checks them all, as OpenTofu does.
 
 ## v0.11.0 (2026-12-23)
 

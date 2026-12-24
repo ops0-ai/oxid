@@ -18,7 +18,8 @@ replace arguments, nested blocks replace every block of their type, `lifecycle` 
 `create_before_destroy`, `prevent_destroy` and `ignore_changes` one by one, and each
 `required_providers` entry replaces its own. As in OpenTofu, an override file may not set
 `depends_on` or hold `moved`, `import`, `removed`, `check`, condition or validation blocks.
-An `encryption` block in an override file is not supported yet: keep it in a primary file.
+Not supported yet in an override file: an `encryption` block, and a variable `type` override
+where either type has `optional()` defaults; keep them in a primary file.
 
 The built-in functions are checked against `tofu console` on 1,928 cases. The 9 known differences
 (number literals, and one refinement) are listed in
