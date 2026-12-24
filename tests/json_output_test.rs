@@ -248,9 +248,18 @@ fn test_state_payloads() {
     assert_eq!(
         doc(StateMigrate {
             dry_run: true,
-            versions: vec![6, 7]
+            versions: vec![6, 7],
+            functions: None,
         }),
-        r#"{"format_version":"1","dry_run":true,"versions":[6,7]}"#
+        r#"{"format_version":"1","dry_run":true,"versions":[6,7],"functions":null}"#
+    );
+    assert_eq!(
+        doc(StateMigrate {
+            dry_run: false,
+            versions: vec![],
+            functions: Some(oxid::cli_json::FunctionsUpdate { from: 1, to: 2 }),
+        }),
+        r#"{"format_version":"1","dry_run":false,"versions":[],"functions":{"from":1,"to":2}}"#
     );
 }
 

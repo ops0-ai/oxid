@@ -323,17 +323,63 @@ pub fn signalled() -> bool {
     SIGNALLED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Note every later SIGINT, SIGTERM and SIGHUP in [`signalled`]. Called only where tokio also
-/// listens for them (their default action is replaced for good either way).
+/// Whether oxid was started with SIGHUP ignored (`nohup oxid apply &`): then nothing listens
+/// for it, which would replace that disposition, and logging out does not interrupt the run.
+/// Read once, before any handler is set (`main` asks first).
+pub fn hangup_ignored() -> bool {
+    #[cfg(unix)]
+    {
+        static IGNORED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IGNORED.get_or_init(|| {
+            // SAFETY: reads SIGHUP's current action into a zeroed sigaction; sets nothing.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0
+                    && old.sa_sigaction == libc::SIG_IGN
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// A listener for SIGHUP, or `None` when it is ignored (see [`hangup_ignored`]).
+#[cfg(unix)]
+pub(crate) fn hangup_signal() -> Result<Option<tokio::signal::unix::Signal>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    match hangup_ignored() {
+        true => Ok(None),
+        false => Ok(Some(signal(SignalKind::hangup())?)),
+    }
+}
+
+/// The next SIGHUP of `hup` (never, without one).
+#[cfg(unix)]
+pub(crate) async fn hangup(hup: &mut Option<tokio::signal::unix::Signal>) {
+    match hup {
+        Some(h) => {
+            h.recv().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Note every later SIGINT, SIGTERM and SIGHUP (unless ignored) in [`signalled`]; after a SIGHUP
+/// failed output is dropped (the terminal is gone). Called only where tokio also listens for
+/// them (their default action is replaced for good either way).
 pub fn note_interrupts() {
     #[cfg(unix)]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // SAFETY: the action only stores to an atomic, which is async-signal-safe.
+            let hup = (!hangup_ignored()).then_some(libc::SIGHUP);
+            for signal in [libc::SIGINT, libc::SIGTERM].into_iter().chain(hup) {
+                // SAFETY: the action only stores to atomics, which is async-signal-safe.
                 let noted = unsafe {
-                    signal_hook_registry::register(signal, || {
+                    signal_hook_registry::register(signal, move || {
+                        if signal == libc::SIGHUP {
+                            crate::stdout::HUNG_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         SIGNALLED.store(true, std::sync::atomic::Ordering::SeqCst)
                     })
                 };
@@ -518,7 +564,7 @@ pub struct Interrupts {
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
     #[cfg(unix)]
-    hup: tokio::signal::unix::Signal,
+    hup: Option<tokio::signal::unix::Signal>,
     /// Ctrl-C, Ctrl-Break and closing the console; `None` where no console handler could be
     /// set (then no console event can arrive either).
     #[cfg(windows)]
@@ -538,7 +584,7 @@ impl Interrupts {
             Ok(Self {
                 int: signal(SignalKind::interrupt())?,
                 term: signal(SignalKind::terminate())?,
-                hup: signal(SignalKind::hangup())?,
+                hup: hangup_signal()?,
             })
         }
         #[cfg(windows)]
@@ -561,7 +607,7 @@ impl Interrupts {
         tokio::select! {
             _ = self.int.recv() => false,
             _ = self.term.recv() => false,
-            _ = self.hup.recv() => false,
+            _ = hangup(&mut self.hup) => false,
         }
         #[cfg(windows)]
         match &mut self.console {

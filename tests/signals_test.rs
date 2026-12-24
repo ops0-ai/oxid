@@ -290,6 +290,8 @@ async fn interrupt_while_waiting_for_a_lock() {
         let mut err = String::new();
         std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
         assert_eq!(status.code(), Some(130), "signal {sig}: {err}");
+        // None were taken: none said released.
+        assert!(!err.contains("State locks were released"), "{err}");
         let holders = query(dir.path(), "SELECT locked_by FROM resource_locks");
         assert_eq!(holders.len(), 1, "{holders:?}");
         assert_eq!(holders[0]["locked_by"], "someone@elsewhere");
@@ -329,23 +331,33 @@ fn kill_9_leaves_no_local_exec_and_a_fruitless_reap_backs_off() {
     assert!((1..=10).contains(&reaps), "{reaps} reaps\n{out}");
 }
 
-/// A run's unfinished update, delete or replace-destroy whose run is still marked `running`
-/// (its lease expired: it may be asleep, with the provider call in flight) blocks any change
-/// at that address, in apply and destroy, with `pending_operations` naming the run (a plan
-/// reports it, as it reports a crashed run's create). Once the run is marked crashed, an
-/// update is reported, not refused, as before. Before, only creates were ever refused.
-#[test]
-fn unfinished_operations_of_a_running_run_block_changes() {
+/// A run's unfinished update, delete or replace-destroy, whose locks really expired (its
+/// process may be asleep, with the provider call in flight) blocks any change at that address,
+/// in apply and destroy, with `pending_operations` naming the run, also after an unrelated
+/// command took locks (which marks that run crashed with `lease_expired`). A plan reports it.
+/// `oxid state unlock --run` (its process is gone) resolves it: an update is then reported,
+/// not refused. Before, only creates were refused, and (with the lease-expiry marking) not
+/// even those once any other command had taken a lock.
+#[tokio::test]
+async fn unfinished_operations_of_an_expired_run_block_changes() {
     for action in ["update", "delete", "replace-destroy"] {
         let dir = project("resource \"terraform_data\" \"a\" { input = \"1\" }\n");
         ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+        // Another host's run: its row, a real 1 s lock on the address, an unfinished operation.
+        let holder = "someone@elsewhere pid=1 host=zzz id=asleep";
         let db = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
         db.execute(
-            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned) \
-             SELECT 'r-asleep', id, '2026-12-24T00:00:00Z', 'running', 'apply', 1 FROM workspaces",
-            [],
+            "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, \
+             holder) SELECT 'r-asleep', id, '2026-12-24T00:00:00Z', 'running', 'apply', 1, ?1 \
+             FROM workspaces",
+            [holder],
         )
         .unwrap();
+        let b = SqliteBackend::open(dir.path().join(".oxid/oxid.db").to_str().unwrap()).unwrap();
+        let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+        b.acquire_locks(&ws, &["terraform_data.a".to_string()], holder, 1)
+            .await
+            .unwrap();
         db.execute(
             "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, created_at) \
              SELECT 'p1', id, 'r-asleep', 'terraform_data.a', ?1, '2026-12-24T00:00:00Z' \
@@ -353,6 +365,12 @@ fn unfinished_operations_of_a_running_run_block_changes() {
             [action],
         )
         .unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        // An unrelated command takes (and releases) a lock after the lease ran out.
+        ok(oxid(
+            dir.path(),
+            &["state", "pending", "clear", "terraform_data.other"],
+        ));
         std::fs::write(
             dir.path().join("main.tf"),
             "resource \"terraform_data\" \"a\" { input = \"2\" }\n",
@@ -369,29 +387,170 @@ fn unfinished_operations_of_a_running_run_block_changes() {
             assert!(!o.status.success(), "{action} {args:?}: {out}");
             assert!(out.contains("Refusing to change terraform_data.a"), "{out}");
             assert!(out.contains("oxid state unlock --run r-asleep"), "{out}");
+            assert!(
+                out.contains("oxid state pending clear terraform_data.a"),
+                "{out}"
+            );
         }
         let refused = query(
             dir.path(),
             "SELECT error_code FROM runs WHERE status = 'refused'",
         );
         assert!(
-            refused
-                .iter()
-                .all(|r| r["error_code"] == "pending_operations")
-                && !refused.is_empty(),
+            refused.len() == 2
+                && refused
+                    .iter()
+                    .all(|r| r["error_code"] == "pending_operations"),
             "{refused:?}"
         );
         if action == "update" {
-            // Known dead: reported, the change goes ahead (today's path).
-            db.execute(
-                "UPDATE runs SET status = 'crashed' WHERE id = 'r-asleep'",
-                [],
-            )
-            .unwrap();
-            let out = ok(oxid(dir.path(), &["plan"]));
+            // Its process is gone: unlocked, then resolved as any crashed run's (reported).
+            ok(oxid(dir.path(), &["state", "unlock", "--run", "r-asleep"]));
+            let out = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
             assert!(out.contains("update, run r-asleep"), "{out}");
         }
     }
+}
+
+/// A terminal hung up (SSH dropped): writes to it fail with EIO, not EPIPE. SIGHUP during the
+/// run still stops it as an interrupt: exit 130, the run finished, its locks released. Before,
+/// the interrupt's own message panicked (exit 101) with the run left `running`.
+#[test]
+fn sighup_after_the_terminal_hung_up() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let m = marker();
+    let dir = project(&slow_exec(&m));
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty fills two new descriptors, owned below.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+    // Not inherited by oxid: the terminal must really close when this test drops the master.
+    // SAFETY: fcntl on the two descriptors just opened.
+    unsafe {
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    // SAFETY: both descriptors were just opened and are owned once each.
+    let (mut master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            OwnedFd::from_raw_fd(slave),
+        )
+    };
+    let mut child = oxid_cmd(dir.path(), &["apply", "-auto-approve"], &[])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains("(local-exec): started") {
+        let n = master.read(&mut buf).unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&buf[..n]);
+    }
+    // The terminal goes away, then the hangup arrives.
+    drop(master);
+    signal(&child, libc::SIGHUP);
+    let status = exit_within(&mut child, 30);
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(lock_count(dir.path()), 0);
+    let runs = query(dir.path(), "SELECT status, error_code FROM runs");
+    assert_eq!(runs[0]["status"], "failed", "{runs:?}");
+    assert_eq!(runs[0]["error_code"], "interrupted", "{runs:?}");
+    assert!(eventually(5, || !alive(&m)), "local-exec left running");
+}
+
+/// `nohup oxid apply &`: started with SIGHUP ignored, oxid leaves it ignored, so a hangup
+/// (logging out) does not interrupt the run. Before, listening for SIGHUP replaced that.
+#[test]
+fn an_ignored_sighup_stays_ignored() {
+    use std::os::unix::process::CommandExt;
+    let dir = project(
+        r#"resource "terraform_data" "a" {
+  provisioner "local-exec" {
+    command = "echo started; sleep 3"
+  }
+}
+"#,
+    );
+    let mut cmd = oxid_cmd(dir.path(), &["apply", "-auto-approve"], &[]);
+    // SAFETY: only signal(2), async-signal-safe, between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+    assert!(lines.any(|l| l.contains("(local-exec): started")));
+    signal(&child, libc::SIGHUP);
+    let rest: Vec<String> = lines.collect();
+    let status = exit_within(&mut child, 60);
+    assert_eq!(status.code(), Some(0), "{rest:?}");
+    let runs = query(dir.path(), "SELECT status FROM runs");
+    assert_eq!(runs[0]["status"], "succeeded", "{runs:?}");
+}
+
+/// Root outputs whose compare-and-set loses to another run's commit are evaluated again and
+/// stored on the second try (before, they were skipped at once). Losing twice skips them with
+/// the warning, and `-json` then reports no outputs it did not store.
+#[test]
+fn outputs_are_retried_once_after_another_runs_commit() {
+    let config = "resource \"terraform_data\" \"a\" { input = \"v\" }\noutput \"o\" { value = terraform_data.a.output }\n";
+    let dir = project(config);
+    let o = oxid_cmd(
+        dir.path(),
+        &["apply", "-auto-approve"],
+        &[("OXID_TEST_FAULT", "outputs-raced-once:run")],
+    )
+    .output()
+    .unwrap();
+    let out = ok(o);
+    assert!(!out.contains("were not stored"), "{out}");
+    assert_eq!(query(dir.path(), "SELECT 1 FROM resource_outputs").len(), 1);
+
+    std::fs::write(dir.path().join("main.tf"), config.replace("\"v\"", "\"w\"")).unwrap();
+    let o = oxid_cmd(
+        dir.path(),
+        &["apply", "-auto-approve", "-json"],
+        &[("OXID_TEST_FAULT", "outputs-raced:run")],
+    )
+    .output()
+    .unwrap();
+    let out = text(&o);
+    assert!(out.contains("were not stored"), "{out}");
+    let reported: Vec<serde_json::Value> = (String::from_utf8_lossy(&o.stdout).lines())
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "outputs")
+        .collect();
+    // The last is the apply's (the first, the plan's changes).
+    let last = reported.last().unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        last["outputs"].as_object().is_some_and(|m| m.is_empty()),
+        "{reported:?}"
+    );
+    let stored = query(dir.path(), "SELECT output_value FROM resource_outputs");
+    assert!(
+        stored[0]["output_value"].to_string().contains('v'),
+        "{stored:?}"
+    );
 }
 
 /// A failed state write with the working directory read-only and no key: the objects go to an

@@ -208,6 +208,15 @@ pub struct StateReplaceProvider {
 pub struct StateMigrate {
     pub dry_run: bool,
     pub versions: Vec<i64>,
+    /// PostgreSQL's write functions (re)installed, or that would be: `null` when up to date.
+    pub functions: Option<FunctionsUpdate>,
+}
+
+/// The write functions' installed version and this oxid's.
+#[derive(Debug, Serialize)]
+pub struct FunctionsUpdate {
+    pub from: i64,
+    pub to: i64,
 }
 
 /// `taint` and `untaint`: the instance, whether it is tainted now (null: not in state, with

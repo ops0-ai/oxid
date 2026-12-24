@@ -1241,6 +1241,8 @@ fn with_env_args(
 #[tokio::main]
 async fn main() -> Result<()> {
     quiet_broken_stdout();
+    // Before any signal handler: whether `nohup` left SIGHUP ignored.
+    state::lock::hangup_ignored();
 
     // As OpenTofu: a flag given again (`TF_CLI_ARGS` and the command line) takes the last
     // value, and a boolean flag also takes `=true` or `=false` (`-destroy=${DESTROY}`).
@@ -1581,12 +1583,17 @@ async fn main() -> Result<()> {
     if let Some(e) = result.as_ref().err() {
         if e.downcast_ref::<state::lock::Interrupted>().is_some() {
             provider::transport::kill_live_providers();
-            let said = match LOCKS_NOT_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
-                true => {
+            let (taken, kept) = (
+                LOCKS_TAKEN.load(std::sync::atomic::Ordering::SeqCst),
+                LOCKS_NOT_RELEASED.load(std::sync::atomic::Ordering::SeqCst),
+            );
+            let said = match (taken, kept) {
+                (false, _) => "Interrupted.",
+                (true, true) => {
                     "Interrupted. Its state locks could not be released (see above): run \
                          `oxid state unlock --run <id>`, or other runs wait for them to expire."
                 }
-                false => "Interrupted. State locks were released.",
+                (true, false) => "Interrupted. State locks were released.",
             };
             eprintln!("\n{}", said.yellow());
             telemetry::exit(130);
@@ -3908,7 +3915,18 @@ fn stale_hint(
 /// `call` (a state call at the end of a run: its run row, releasing its locks) bounded on the
 /// client side, so a database gone silent does not hang the exit.
 async fn bounded_call<T>(call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    let deadline = std::time::Duration::from_secs(30);
+    // The pool's wait for a connection (PostgreSQL, `OXID_PG_ACQUIRE_TIMEOUT_SECS`), then 30 s
+    // for the statement itself.
+    #[cfg(feature = "postgres")]
+    let acquire = state::postgres::acquire_timeout(
+        std::env::var(state::postgres::ACQUIRE_TIMEOUT_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .unwrap_or(std::time::Duration::from_secs(30));
+    #[cfg(not(feature = "postgres"))]
+    let acquire = std::time::Duration::from_secs(30);
+    let deadline = acquire + std::time::Duration::from_secs(30);
     match tokio::time::timeout(deadline, call).await {
         Ok(done) => done,
         Err(_) => bail!("the state database did not answer within {deadline:?}"),
@@ -4975,13 +4993,26 @@ impl RemoveOxidSecrets for std::process::Command {
     }
 }
 
+/// Write `data` to `path`, owner-only, whole or not at all: a new private file beside it, then
+/// renamed over it, so a process stopped midway (a second Ctrl-C while the errored file is
+/// rewritten) leaves the old file or the new one, never none or a truncated one.
 fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
-    let _ = std::fs::remove_file(path);
-    let mut file = private_fs::create_new(path)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    Ok(())
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let written = (|| {
+        let mut file = private_fs::create_new(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    Ok(written?)
 }
 
 fn cmd_show(plan_file: &str, json: bool) -> Result<()> {
@@ -5767,14 +5798,21 @@ async fn check_pending(
     let Some(plan) = plan else {
         return Ok(());
     };
+    // Every row the apply writes, as it locks them: a move's both addresses, a refreshed or
+    // imported no-op, and the deposed objects it destroys.
     let changing: Vec<&str> = (plan.changes.iter())
         .filter(|c| {
-            !matches!(
-                c.action,
-                executor::engine::ResourceAction::NoOp | executor::engine::ResourceAction::Read
-            )
+            c.moved_from.is_some()
+                || c.refreshed
+                || c.importing.is_some()
+                || !matches!(
+                    c.action,
+                    executor::engine::ResourceAction::NoOp | executor::engine::ResourceAction::Read
+                )
         })
-        .map(|c| c.address.as_str())
+        .flat_map(|c| [Some(c.address.as_str()), c.moved_from.as_deref()])
+        .flatten()
+        .chain(plan.deposed.iter().map(|d| d.address.as_str()))
         .collect();
     refuse_in_flight(backend, workspace_id, &pending, &changing).await?;
     let blocked: Vec<&str> = plan
@@ -5813,9 +5851,11 @@ async fn check_pending(
 }
 
 /// Refuse any change at `changing` (addresses) where `pending` (non-deposed rows, from
-/// `list_pending_ops`) has an operation of a run still marked `running`: its locks expired, but
-/// it may be asleep or stopped with the provider call still in flight. Once that run is known
-/// dead (marked crashed), its rows are resolved as any crashed run's.
+/// `list_pending_ops`) has an operation of a run that may still be in flight: one marked
+/// `running`, or crashed because its locks expired (`lease_expired`: its process may be asleep
+/// or stopped, with the provider call still going). `oxid state unlock --run` (the process is
+/// gone) or `oxid state pending clear` resolves it; then its rows are handled as any crashed
+/// run's.
 async fn refuse_in_flight(
     backend: &dyn StateBackend,
     workspace_id: &str,
@@ -5828,10 +5868,17 @@ async fn refuse_in_flight(
     if touched.is_empty() {
         return Ok(());
     }
-    let running: std::collections::HashSet<String> = (backend.list_runs(workspace_id, 1000))
+    let mut ids: Vec<String> = touched.iter().filter_map(|p| p.run_id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    let running: std::collections::HashSet<String> = (backend.get_runs(workspace_id, &ids))
         .await?
         .into_iter()
-        .filter(|r| r.status == state::models::run_status::RUNNING)
+        .filter(|r| {
+            r.status == state::models::run_status::RUNNING
+                || (r.status == state::models::run_status::CRASHED
+                    && r.error_code.as_deref() == Some("lease_expired"))
+        })
         .map(|r| r.id)
         .collect();
     let in_flight: Vec<&state::models::PendingOp> = (touched.into_iter())
@@ -5858,17 +5905,21 @@ async fn refuse_in_flight(
     let unlock: Vec<String> = (runs.iter())
         .map(|r| format!("`oxid state unlock --run {r}`"))
         .collect();
+    let clear: Vec<String> = (addresses.iter())
+        .map(|a| format!("`oxid state pending clear {a}`"))
+        .collect();
     Err(state::error::Refused::with_details(
         "pending_operations",
         format!(
-            "Refusing to change {}: another run's operation there is unfinished and its run is \
-             still marked running (its locks expired, so it may be asleep or stopped, with the \
-             provider call still in flight): {}. Wait for it to finish. If its process is gone, \
-             run {} (it is then marked crashed, and `oxid plan` says what to do about each \
-             operation).",
+            "Refusing to change {}: another run's operation there is unfinished, and that run \
+             may still be going (its locks expired, so it may be asleep or stopped, with the \
+             provider call still in flight): {}. Wait for it to finish. Once its process is \
+             known to be gone, run {} (then `oxid plan` says what to do about each operation), \
+             or resolve the operation by hand and run {}.",
             addresses.join(", "),
             ops.join(", "),
-            unlock.join(", ")
+            unlock.join(", "),
+            clear.join(", ")
         ),
         serde_json::json!({ "pending": addresses, "runs": runs }),
     ))
@@ -6244,6 +6295,10 @@ async fn acquire_run_locks(
     // once the locks are taken, by `hold_locks` (see `state::lock::signalled`).
     macro_rules! wait {
         ($d:expr) => {
+            // One that came during the attempt (unix notes it as it is delivered).
+            if state::lock::signalled() {
+                return Err(state::lock::Interrupted.into());
+            }
             tokio::select! {
                 _ = tokio::time::sleep($d) => {}
                 _ = interrupts.next() => return Err(state::lock::Interrupted.into()),
@@ -6260,7 +6315,10 @@ async fn acquire_run_locks(
             )
             .await
         {
-            Ok(locks) => return Ok(locks),
+            Ok(locks) => {
+                LOCKS_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(locks);
+            }
             Err(e) => e,
         };
         let waited = started.elapsed();
@@ -6336,6 +6394,10 @@ async fn with_workspace_lock<T>(
     release_run_locks(backend, &locks).await;
     done
 }
+
+/// Set once [`acquire_run_locks`] took locks: an interrupted command that took none does not say
+/// it released them.
+static LOCKS_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set when [`release_run_locks`] failed: an interrupted run then does not say its locks were
 /// released.
@@ -6436,102 +6498,6 @@ async fn store_outputs(
         }
         done => done.context("Failed to remove outputs no longer in the configuration")?,
     };
-    // Before the rows are read: the values are stored only if no write comes in between.
-    let serial = backend.workspace_serial(workspace_id).await?;
-    // Typed with their schemas' types, and marked as stored and by the schemas.
-    let types = executor::engine::EvalScope::default().with_types(types);
-    let resource_states: Arc<dashmap::DashMap<String, crate::cty::Value>> =
-        Arc::new(dashmap::DashMap::new());
-    let resources = backend
-        .list_resources(
-            workspace_id,
-            &crate::state::models::ResourceFilter::default(),
-        )
-        .await?;
-    for r in &resources {
-        if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
-            // A value `ignore_changes` keeps marked whole keeps its parts marked, as plan and
-            // apply read it (see `kept_parts`).
-            let module =
-                executor::engine::module_config(workspace, &config_path_of(&r.module_path));
-            let ignore = (module.into_iter().flat_map(|m| &m.resources))
-                .find(|c| c.resource_type == r.resource_type && c.name == r.resource_name)
-                .filter(|_| r.resource_mode != "data")
-                .map(|c| c.lifecycle.ignore_changes.as_slice())
-                .unwrap_or_default();
-            let mut marks = r.sensitive_attrs.clone();
-            marks.extend(executor::engine::kept_parts(
-                &r.sensitive_attrs,
-                &attrs,
-                ignore,
-            ));
-            let state = types.state_value(&r.address, &attrs, &marks);
-            resource_states.insert(r.address.clone(), state);
-        }
-    }
-    for (address, state) in data_states {
-        // With the marks the plan gave it (its configuration's too).
-        let change = plan.changes.iter().find(|c| &c.address == address);
-        let marks = change
-            .map(|c| c.new_sensitive.as_slice())
-            .unwrap_or_default();
-        resource_states.insert(address.clone(), types.state_value(address, state, marks));
-    }
-
-    let var_defaults = executor::engine::build_variable_defaults(workspace)?;
-    let provider_map = executor::engine::build_provider_map(workspace);
-    // The instances the plan expanded, and its phase (`plantimestamp()` the plan's).
-    let built =
-        executor::engine::plan_graph(workspace, &provider_map, &var_defaults, plan, &types)?;
-    let env = executor::functions::FnEnv::new(
-        executor::functions::Phase::Apply,
-        plan.plan_timestamp.unwrap_or_else(chrono::Utc::now),
-    );
-    let root = executor::engine::EvalScope::from_workspace(workspace)
-        .with_graph(&built.graph)
-        .with_secrets(executor::engine::row_secrets(&resources))
-        .with_fn_env(env);
-    let root = executor::engine::NodeScopes::new(root, &built.scopes);
-    let scope = Arc::clone(root.root());
-    // A fresh context each time: a context keeps the values of the locals it evaluated.
-    let context = || {
-        executor::engine::EvalContext::with_states(
-            var_defaults.clone(),
-            Arc::clone(&resource_states),
-        )
-        .with_scope(Arc::clone(&scope))
-    };
-    // A data source read at apply has the marks of the configuration it was read with, which
-    // may be known only now (a function of a value unknown at plan): its configuration is
-    // evaluated again, as apply did. Until no marks are added (one reads another).
-    for _ in 0..data_states.len() {
-        let mut added = false;
-        for (address, state) in data_states {
-            let Some(config) = workspace
-                .data_sources
-                .iter()
-                .find(|d| format!("data.{}.{}", d.resource_type, d.name) == *address)
-            else {
-                continue;
-            };
-            let configured = executor::eval::attributes_to_value(&config.attributes, &context())
-                .with_context(|| format!("{address}: invalid configuration"))?;
-            let before = resource_states.get(address).map(|v| v.marked_paths());
-            let mut marks: Vec<String> = (configured.marked_paths().iter())
-                .filter_map(|(p, _)| p.to_mark_text())
-                .collect();
-            let change = plan.changes.iter().find(|c| &c.address == address);
-            marks.extend(change.into_iter().flat_map(|c| c.new_sensitive.clone()));
-            let value = types.state_value(address, state, &marks);
-            added |= before.as_ref() != Some(&value.marked_paths());
-            resource_states.insert(address.clone(), value);
-        }
-        if !added {
-            break;
-        }
-    }
-    let eval_ctx = context();
-
     let outputs: Vec<_> = workspace
         .outputs
         .iter()
@@ -6543,40 +6509,206 @@ async fn store_outputs(
         return Ok(());
     }
 
-    // Every output is evaluated (and refused) before any is shown or stored.
     // From here an error is an output's own: the summary is not printed.
     let pending = summary.0.take();
-    let mut values = Vec::new();
-    let mut json_outputs = Vec::new();
-    for output in outputs {
-        // Preconditions first, as in OpenTofu: they guard the value.
-        executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
-        let typed = executor::eval::eval(&output.value, &eval_ctx)
-            .with_context(|| format!("output \"{}\"", output.name))?;
-        // Again: a value unknown at plan (a data source read at apply, a function of an
-        // unknown) may carry its marks only now.
-        executor::engine::refuse_sensitive_output(output, &typed)?;
-        let mut value = executor::eval::to_json(&typed)
-            .with_context(|| format!("output \"{}\"", output.name))?;
-        // An object found gone reads as unknown: stored null, as OpenTofu stores an output it
-        // cannot know (`UnknownAsNull`).
-        if plan.refresh_only {
-            null_unknowns(&mut value);
+    // Failures to store, reported together; and outputs shown but not stored (another run's
+    // writes, or not this login's to write), which `-json` does not report as outputs.
+    let mut unstored: Vec<String> = Vec::new();
+    let mut not_stored = !store && write;
+    let mut attempt = 0;
+    let (mut values, json_outputs) = loop {
+        // Before the rows are read: the values are stored only if no write comes in between.
+        let serial = backend.workspace_serial(workspace_id).await?;
+        // Typed with their schemas' types, and marked as stored and by the schemas.
+        let types = executor::engine::EvalScope::default().with_types(types.clone());
+        let resource_states: Arc<dashmap::DashMap<String, crate::cty::Value>> =
+            Arc::new(dashmap::DashMap::new());
+        let resources = backend
+            .list_resources(
+                workspace_id,
+                &crate::state::models::ResourceFilter::default(),
+            )
+            .await?;
+        for r in &resources {
+            if let Ok(attrs) = serde_json::from_str::<serde_json::Value>(&r.attributes_json) {
+                // A value `ignore_changes` keeps marked whole keeps its parts marked, as plan and
+                // apply read it (see `kept_parts`).
+                let module =
+                    executor::engine::module_config(workspace, &config_path_of(&r.module_path));
+                let ignore = (module.into_iter().flat_map(|m| &m.resources))
+                    .find(|c| c.resource_type == r.resource_type && c.name == r.resource_name)
+                    .filter(|_| r.resource_mode != "data")
+                    .map(|c| c.lifecycle.ignore_changes.as_slice())
+                    .unwrap_or_default();
+                let mut marks = r.sensitive_attrs.clone();
+                marks.extend(executor::engine::kept_parts(
+                    &r.sensitive_attrs,
+                    &attrs,
+                    ignore,
+                ));
+                let state = types.state_value(&r.address, &attrs, &marks);
+                resource_states.insert(r.address.clone(), state);
+            }
         }
-        if output::json_ui::enabled() {
-            let mut plain = value.clone();
-            crate::cty::json::strip_wrappers(&mut plain);
-            json_outputs.push((output.name.clone(), plain, typed.ty().to_json()));
+        for (address, state) in data_states {
+            // With the marks the plan gave it (its configuration's too).
+            let change = plan.changes.iter().find(|c| &c.address == address);
+            let marks = change
+                .map(|c| c.new_sensitive.as_slice())
+                .unwrap_or_default();
+            resource_states.insert(address.clone(), types.state_value(address, state, marks));
         }
-        if executor::unknown::contains_unknown(&value) {
-            bail!(
-                "output \"{}\" is still unknown after apply (it references something that was not created or read)",
-                output.name
-            );
-        }
-        values.push((output, value, typed.ty().to_json().to_string()));
-    }
 
+        let var_defaults = executor::engine::build_variable_defaults(workspace)?;
+        let provider_map = executor::engine::build_provider_map(workspace);
+        // The instances the plan expanded, and its phase (`plantimestamp()` the plan's).
+        let built =
+            executor::engine::plan_graph(workspace, &provider_map, &var_defaults, plan, &types)?;
+        let env = executor::functions::FnEnv::new(
+            executor::functions::Phase::Apply,
+            plan.plan_timestamp.unwrap_or_else(chrono::Utc::now),
+        );
+        let root = executor::engine::EvalScope::from_workspace(workspace)
+            .with_graph(&built.graph)
+            .with_secrets(executor::engine::row_secrets(&resources))
+            .with_fn_env(env);
+        let root = executor::engine::NodeScopes::new(root, &built.scopes);
+        let scope = Arc::clone(root.root());
+        // A fresh context each time: a context keeps the values of the locals it evaluated.
+        let context = || {
+            executor::engine::EvalContext::with_states(
+                var_defaults.clone(),
+                Arc::clone(&resource_states),
+            )
+            .with_scope(Arc::clone(&scope))
+        };
+        // A data source read at apply has the marks of the configuration it was read with, which
+        // may be known only now (a function of a value unknown at plan): its configuration is
+        // evaluated again, as apply did. Until no marks are added (one reads another).
+        for _ in 0..data_states.len() {
+            let mut added = false;
+            for (address, state) in data_states {
+                let Some(config) = workspace
+                    .data_sources
+                    .iter()
+                    .find(|d| format!("data.{}.{}", d.resource_type, d.name) == *address)
+                else {
+                    continue;
+                };
+                let configured =
+                    executor::eval::attributes_to_value(&config.attributes, &context())
+                        .with_context(|| format!("{address}: invalid configuration"))?;
+                let before = resource_states.get(address).map(|v| v.marked_paths());
+                let mut marks: Vec<String> = (configured.marked_paths().iter())
+                    .filter_map(|(p, _)| p.to_mark_text())
+                    .collect();
+                let change = plan.changes.iter().find(|c| &c.address == address);
+                marks.extend(change.into_iter().flat_map(|c| c.new_sensitive.clone()));
+                let value = types.state_value(address, state, &marks);
+                added |= before.as_ref() != Some(&value.marked_paths());
+                resource_states.insert(address.clone(), value);
+            }
+            if !added {
+                break;
+            }
+        }
+        let eval_ctx = context();
+
+        // Every output is evaluated (and refused) before any is shown or stored.
+        let mut values = Vec::new();
+        let mut json_outputs = Vec::new();
+        for &output in &outputs {
+            // Preconditions first, as in OpenTofu: they guard the value.
+            executor::engine::check_output_preconditions(output, &eval_ctx, true)?;
+            let typed = executor::eval::eval(&output.value, &eval_ctx)
+                .with_context(|| format!("output \"{}\"", output.name))?;
+            // Again: a value unknown at plan (a data source read at apply, a function of an
+            // unknown) may carry its marks only now.
+            executor::engine::refuse_sensitive_output(output, &typed)?;
+            let mut value = executor::eval::to_json(&typed)
+                .with_context(|| format!("output \"{}\"", output.name))?;
+            // An object found gone reads as unknown: stored null, as OpenTofu stores an output it
+            // cannot know (`UnknownAsNull`).
+            if plan.refresh_only {
+                null_unknowns(&mut value);
+            }
+            if output::json_ui::enabled() {
+                let mut plain = value.clone();
+                crate::cty::json::strip_wrappers(&mut plain);
+                json_outputs.push((output.name.clone(), plain, typed.ty().to_json()));
+            }
+            if executor::unknown::contains_unknown(&value) {
+                bail!(
+                    "output \"{}\" is still unknown after apply (it references something that was not created or read)",
+                    output.name
+                );
+            }
+            values.push((output, value, typed.ty().to_json().to_string()));
+        }
+
+        // Stored together; failures to store are reported together.
+        let mut stored = Vec::new();
+        for (output, value, output_type) in &values {
+            if !store {
+                break;
+            }
+            let planned = plan.outputs.iter().find(|p| p.name == output.name);
+            let sensitive = output.sensitive || planned.is_some_and(|p| p.sensitive);
+            let value_str = serde_json::to_string(value)?;
+            match executor::journal::assert_no_ephemeral_bytes(&value_str) {
+                Ok(()) => stored.push((
+                    output.name.clone(),
+                    value_str,
+                    sensitive,
+                    output_type.clone(),
+                )),
+                Err(e) => unstored.push(format!("output \"{}\": {e:#}", output.name)),
+            }
+        }
+        if stored.is_empty() {
+            break (values, json_outputs);
+        }
+        let raced = |kind| executor::test_fault(kind, "run");
+        // Test hooks (debug builds): another run commits in between, once or every time.
+        let set = match raced("outputs-raced") || (attempt == 0 && raced("outputs-raced-once")) {
+            true => Ok(false),
+            false => (backend.set_outputs_if_serial(workspace_id, &stored, fence, serial)).await,
+        };
+        match set {
+            Ok(true) => break (values, json_outputs),
+            // Another run committed while they were evaluated: evaluated again from its rows,
+            // once.
+            Ok(false) if attempt == 0 => {
+                attempt += 1;
+                unstored.clear();
+                continue;
+            }
+            // Values from rows another run keeps changing: the next apply stores them.
+            Ok(false) => {
+                eprintln!(
+                    "{} root outputs were not stored: another run wrote this workspace's state \
+                     while they were evaluated, twice, so they may not match it. The next apply \
+                     stores them.",
+                    "warning:".yellow().bold()
+                );
+                not_stored = true;
+                break (values, json_outputs);
+            }
+            // Not this login's to write (design 0008, 22.6).
+            Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => {
+                eprintln!(
+                    "{} root outputs were not stored: {e:#}",
+                    "warning:".yellow().bold()
+                );
+                not_stored = true;
+                break (values, json_outputs);
+            }
+            Err(e) => {
+                unstored.push(format!("{e:#}"));
+                break (values, json_outputs);
+            }
+        }
+    };
     Summary(pending, counts).print();
     // By name, as OpenTofu lists them.
     values.sort_by(|(a, ..), (b, ..)| a.name.cmp(&b.name));
@@ -6588,10 +6720,7 @@ async fn store_outputs(
         .map(|(o, ..)| o.name.len())
         .max()
         .unwrap_or(10);
-    // Stored together; failures to store are reported together.
-    let mut unstored = Vec::new();
-    let mut stored = Vec::new();
-    for (output, value, output_type) in values {
+    for (output, value, _) in values {
         // As the plan decided: declared sensitive, or stored sensitive (it stays so, masked and
         // encrypted). An undeclared reference to a secret was refused above.
         let planned = plan.outputs.iter().find(|p| p.name == output.name);
@@ -6612,39 +6741,11 @@ async fn store_outputs(
             output::formatter::format_output_value(&value, 0)
         };
         println!("{:<width$} = {}", output.name, display, width = name_width);
-
-        let value_str = serde_json::to_string(&value)?;
-        if !store {
-            continue;
-        }
-        match executor::journal::assert_no_ephemeral_bytes(&value_str) {
-            Ok(()) => stored.push((output.name.clone(), value_str, sensitive, output_type)),
-            Err(e) => unstored.push(format!("output \"{}\": {e:#}", output.name)),
-        }
-    }
-    if !stored.is_empty() {
-        match backend
-            .set_outputs_if_serial(workspace_id, &stored, fence, serial)
-            .await
-        {
-            Ok(true) => {}
-            // Values from rows another run has changed since: the next apply stores them.
-            Ok(false) => eprintln!(
-                "{} root outputs were not stored: another run wrote this workspace's state \
-                 while they were evaluated, so they may not match it. The next apply stores \
-                 them.",
-                "warning:".yellow().bold()
-            ),
-            // Not this login's to write (design 0008, 22.6).
-            Err(e) if agent::codes::resolve(&e) == "write_not_permitted" => eprintln!(
-                "{} root outputs were not stored: {e:#}",
-                "warning:".yellow().bold()
-            ),
-            Err(e) => unstored.push(format!("{e:#}")),
-        }
     }
     if output::json_ui::enabled() {
-        // Sensitive as the plan decided (see above).
+        // Sensitive as the plan decided (see above). Not stored (said above): not reported as
+        // the workspace's outputs.
+        let json_outputs = if not_stored { Vec::new() } else { json_outputs };
         let shown: Vec<(String, bool, serde_json::Value, serde_json::Value)> = json_outputs
             .into_iter()
             .map(|(name, value, ty)| {
@@ -7074,7 +7175,10 @@ async fn cmd_destroy(
             .into_iter()
             .filter(|p| p.action != state::models::DEPOSED_ACTION)
             .collect();
-        let changing: Vec<&str> = (to_destroy.iter().chain(&forgotten))
+        // With the stored addresses of the moved ones, as it locks them.
+        let listed = to_destroy.iter().chain(&forgotten);
+        let changing: Vec<&str> = (listed.clone())
+            .chain(listed.filter_map(|a| moves.get(a)))
             .map(String::as_str)
             .collect();
         if let Err(e) = refuse_in_flight(&*backend, &ws.id, &pending, &changing).await {
@@ -8382,25 +8486,34 @@ async fn cmd_state_migrate(cli: &Cli, dry_run: bool) -> Result<()> {
         StateBackendConfig::Sqlite { path } => Some(format!("{}/{path}", cli.working_dir)),
         StateBackendConfig::Postgres { .. } => None,
     };
-    let versions = match &sqlite {
+    let (versions, functions) = match &sqlite {
         // Every migration is pending for a database that does not exist.
         Some(path) if dry_run && !Path::new(path).exists() => {
             let all = state::migration::SQLITE_MIGRATIONS.iter().map(|(v, _)| *v);
-            all.collect()
+            (all.collect(), None)
         }
         _ => {
-            open_backend(&cli.working_dir)
-                .await?
-                .migrate(dry_run)
-                .await?
+            let backend = open_backend(&cli.working_dir).await?;
+            // Before `migrate`, which installs them (PostgreSQL).
+            let functions = backend.functions_update().await?;
+            (backend.migrate(dry_run).await?, functions)
         }
     };
     cli_json::emit(cli_json::StateMigrate {
         dry_run,
         versions: versions.clone(),
+        functions: functions.map(|(from, to)| cli_json::FunctionsUpdate { from, to }),
     });
+    if let Some((from, to)) = functions {
+        match dry_run {
+            true => println!("  Would update the write functions {from} -> {to}"),
+            false => println!("  Updated the write functions {from} -> {to}"),
+        }
+    }
     if versions.is_empty() {
-        println!("The state database is up to date: no migration to apply.");
+        if functions.is_none() {
+            println!("The state database is up to date: no migration to apply.");
+        }
         return Ok(());
     }
     let verb = match dry_run {

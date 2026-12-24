@@ -262,7 +262,10 @@ async fn test_new_function_bodies_reach_a_database_migrated_by_0_11_1() {
     .await;
 
     let next = PostgresBackend::connect(&env.url, &s).await.unwrap();
+    // `state migrate --dry-run` can tell the update is due.
+    assert_eq!(next.functions_update().await.unwrap(), Some((1, 2)));
     next.initialize().await.unwrap();
+    assert_eq!(next.functions_update().await.unwrap(), None);
     assert_eq!(env.bundle_comment().await, json!("oxid write functions 2"));
     assert_eq!(sql(&env.pool, &finish).await, "OXW03");
     assert_eq!(
@@ -714,6 +717,27 @@ async fn expired_locks_mark_runs_crashed(b: &dyn StateBackend) {
     let runs = b.list_runs(&ws, 10).await.unwrap();
     assert_eq!(status(&runs, &dead_run), "crashed");
     assert_eq!(status(&runs, &alive_run), "running");
+    // Marked as a lost lease (it may still have been running), not as a death seen on its host.
+    let dead = runs.iter().find(|r| r.id == dead_run).unwrap();
+    assert_eq!(dead.error_code.as_deref(), Some("lease_expired"));
+    assert!(dead
+        .error_message
+        .as_deref()
+        .is_some_and(|m| m.contains("expired")));
+    let alive = runs.iter().find(|r| r.id == alive_run).unwrap();
+    assert_eq!(alive.error_code, None);
+    // `state unlock --run` (or the holder seen dead on its host) settles it: gone, not in flight.
+    b.release_holder(&ws, &dead.holder.clone().unwrap())
+        .await
+        .unwrap();
+    let after = b
+        .get_runs(&ws, std::slice::from_ref(&dead_run))
+        .await
+        .unwrap();
+    assert_eq!(
+        (after[0].status.as_str(), after[0].error_code.as_deref()),
+        ("crashed", Some("unlocked"))
+    );
 }
 
 /// #57: root outputs are stored only while the workspace's serial is the one read before the
@@ -762,6 +786,78 @@ async fn outputs_compare_and_set(b: &dyn StateBackend) {
         (o.output_value.as_str(), o.output_type.as_deref()),
         ("\"fresh\"", Some("\"string\""))
     );
+}
+
+/// `get_runs`: the runs with those ids in every status, refused and plan runs too, with their
+/// error codes; nothing for no ids or another workspace's.
+#[tokio::test]
+async fn test_get_runs_postgres() {
+    let Some(env) = Env::new().await else { return };
+    get_runs(&env.admin).await;
+    // A scoped writer reads them as list_runs does.
+    let w = env.writer("w", whole("*")).await;
+    get_runs(&w.backend).await;
+    env.drop().await;
+}
+
+#[tokio::test]
+async fn test_get_runs_sqlite() {
+    let b = oxid::state::sqlite::SqliteBackend::open_memory().unwrap();
+    b.initialize().await.unwrap();
+    get_runs(&b).await;
+}
+
+async fn get_runs(b: &dyn StateBackend) {
+    let name = uuid::Uuid::new_v4().simple().to_string();
+    let ws = b.create_workspace(&name).await.unwrap();
+    let other = b.create_workspace(&format!("{name}x")).await.unwrap();
+    let running = b.start_run(&ws, "apply", 0, &prov()).await.unwrap();
+    let refused = b
+        .record_refused_run(&ws, "apply", &prov(), "lock_held", "held")
+        .await
+        .unwrap();
+    let plan = b.record_plan_run(&ws, &prov(), 1).await.unwrap();
+    let elsewhere = b.start_run(&other, "apply", 0, &prov()).await.unwrap();
+    assert!(b.get_runs(&ws, &[]).await.unwrap().is_empty());
+    let ids = [&running, &refused, &plan, &elsewhere].map(|s| s.to_string());
+    let mut got: Vec<_> = (b.get_runs(&ws, &ids).await.unwrap().into_iter())
+        .map(|r| (r.id, r.status, r.error_code))
+        .collect();
+    got.sort();
+    let mut want = vec![
+        (running, "running".to_string(), None),
+        (
+            refused,
+            "refused".to_string(),
+            Some("lock_held".to_string()),
+        ),
+        (plan, "succeeded".to_string(), None),
+    ];
+    want.sort();
+    assert_eq!(got, want);
+}
+
+/// A run born finished (refused, plan -out) is begun and completed in one transaction: a
+/// failure between the two leaves no running row behind.
+#[tokio::test]
+async fn test_born_finished_run_is_atomic() {
+    let Some(env) = Env::new().await else { return };
+    let ws = env.admin.create_workspace("w").await.unwrap();
+    std::env::set_var("OXID_TEST_FAULT", "fail-after-begin-run:run");
+    let refused = env
+        .admin
+        .record_refused_run(&ws, "apply", &prov(), "lock_held", "held")
+        .await;
+    std::env::remove_var("OXID_TEST_FAULT");
+    refused.unwrap_err();
+    assert_eq!(
+        env.scalar(&format!(
+            "SELECT count(*) FROM runs WHERE workspace_id = '{ws}'"
+        ))
+        .await,
+        json!(0)
+    );
+    env.drop().await;
 }
 
 // ─── Connections and migrations ───

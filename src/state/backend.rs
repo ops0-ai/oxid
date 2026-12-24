@@ -27,6 +27,12 @@ pub trait StateBackend: Send + Sync {
     /// oxid (`StateError::SchemaTooNew`).
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>>;
 
+    /// PostgreSQL: the installed and this oxid's version of the write functions when `migrate`
+    /// would install them again (no migration number: see `postgres_schema`), else `None`.
+    async fn functions_update(&self) -> Result<Option<(i64, i64)>> {
+        Ok(None)
+    }
+
     // ─── Workspace Operations ───────────────────────────────────────────────
 
     /// Create a new workspace. Returns the workspace ID.
@@ -445,6 +451,10 @@ pub trait StateBackend: Send + Sync {
 
     /// List recent runs for a workspace, newest first, without refused and plan runs.
     async fn list_runs(&self, workspace_id: &str, limit: usize) -> Result<Vec<RunRecord>>;
+
+    /// The runs of the workspace with these ids, in every status (refused and plan runs too),
+    /// in no particular order; ids that are not its runs are left out.
+    async fn get_runs(&self, workspace_id: &str, run_ids: &[String]) -> Result<Vec<RunRecord>>;
 
     // ─── Resource History ────────────────────────────────────────────────────
 
