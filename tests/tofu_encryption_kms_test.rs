@@ -803,7 +803,10 @@ fn an_external_command_that_fails_is_reported_with_its_stderr() {
         std::fs::write(&path, format!("cat >/dev/null\n{header}\necho '{out}'\n")).unwrap();
         body(
             "external",
-            &format!("command = [\"sh\", \"{}\"]", path.display()),
+            &format!(
+                "command = [\"sh\", \"{}\"]",
+                path.display().to_string().replace('\\', "/")
+            ),
         )
     };
     let trailing = script(
