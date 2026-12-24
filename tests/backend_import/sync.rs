@@ -27,11 +27,20 @@ fn sync_from_stdin_mirror_and_take_over() {
     assert!(t.contains("mirrors"), "{t}");
     // Plan and query work on a mirror.
     ok(oxid(&dir, &state, &["plan"], &net));
+    // Synced from standard input, with no state oxid can read where the configuration says:
+    // the take-over cannot check the live state, so it needs -force.
+    let t = fails(oxid(
+        &dir,
+        &state,
+        &["apply", "-auto-approve", "-take-over"],
+        &net,
+    ));
+    assert!(t.contains("Compare the serials by hand"), "{t}");
     // Taken over: oxid owns it, even though nothing changed.
     ok(oxid(
         &dir,
         &state,
-        &["apply", "-auto-approve", "-take-over"],
+        &["apply", "-auto-approve", "-take-over", "-force"],
         &net,
     ));
     ok(oxid(&dir, &state, &["apply", "-auto-approve"], &net));

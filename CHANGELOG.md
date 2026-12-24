@@ -135,18 +135,17 @@
   `oxid sync` was refused. `state pending clear` and `state encryption disable` no longer count
   either.
 - **`oxid state export` and `oxid apply -take-over` refuse when the Terraform state was written
-  after oxid last read it** (`backend_changed`). When the workspace was imported or synced from
-  a backend or a file, they read it first and name both serials; a different lineage, or a state
-  oxid cannot read, is refused too. In 0.11.0 `oxid state export | tofu state push -` silently
-  replaced a teammate's newer apply, because the export's serial is above it. A backend that
-  already holds what the export writes passes, and so does oxid's last export pushed there (each
-  export records its lineage, serial and a hash of its instance addresses, nothing secret), also
-  after oxid applied more. `-force` goes ahead; a state piped in on standard input is not
-  checked.
-- **`oxid state export` writes a serial 1000 above the highest one the workspace imported,
-  synced or wrote** (0.11.0: one above). No Terraform apply from the state oxid read reaches it,
-  so a later export or take-over can tell a pushed export from a teammate's apply. Terraform and
-  OpenTofu only require a higher serial on `state push`; the gap is harmless.
+  after oxid last read it** (`backend_changed`). In 0.11.0
+  `oxid state export | tofu state push -` silently replaced a teammate's newer apply, because
+  the export's serial is above it. Both
+  now read the state the configuration's backend holds (where `tofu state push` writes) and
+  pass only when it has the lineage oxid read and a serial no higher than the one oxid last
+  imported or synced, or exactly what this export writes. They fail closed, naming both serials:
+  a backend that cannot be read, settings given with `-backend-config` (oxid does not keep
+  them), backend settings changed since the import, or no state there while oxid holds one
+  imported from a file or standard input are refused too. After an export was pushed and oxid
+  changed the state again, the next export needs `-force`. `-force` goes ahead, and is refused
+  in agent mode (`approval_required`). `oxid state pull` is the same command.
 - Docs: where the state goes (`.oxid/oxid.db`, or `OXID_DATABASE_URL` set before the first
   `init`), `init` before `plan` in the preflight, how to stop Terraform writers per backend, that
   an imported workspace is writable at once, checking serials before a rollback push, and keeping

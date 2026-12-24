@@ -145,9 +145,10 @@ write access to the states table; on HCP Terraform, lock the workspace and turn 
 runs and run triggers (recreate its variable sets as `.tfvars` or environment variables). Also
 turn off the CI jobs that run `terraform apply`.
 
-`-take-over` reads the Terraform state first and refuses (`backend_changed`) when it was written
-after the last sync (a higher serial or another lineage) or cannot be read: sync again to bring
-in those changes. `-force` takes it over anyway.
+`-take-over` first reads the Terraform state the configuration's backend holds now, and refuses
+(`backend_changed`) unless it is one oxid has seen, with the same rules as `oxid state export`
+(below): sync again to bring in a newer one. `-force` takes it over anyway. The check is one
+read just before the take-over, so stop Terraform's writers first: a write after it is not seen.
 
 From then on oxid owns the workspace, and `sync` refuses to overwrite it (`mirror_workspace`), as it does after any oxid write to a workspace (an apply, a `state` edit).
 `oxid state export` is not such a write: a mirror stays a mirror after it.
@@ -162,11 +163,10 @@ backend's credentials and network access.
 ## 5. Going back
 
 `oxid state export` writes the selected workspace's state as a Terraform state file. A workspace
-imported from Terraform state keeps that state's lineage, and each export writes a serial 1000
+imported from Terraform state keeps that state's lineage, and each export writes a serial one
 above the highest one oxid imported, synced or wrote, so a plain push takes it, also right after
-the import. Terraform and OpenTofu only need a higher serial on push, so the gap is harmless, and
-no Terraform apply from the state oxid read reaches that serial: oxid can tell its own pushed
-export from a teammate's apply (below).
+the import. A Terraform apply between the export and the push makes `tofu state push` refuse it,
+as for any older state.
 
 ```bash
 oxid state export -out=oxid.tfstate
@@ -175,21 +175,26 @@ tofu state push oxid.tfstate       # no -force needed
 tofu plan                          # No changes.
 ```
 
-- **Nothing written since?** A push of the export replaces whatever the backend holds. So when
-  the workspace was imported or synced from a backend or a file, `oxid state export` reads that
-  state first and refuses (`backend_changed`, naming both serials) when it was written after oxid
-  last read it (a higher serial or another lineage). Two states pass: one that already holds
-  what this export writes, and oxid's last export as a push leaves it (that export's lineage,
-  its serial or two above it, and the same resource instances). So export, push and keep working
-  in oxid needs no `-force`, and a Terraform apply after the push is still refused. Only the
-  last export counts: another export after the push, not pushed itself, makes the pushed state
-  look like an outside write. It also refuses when it cannot read the state (the backend block
-  was removed, settings given only with `-backend-config`, no credentials). On a mirror,
-  `oxid sync` brings in the changes; otherwise compare the two (`tofu state pull`,
-  `oxid state list`) before you pass `-force`, which exports anyway. A state piped in on
-  standard input is not checked: compare `tofu state pull | jq .serial` with the serial oxid
-  recorded (the `state_source` in `oxid query "SELECT operation, provenance_json FROM runs"`)
-  before you push.
+- **Nothing written since?** A push replaces whatever the backend holds, so `oxid state export`
+  first reads the Terraform state the configuration's backend holds now (where `tofu state push`
+  writes) and refuses (`backend_changed`, naming both serials) unless:
+  - it has the lineage oxid read, and a serial no higher than the one oxid last imported or
+    synced; or
+  - its resources and outputs are exactly what this export writes (an export already pushed).
+
+  It refuses, failing closed, when it cannot tell:
+  - the backend cannot be read (no credentials, unreachable, the block removed);
+  - the workspace was imported with `-backend-config` settings, which oxid does not keep;
+  - the backend settings changed since the import;
+  - the backend holds no state while oxid holds one it imported from a file or standard input
+    (`oxid sync FILE`, `tofu state pull | oxid sync -` with a backend oxid cannot read): oxid
+    cannot see the live state, so compare `tofu state pull | jq .serial` with the serial oxid
+    recorded (the `state_source` in `oxid query "SELECT operation, provenance_json FROM runs"`).
+
+  On a mirror, `oxid sync` brings in a newer state; otherwise compare the two (`tofu state
+  pull`, `oxid state list`) before you pass `-force`, which exports anyway. **After you pushed an
+  export and oxid changed the state again, the next export needs `-force`:** oxid cannot tell its
+  own earlier push from a teammate's apply. `-force` is for a human: it is refused in agent mode.
 - An empty workspace that was never imported or applied is not exported (its empty state pushed
   over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
 - When the configuration's `encryption` block has a `state` target with pbkdf2 and aes_gcm, the

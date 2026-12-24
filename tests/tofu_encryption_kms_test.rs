@@ -433,8 +433,9 @@ fn import_and_export(db: &Db, s: &Setup, tofu_state: &str) {
         "{plain:?}"
     );
     ok(p.run(&["plan", "-detailed-exitcode"], &[]));
-    // The export is encrypted as tofu writes it, and tofu reads it.
-    p.ok(&["state", "export", "-out=out.tfstate"]);
+    // The export is encrypted as tofu writes it, and tofu reads it (imported from a file this
+    // configuration does not name: no live state to check, -force).
+    p.ok(&["state", "export", "-force", "-out=out.tfstate"]);
     let out = std::fs::read_to_string(p.join("out.tfstate")).unwrap();
     let env: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(env["encryption_version"], "v0", "{out}");
