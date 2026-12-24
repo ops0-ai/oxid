@@ -69,19 +69,7 @@ pub struct Origin {
     /// The newest succeeded run that wrote state (not a plan or a pin change): its id and
     /// operation. The workspace mirrors Terraform state while that is a `sync`.
     pub last_write: Option<(String, String)>,
-    /// The newest succeeded `state export`'s [`EXPORTED_KEY`] (lineage, serial, addresses).
-    pub exported: Option<serde_json::Value>,
 }
-
-/// The key in a `state export` run's `provenance_json`: what it wrote, so that state pushed back
-/// to Terraform is known as oxid's own by the next export or take-over.
-pub const EXPORTED_KEY: &str = "exported";
-
-/// How far above the workspace serial (the highest it imported, synced or wrote) an export's
-/// serial is. A teammate's Terraform applies count up from the state oxid read, one or so each,
-/// so none lands on the export's serial or the two above it that `tofu state push` leaves.
-/// Terraform and OpenTofu need only a higher serial on push: a gap is harmless.
-pub const EXPORT_STEP: i64 = 1000;
 
 /// The run operations that are not oxid writing the state as its owner (`Origin::last_write`
 /// skips them), so none ends a `sync` mirror or blocks the next sync: an export's serial bump,
@@ -1625,10 +1613,9 @@ impl TfState {
             version: Some(4),
             // The OpenTofu language version oxid implements (Terraform 1.5 reads it too).
             terraform_version: Some(crate::config::loader::OPENTOFU_LANGUAGE_VERSION.to_string()),
-            // Far above every serial the workspace held or wrote (an imported state keeps its
-            // own): a push back over that state is accepted without `-force`, and no Terraform
-            // apply from that state reaches it, so it identifies this export ([`EXPORT_STEP`]).
-            serial: Some(workspace.serial + EXPORT_STEP),
+            // Above every serial the workspace held (an imported state keeps its own): a
+            // push back over that state is accepted without `-force`.
+            serial: Some(workspace.serial + 1),
             lineage: Some(workspace.lineage.clone()),
             outputs: tf_outputs,
             resources,

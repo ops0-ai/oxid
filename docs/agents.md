@@ -73,6 +73,7 @@ variables Claude Code, Gemini CLI, Cursor, Codex or `AI_AGENT` set; `OXID_AGENT_
 detection off). In agent mode these are refused, for a person to run instead:
 
 - `-allow-stale` and `-allow-stale-for` (overriding the stale-config guard), `apply -take-over`,
+  `-force` on `oxid state export` and `oxid apply` (overriding the `backend_changed` check),
   `oxid workspace pin` and `unpin`: `approval_required`;
 - `oxid state encryption rotate-key`, `rekey` and `disable`: `human_only_command`.
 

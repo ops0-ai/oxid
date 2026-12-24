@@ -119,12 +119,12 @@ fn keeps_lineage_and_serial(db: &Db) {
     p.ok(&["import", "tfstate", "adopt.tfstate"]);
     let row = p.query("SELECT lineage || ' ' || serial FROM workspaces WHERE name = 'default'");
     assert_eq!(row, [Some(format!("{lineage} 7"))]);
-    p.ok(&["state", "export", "-out", "back.tfstate"]);
+    // Imported from a file this configuration does not name: oxid cannot check the live
+    // state, so the export needs -force.
+    p.ok(&["state", "export", "-force", "-out", "back.tfstate"]);
     let back = json_file(&p, "back.tfstate");
     assert_eq!(back["lineage"], lineage);
-    // 1000 above the imported 7, not 8: no Terraform apply from serial 7 reaches it, so a push
-    // of it is known as oxid's own export later (`EXPORT_STEP`).
-    assert_eq!(back["serial"], 1007);
+    assert_eq!(back["serial"], 8);
     // Another state into the workspace, now not empty, is refused; its lineage stays.
     p.write(
         "other.tfstate",
@@ -191,13 +191,15 @@ fn tofu_round_trip(db: &Db) {
     std::fs::copy(t.path().join("terraform.tfstate"), p.join("adopt.tfstate")).unwrap();
     p.ok(&["init"]);
     p.ok(&["import", "tfstate", "adopt.tfstate"]);
-    p.ok(&["state", "export", "-out", "back1.tfstate"]);
+    // tofu's state is in another directory, which this configuration does not name: oxid
+    // cannot check it, so each export needs -force (tofu's own serial check still runs).
+    p.ok(&["state", "export", "-force", "-out", "back1.tfstate"]);
     let back1 = p.join("back1.tfstate");
     tf(&["state", "push", back1.to_str().unwrap()]);
     let changed = CONFIG.replace("\"v1\"", "\"v2\"");
     p.write("main.tf", &changed);
     p.ok(&["apply", "-auto-approve"]);
-    p.ok(&["state", "export", "-out", "back2.tfstate"]);
+    p.ok(&["state", "export", "-force", "-out", "back2.tfstate"]);
     let back2 = p.join("back2.tfstate");
     tf(&["state", "push", back2.to_str().unwrap()]);
     std::fs::write(t.path().join("main.tf"), changed).unwrap();
@@ -270,7 +272,8 @@ fn encrypted_round_trip(db: &Db) {
     let plan = project::text(&p.run(&["plan", "-detailed-exitcode"], &[]));
     assert!(plan.contains("No changes"), "{plan}");
     std::fs::rename(p.join("terraform.tfstate"), p.join("tofu.tfstate.orig")).unwrap();
-    p.ok(&["state", "export", "-out", "terraform.tfstate"]);
+    // tofu's state was moved aside, so nothing is there to check: -force.
+    p.ok(&["state", "export", "-force", "-out", "terraform.tfstate"]);
     let back = json_file(&p, "terraform.tfstate");
     let mut keys: Vec<&String> = back.as_object().unwrap().keys().collect();
     keys.sort();
@@ -336,8 +339,9 @@ fn legacy_imports(db: &Db) {
     let show: serde_json::Value = serde_json::from_str(&p.stdout(&["show", "-json"])).unwrap();
     let values = &show["values"]["root_module"]["resources"][0]["values"];
     assert_eq!(values["output"], serde_json::json!({"rev": "v1"}), "{show}");
-    // The output's type is kept: a list exports as a list.
-    p.ok(&["state", "export", "-out", "back.tfstate"]);
+    // The output's type is kept: a list exports as a list (imported from a file this
+    // configuration does not name, so -force).
+    p.ok(&["state", "export", "-force", "-out", "back.tfstate"]);
     let back = json_file(&p, "back.tfstate");
     assert_eq!(
         back["outputs"]["list"]["type"],

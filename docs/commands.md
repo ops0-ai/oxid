@@ -688,7 +688,7 @@ refusal, the target of an `encryption_enforced` one). Codes raised in 0.10 inclu
 work around it), `encryption_enforced`, and `internal` for an error with no code of its own;
 0.11 adds `stale_config` (its `details.stale` lists `{address, action, last_commit, last_run_id,
 last_writer, last_written_at, last_ci_run_url, current_commit, reason}`) and `pin_not_satisfied`
-([safe concurrency](concurrency.md)); `approval_required` (an override or pin change in agent
+([safe concurrency](concurrency.md)); `approval_required` (an override such as `-force`, or a pin change, in agent
 mode) and `human_only_command` (`state encryption rotate-key`, `rekey`, `disable` in agent mode);
 `encryption_key_missing`, `encryption_key_invalid`, `encryption_key_mismatch` and
 `encryption_value_invalid` ([encryption at rest](encryption.md#fail-closed)); `write_not_permitted`
@@ -902,21 +902,25 @@ tofu plan                                  # No changes.
 leaves a partial file and never replaces one: if a `terraform.tfstate` from before oxid is
 still there, move it away first (or export to another name). For a remote backend, push it after `init`:
 `terraform state push terraform.tfstate`. A workspace imported from Terraform state keeps that
-state's lineage and serial, and each export writes a serial 1000 above the highest one the
-workspace imported, synced or wrote (so above what `tofu state push` leaves in the backend), so
-the push needs no `-force`, also right after the import. Terraform and OpenTofu only require a
-higher serial on push, so the gap is harmless; it keeps a teammate's apply from the state oxid
-read from ever reaching an export's serial. Because such a push takes it without question, export first reads the Terraform state
-the workspace was imported or synced from (the configured backend, or the file) and refuses
-(`backend_changed`) when it was written after oxid last read it (a higher serial or another
-lineage, and neither what this export writes nor oxid's last export as a push leaves it: its
-lineage, its serial or two above it, and the same resource instances), or cannot be read;
-`oxid state export -force` exports anyway. Each export records that lineage, serial and a hash of
-its instance addresses in its run (nothing secret), so export, push and keep applying with oxid
-needs no `-force`. `oxid apply -take-over` runs the same check (`-force` too). A state piped in on standard
-input is not checked. A workspace imported by oxid 0.10 has its own random lineage: its first push
-needs `-force`. An empty workspace that was never imported or applied is not exported (its empty state
-pushed over Terraform's would remove every resource): `--allow-empty-state` writes it anyway.
+state's lineage and serial, and each export writes a serial one above every one before it (oxid
+raises the workspace's serial past what `tofu state push` leaves in the backend), so the push
+needs no `-force`, also right after the import, and a Terraform apply between export and push
+makes `tofu state push` refuse it. Because such a push takes it without question, export first
+reads the Terraform state the configuration's backend holds now (where `tofu state push` writes)
+and refuses (`backend_changed`) unless it has the lineage oxid read and a serial no higher than
+the one oxid last imported or synced, or exactly the resources and outputs this export writes
+(already pushed). It fails closed: refused too when that state cannot be read, when the
+workspace was imported with `-backend-config` (oxid does not keep those settings), when the
+backend settings changed since the import, and when the backend holds no state while oxid holds
+one (imported from a file or standard input). After an export was pushed and oxid changed the
+state again, the next export is refused the same way. `oxid state export -force` exports anyway,
+for a human only (refused in agent mode). `oxid apply -take-over` runs the same check just before
+it takes over (`-force` too); it is one read, not a lock on the backend. `oxid state pull` is
+this same command writing to stdout: it runs the check, records a `state export` run and raises
+the serial; use `oxid state list` or `oxid show` only to look. A workspace imported by oxid 0.10
+has its own random lineage: its first push needs `tofu state push -force`. An empty workspace
+that was never imported or applied is not exported (its empty state pushed over Terraform's would
+remove every resource): `--allow-empty-state` writes it anyway.
 
 When the configuration's `encryption` block (or `TF_ENCRYPTION`) has a `state` target with
 aes_gcm and a `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key, the export is

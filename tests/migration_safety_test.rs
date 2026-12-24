@@ -1,7 +1,8 @@
 //! Moving state between Terraform and oxid without losing a write, through the real binary on
 //! SQLite and PostgreSQL (`OXID_TEST_PG_URL`, own schema): `state export` keeps a `sync` mirror a
-//! mirror, and `state export` and `apply -take-over` refuse when the Terraform state they came
-//! from was written after oxid last read it (`-force` goes ahead). The S3 case is in
+//! mirror, and `state export` and `apply -take-over` read the state the configuration's backend
+//! holds now (where `tofu state push` writes) and refuse when oxid has not seen it, failing
+//! closed when it cannot tell (`-force` goes ahead, for a human only). S3 settings cases are in
 //! `backend_import/s3.rs`.
 
 mod common;
@@ -12,6 +13,7 @@ use project::{Db, Project};
 
 const ONE: &str = "resource \"terraform_data\" \"a\" {\n  input = \"x\"\n}\n";
 const TWO: &str = "resource \"terraform_data\" \"a\" {\n  input = \"x\"\n}\nresource \"terraform_data\" \"b\" {}\n";
+const REFUSED: &str = "was written after oxid last read it";
 
 /// Terraform state of [`ONE`], applied and exported by oxid (OpenTofu's format).
 fn tfstate() -> String {
@@ -31,14 +33,19 @@ fn teammate_write(json: &str) -> String {
     serde_json::to_string_pretty(&v).unwrap()
 }
 
-/// `json` after a teammate's in-place update: serial up by one, an attribute changed, the same
-/// resource instances.
+/// `json` after a teammate's in-place update: serial up by one, an attribute changed.
 fn teammate_update(json: &str) -> String {
     let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
     v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
     v["resources"][0]["instances"][0]["attributes"]["input"] =
         serde_json::json!({ "value": "changed by a teammate", "type": "string" });
     serde_json::to_string_pretty(&v).unwrap()
+}
+
+fn serial(json: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(json).unwrap()["serial"]
+        .as_u64()
+        .unwrap()
 }
 
 fn dbs() -> Vec<Db> {
@@ -51,8 +58,8 @@ fn dbs() -> Vec<Db> {
 fn export_keeps_a_mirror_a_mirror() {
     for db in dbs() {
         let p = Project::new(&db, ONE);
-        p.write("tf.tfstate", &tfstate());
-        p.ok(&["sync", "tf.tfstate"]);
+        p.write("terraform.tfstate", &tfstate());
+        p.ok(&["sync", "terraform.tfstate"]);
         p.write("main.tf", TWO);
         let t = p.fails(&["apply", "-auto-approve"]);
         assert!(t.contains("oxid apply -take-over"), "{t}");
@@ -61,7 +68,7 @@ fn export_keeps_a_mirror_a_mirror() {
         // Still a mirror: written by sync only.
         let t = p.fails(&["apply", "-auto-approve"]);
         assert!(t.contains("oxid apply -take-over"), "{t}");
-        p.ok(&["sync", "tf.tfstate"]);
+        p.ok(&["sync", "terraform.tfstate"]);
         p.ok(&["apply", "-auto-approve", "-take-over"]);
     }
 }
@@ -73,88 +80,176 @@ fn export_and_take_over_refuse_a_newer_terraform_write() {
         let imported = tfstate();
         p.write("terraform.tfstate", &imported);
         p.ok(&["init"]);
-        // Nothing written since the import: exported as before.
-        p.ok(&["state", "export", "-out=first.tfstate"]);
-        // A teammate applies with Terraform.
-        let theirs = teammate_write(&imported);
-        p.write("terraform.tfstate", &theirs);
-        let t = p.fails(&["state", "export"]);
-        let serial = serde_json::from_str::<serde_json::Value>(&imported).unwrap()["serial"]
-            .as_u64()
-            .unwrap();
-        assert!(
-            t.contains("was written after oxid last read it")
-                && t.contains(&format!("serial is {} now, above the {serial}", serial + 1))
-                && t.contains("-force"),
-            "{t}"
-        );
-        let t = p.fails(&["apply", "-auto-approve", "-take-over"]);
-        assert!(t.contains("was written after oxid last read it"), "{t}");
-        // Their state is untouched; -force goes ahead.
-        assert_eq!(
-            std::fs::read_to_string(p.join("terraform.tfstate")).unwrap(),
-            theirs
-        );
+        // Nothing written since the import: exported, one serial above it (tofu's own push
+        // guard still refuses this export over a later apply).
+        let first = p.stdout(&["state", "export"]);
+        assert_eq!(serial(&first), serial(&imported) + 1);
+        // An in-place update, then an apply that adds a resource: both refused.
+        for theirs in [teammate_update(&imported), teammate_write(&imported)] {
+            p.write("terraform.tfstate", &theirs);
+            let t = p.fails(&["state", "export"]);
+            assert!(
+                t.contains(REFUSED)
+                    && t.contains(&format!(
+                        "serial is {} now, above the {}",
+                        serial(&imported) + 1,
+                        serial(&imported)
+                    ))
+                    && t.contains("-force"),
+                "{t}"
+            );
+            let t = p.fails(&["apply", "-auto-approve", "-take-over"]);
+            assert!(t.contains(REFUSED), "{t}");
+            assert_eq!(
+                std::fs::read_to_string(p.join("terraform.tfstate")).unwrap(),
+                theirs
+            );
+        }
+        // -force goes ahead; a human only.
+        let t = text(&p.run(&["state", "export", "-force"], &[("OXID_AGENT_ID", "bot")]));
+        assert!(t.contains("is for a human to run"), "{t}");
         let ours = p.stdout(&["state", "export", "-force"]);
-        // Pushed: the file holds oxid's own export, so neither the next export nor a take-over
-        // overwrites anything of Terraform's, also once oxid changed more.
-        p.write("terraform.tfstate", &ours);
-        p.ok(&["apply", "-auto-approve", "-take-over"]);
-        p.write("main.tf", TWO);
-        p.ok(&["apply", "-auto-approve"]);
-        let ours = p.stdout(&["state", "export"]);
-        // As `tofu state push` leaves it: two above the export's serial.
-        let mut pushed: serde_json::Value = serde_json::from_str(&ours).unwrap();
-        pushed["serial"] = (pushed["serial"].as_u64().unwrap() + 2).into();
-        p.write("terraform.tfstate", &pushed.to_string());
-        p.write("main.tf", ONE);
-        p.ok(&["apply", "-auto-approve"]);
-        // Pushed, then a teammate applies: refused again.
-        let ours = p.stdout(&["state", "export"]);
+        // Pushed: the backend holds exactly what oxid exports, so the next export passes.
         p.write("terraform.tfstate", &ours);
         p.stdout(&["state", "export"]);
-        p.write("terraform.tfstate", &teammate_write(&ours));
+        // After more oxid work, oxid cannot tell its pushed export from a teammate's: -force.
+        p.ok(&["apply", "-auto-approve", "-take-over", "-force"]);
+        p.write("main.tf", TWO);
+        p.ok(&["apply", "-auto-approve"]);
         let t = p.fails(&["state", "export"]);
-        assert!(t.contains("was written after oxid last read it"), "{t}");
-        let t = p.fails(&["apply", "-auto-approve", "-take-over"]);
-        assert!(t.contains("was written after oxid last read it"), "{t}");
+        assert!(t.contains(REFUSED), "{t}");
         // Another lineage there is refused as well.
-        let other = ours.replace(
-            serde_json::from_str::<serde_json::Value>(&ours).unwrap()["lineage"]
-                .as_str()
-                .unwrap(),
-            "00000000-0000-0000-0000-000000000000",
+        let lineage = serde_json::from_str::<serde_json::Value>(&ours).unwrap()["lineage"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        p.write(
+            "terraform.tfstate",
+            &ours.replace(&lineage, "00000000-0000-0000-0000-000000000000"),
         );
-        p.write("terraform.tfstate", &other);
         let t = p.fails(&["state", "export"]);
         assert!(t.contains("its lineage is 00000000-"), "{t}");
     }
 }
 
-/// An export that was never pushed, then a teammate's in-place update (the same instances):
-/// the export's serial is far above the state's, so the update is not taken for that export.
+/// `tofu state pull | oxid sync -` records no place to read again: the check reads what the
+/// configuration names (here the local state file), which the teammate's apply changed.
 #[test]
-fn unpushed_export_then_teammate_update_is_refused() {
+fn stdin_import_checks_the_configured_state() {
+    for db in dbs() {
+        let p = Project::new(&db, ONE);
+        let imported = tfstate();
+        p.write("terraform.tfstate", &imported);
+        let mut sync = p.cmd(&["sync", "-"], &[]);
+        sync.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = sync.spawn().unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(imported.as_bytes())
+            .unwrap();
+        project::ok(child.wait_with_output().unwrap());
+        p.stdout(&["state", "export"]);
+        p.write("terraform.tfstate", &teammate_write(&imported));
+        let t = p.fails(&["state", "export"]);
+        assert!(t.contains(REFUSED), "{t}");
+    }
+}
+
+/// A snapshot file synced in a directory whose configuration names no state there: oxid
+/// cannot see the live state, so it refuses unless -force.
+#[test]
+fn snapshot_sync_is_refused_unless_forced() {
+    for db in dbs() {
+        let p = Project::new(&db, ONE);
+        p.write("snapshot.json", &tfstate());
+        p.ok(&["sync", "snapshot.json"]);
+        let t = p.fails(&["state", "export"]);
+        assert!(
+            t.contains("There is no Terraform state at")
+                && t.contains("Compare the serials by hand"),
+            "{t}"
+        );
+        p.stdout(&["state", "export", "-force"]);
+    }
+}
+
+/// Imported from the local file, then moved by `tofu init -migrate-state` to another path, where
+/// a teammate applied: the check reads the new path.
+#[test]
+fn moved_local_state_is_checked_where_it_is_now() {
     for db in dbs() {
         let p = Project::new(&db, ONE);
         let imported = tfstate();
         p.write("terraform.tfstate", &imported);
         p.ok(&["init"]);
-        let ours = p.stdout(&["state", "export"]);
-        let serial = |json: &str| {
-            serde_json::from_str::<serde_json::Value>(json).unwrap()["serial"]
-                .as_u64()
-                .unwrap()
-        };
-        assert_eq!(serial(&ours), serial(&imported) + 1000, "{ours}");
-        // Not pushed: tofu still holds the imported state, and a teammate updates in place.
-        for _ in 0..3 {
-            let now = std::fs::read_to_string(p.join("terraform.tfstate")).unwrap();
-            p.write("terraform.tfstate", &teammate_update(&now));
-            let t = p.fails(&["state", "export"]);
-            assert!(t.contains("was written after oxid last read it"), "{t}");
-            let t = p.fails(&["apply", "-auto-approve", "-take-over"]);
-            assert!(t.contains("was written after oxid last read it"), "{t}");
-        }
+        p.write(
+            "main.tf",
+            &format!("terraform {{\n  backend \"local\" {{\n    path = \"moved.tfstate\"\n  }}\n}}\n{ONE}"),
+        );
+        p.write("moved.tfstate", &teammate_write(&imported));
+        let t = p.fails(&["state", "export"]);
+        assert!(t.contains(REFUSED) && t.contains("moved.tfstate"), "{t}");
+        // Moved and nothing there: refused too, oxid holds a serial it cannot see.
+        std::fs::remove_file(p.join("moved.tfstate")).unwrap();
+        let t = p.fails(&["state", "export"]);
+        assert!(t.contains("There is no Terraform state at"), "{t}");
     }
+}
+
+/// Settings given with -backend-config are not kept, so oxid cannot read the live state again.
+#[test]
+fn partial_backend_config_is_refused_unless_forced() {
+    for db in dbs() {
+        let p = Project::new(
+            &db,
+            &format!("terraform {{\n  backend \"local\" {{}}\n}}\n{ONE}"),
+        );
+        p.write("custom.tfstate", &tfstate());
+        p.ok(&["init", "-backend-config=path=custom.tfstate"]);
+        let t = p.fails(&["state", "export"]);
+        assert!(
+            t.contains("-backend-config settings, which oxid does not keep"),
+            "{t}"
+        );
+        p.stdout(&["state", "export", "-force"]);
+    }
+}
+
+/// OpenTofu's own guard still works: the export is one serial above what oxid read, so a tofu
+/// apply in between makes `tofu state push` of it refuse.
+#[test]
+fn tofu_push_guard_refuses_an_export_older_than_a_tofu_apply() {
+    let Some(tofu) = project::tofu() else {
+        return;
+    };
+    let p = Project::new(&Db::Sqlite, ONE);
+    project::ok(project::run_tofu(
+        &tofu,
+        p.path(),
+        &["init", "-input=false"],
+    ));
+    project::ok(project::run_tofu(
+        &tofu,
+        p.path(),
+        &["apply", "-auto-approve"],
+    ));
+    p.ok(&["init"]);
+    p.ok(&["state", "export", "-out=oxid.tfstate"]);
+    p.write("main.tf", &ONE.replace("\"x\"", "\"y\""));
+    project::ok(project::run_tofu(
+        &tofu,
+        p.path(),
+        &["apply", "-auto-approve"],
+    ));
+    let o = project::run_tofu(&tofu, p.path(), &["state", "push", "oxid.tfstate"]);
+    assert!(!o.status.success(), "tofu pushed it:\n{}", text(&o));
+}
+
+fn text(o: &std::process::Output) -> String {
+    project::text(o)
 }

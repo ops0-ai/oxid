@@ -146,9 +146,18 @@ fn s3_export_and_take_over_refuse_a_newer_terraform_write() {
     *object.lock().unwrap() = None;
     let t = fails(oxid(&dir, &state, &["state", "export"], &aws));
     assert!(
-        t.contains("Could not read the Terraform state at s3://bkt/app.tfstate")
+        t.contains("Could not read the Terraform state this configuration names")
+            && t.contains("s3://bkt/app.tfstate")
             && t.contains("-force"),
         "{t}"
     );
     ok(oxid(&dir, &state, &["state", "export", "-force"], &aws));
+    // The backend block now names another object: refused, oxid cannot tell it is the same state.
+    std::fs::write(
+        dir.join("main.tf"),
+        tf.replace("app.tfstate", "other.tfstate"),
+    )
+    .unwrap();
+    let t = fails(oxid(&dir, &state, &["state", "export"], &aws));
+    assert!(t.contains("The backend settings changed"), "{t}");
 }

@@ -318,8 +318,9 @@ fn export_round_trips(env: &[(&str, &str)], db: impl Fn(&Path) -> Db) -> tempfil
     }
     assert_eq!(outputs(d, &env_b), outputs_a);
     assert_eq!(outputs_a.as_object().unwrap().len(), 5, "{outputs_a:#}");
-    // Exported again it is the same state.
-    let again = oxid_env(d, &["state", "export"], &env_b);
+    // Exported again it is the same state (imported from a file this configuration does not
+    // name, so oxid cannot check the live state: -force).
+    let again = oxid_env(d, &["state", "export", "-force"], &env_b);
     let again_json = again.stdout.clone();
     ok(again);
     assert_eq!(content(json(&again_json)), content(json(&exported)));

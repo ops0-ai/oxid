@@ -891,7 +891,8 @@ fn module_state_export_round_trips() {
     std::fs::write(d.join("in.tfstate"), module_state()).unwrap();
     ok(oxid(d, &["import", "tfstate", "in.tfstate"]));
 
-    let out = oxid(d, &["state", "export"]);
+    // Imported from a file this configuration does not name: no live state to check, -force.
+    let out = oxid(d, &["state", "export", "-force"]);
     let exported = out.stdout.clone();
     ok(out);
     let summary = |state: &serde_json::Value| {
@@ -991,7 +992,8 @@ fn module_state_export_round_trips() {
         "child.tfstate",
     ];
     ok(oxid_env(d, &args, &env));
-    let out = oxid_env(d, &["state", "export"], &env);
+    // Imported from a file: no live state to check, -force.
+    let out = oxid_env(d, &["state", "export", "-force"], &env);
     let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     // Its schema is the same provider's: no warning that it cannot be loaded.
     let out = ok(out);
