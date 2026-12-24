@@ -502,3 +502,47 @@ ephemeral "random_password" "p" {{
     assert_eq!(code, 0, "{t}");
     opened_and_closed(&t, "ephemeral.random_password.p");
 }
+
+/// A secret an ephemeral resource returns (schema-sensitive, as an account id read from a
+/// parameter store) may be part of ordinary values state holds (every ARN of that account):
+/// its marks keep it out of state, its bytes are not scanned for, as in OpenTofu. Here it also
+/// configures a provider. `plan -out` and its apply succeed, and the ARN is saved.
+fn sensitive_result_inside_ordinary_values(db: &Db) {
+    let config = format!(
+        r#"{PROVIDERS}
+ephemeral "random_password" "acct" {{
+  length           = 12
+  upper            = false
+  lower            = false
+  numeric          = false
+  special          = true
+  override_special = "7"
+}}
+provider "tls" {{
+  proxy {{
+    url      = "http://proxy.invalid:3128"
+    password = ephemeral.random_password.acct.result
+  }}
+}}
+resource "tls_private_key" "k" {{
+  algorithm = "ED25519"
+}}
+resource "terraform_data" "arn" {{
+  input = "arn:aws:ssm:eu-central-1:777777777777:parameter/x"
+}}
+"#
+    );
+    let p = Project::new(db, &config);
+    ok(p.run(&["plan", "-out", "p.bin"]));
+    let t = ok(p.run(&["apply", "p.bin"]));
+    assert!(t.contains("Apply complete! Resources: 2 added"), "{t}");
+    let stored = p.attr("terraform_data.arn", "input").to_string();
+    assert!(stored.contains(":777777777777:"), "{stored}");
+    let (t, code) = p.plan_code(&[]);
+    assert_eq!(code, 0, "{t}");
+}
+both!(
+    sensitive_result_inside_ordinary_values,
+    sensitive_result_inside_ordinary_values_sqlite,
+    sensitive_result_inside_ordinary_values_postgres
+);

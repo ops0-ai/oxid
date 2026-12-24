@@ -10872,12 +10872,7 @@ async fn save_unchanged_row(
     };
     if let Some((schema_version, state)) = upgraded {
         let refreshed = serde_json::to_string(state)?;
-        // What the provider read is new data, unless it is what is stored.
-        if refreshed != row.attributes_json {
-            super::journal::assert_no_ephemeral_bytes(&refreshed).with_context(|| {
-                format!("{}: saving the refreshed state was refused", change.address)
-            })?;
-        }
+        // Saved whatever its bytes, as any object a provider returns (see `commit_row`).
         row.attributes_json = refreshed;
         row.private = change.prior_private.clone();
         row.schema_version = Some(schema_version);

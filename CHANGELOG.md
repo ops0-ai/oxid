@@ -209,6 +209,13 @@
   publish and attest, pins its third-party actions to commit SHAs and `cross` to a release,
   builds with `--locked` without a restored `target/` cache, and checks the protoc download
   against a pinned SHA-256.
+- **Ephemeral values never fail a state write after a provider call.** An ephemeral resource's
+  result is kept out of state by its marks alone, as in OpenTofu, not by scanning for its
+  bytes, so a secret it returns that is part of ordinary values (an account id in every ARN)
+  no longer makes the apply refuse to save the objects it created. What a provider returns
+  after making or changing an object is saved as it is; the scan for root ephemeral variables'
+  values runs only before provider calls (plan files, plan JSON, planned objects) and its error
+  names the attribute.
 
 ## v0.11.0 (2026-12-23)
 
