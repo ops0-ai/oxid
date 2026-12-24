@@ -1091,9 +1091,9 @@ pub async fn batch_done(n: usize) -> anyhow::Result<()> {
 /// Debug builds only: `OXID_TEST_FAULT=kill-encryption-batch:<n>` ends the process after the
 /// n-th committed batch of a re-encryption (the resume tests).
 fn batch_fault(n: usize) {
-    // A slow batch that waits on nothing (the lease test): 2 s without yielding.
+    // A slow batch that waits on nothing (the lease test): 5 s without yielding.
     if crate::executor::test_fault("slow-encryption-batch", "all") {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_secs(5));
     }
     if crate::executor::test_fault("kill-encryption-batch", &n.to_string()) {
         eprintln!("killed after encryption batch {n} (OXID_TEST_FAULT)");
