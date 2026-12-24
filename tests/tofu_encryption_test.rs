@@ -364,10 +364,7 @@ fn plain_state_needs_an_unencrypted_method_where_a_target_applies() {
             }
         };
         let e = refused.unwrap_err().to_string();
-        assert!(
-            e.contains("without an `unencrypted` method"),
-            "{block}: {e}"
-        );
+        assert!(e.contains("has no `unencrypted` method"), "{block}: {e}");
         // The other target is not configured: its encryption is disabled, as in tofu.
         assert_eq!(accepted.unwrap(), plain, "{block}");
     }

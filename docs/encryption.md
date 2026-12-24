@@ -205,3 +205,13 @@ As in OpenTofu, state in plain text is refused where an encryption target applie
 `init`, `sync` and `import tfstate`; `remote_state_data_sources` for `terraform_remote_state`),
 unless that target's method or one of its fallbacks is `unencrypted`, and always with
 `enforced = true`. A configuration without that target reads plain state as it is.
+
+To adopt plain state under such a block, migrate as in OpenTofu:
+
+1. Declare `method "unencrypted" "migrate" {}` and add
+   `fallback { method = method.unencrypted.migrate }` to the target, without `enforced = true`.
+2. Run the import (`oxid init`, `oxid sync` or `oxid import tfstate`).
+3. Remove the fallback, and set `enforced = true` if you want it. With `enforced`, run
+   `oxid state encryption enable` if oxid's own state is not encrypted yet.
+
+Alternatively, import before adding the block.

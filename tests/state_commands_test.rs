@@ -661,11 +661,11 @@ both!(
 const ENFORCED: &str = r#"
 terraform {
   encryption {
-    key_provider "pbkdf2" "k" {
+    key_provider "pbkdf2" "main" {
       passphrase = "correct-horse-battery-staple"
     }
     method "aes_gcm" "m" {
-      keys = key_provider.pbkdf2.k
+      keys = key_provider.pbkdf2.main
     }
     state {
       method   = method.aes_gcm.m
@@ -676,26 +676,52 @@ terraform {
 resource "terraform_data" "a" {}
 "#;
 
+/// `sha512.tfstate`: state OpenTofu 1.11.5 encrypted with ENFORCED's key provider (see
+/// tests/fixtures/encryption/generate.sh), the only Terraform state `enforced = true` reads,
+/// as in tofu, which refuses plain state there. `sha512.plain.json`: the same state decrypted.
+fn encryption_fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/encryption")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn tofu_encrypted_tfstate() -> String {
+    encryption_fixture("sha512.tfstate")
+}
+
 /// With `enforced = true` and the block's own key, a workspace whose state is not encrypted yet
-/// refuses every write (`encryption_enforced`) until `oxid state encryption enable`; read-only
-/// commands run.
+/// (imported before the block) refuses every write (`encryption_enforced`) until
+/// `oxid state encryption enable`; read-only commands run.
 #[test]
 fn enforced_state_encryption_refuses_plain_writes() {
     let db = Db::Sqlite;
     let dir = project(CONFIG);
     let d = dir.path();
     ok(oxid(&db, d, &["init"]));
-    let state = tfstate();
-    ok(run(&db, d, &["import", "tfstate", "-"], Some(&state), &[]));
+    ok(run(
+        &db,
+        d,
+        &["import", "tfstate", "-"],
+        Some(&encryption_fixture("sha512.plain.json")),
+        &[],
+    ));
     std::fs::write(d.join("main.tf"), ENFORCED).unwrap();
     let before = db.rows(
         d,
         "SELECT address, attributes_json FROM resources ORDER BY address",
     );
+    // Imports read state tofu accepts under `enforced`: the same state, OpenTofu-encrypted.
+    let state = tofu_encrypted_tfstate();
     let cases: [(&[&str], Option<&str>); 5] = [
-        (&["taint", "aws_vpc.main"], None),
-        (&["state", "rm", "aws_vpc.main"], None),
-        (&["state", "mv", "aws_vpc.main", "aws_vpc.x"], None),
+        (&["taint", "terraform_data.a"], None),
+        (&["state", "rm", "terraform_data.a"], None),
+        (
+            &["state", "mv", "terraform_data.a", "terraform_data.x"],
+            None,
+        ),
         (&["import", "tfstate", "-"], Some(state.as_str())),
         (&["sync", "--state-file", "x.tfstate"], None),
     ];
@@ -719,7 +745,7 @@ fn enforced_state_encryption_refuses_plain_writes() {
         d,
         &["state", "encryption", "enable", "-auto-approve"],
     ));
-    ok(oxid(&db, d, &["state", "rm", "aws_vpc.main"]));
+    ok(oxid(&db, d, &["state", "rm", "terraform_data.a"]));
 }
 
 /// With `enforced = true` and the block's own key, a new workspace is encrypted with it: apply,
@@ -746,9 +772,19 @@ fn enforced_encryption_with_a_key_encrypts_oxids_state() {
         file.starts_with("{\"format\":\"oxid-encrypted-1\""),
         "{file}"
     );
-    // init imports a terraform.tfstate it finds, into an encrypted workspace.
+    // init imports a terraform.tfstate it finds, into an encrypted workspace. As in tofu, a
+    // plain one is refused under `enforced`; OpenTofu-encrypted state is read.
     let fresh = project(ENFORCED);
     std::fs::write(fresh.path().join("terraform.tfstate"), tfstate()).unwrap();
+    fails(
+        oxid(&db, fresh.path(), &["init"]),
+        "has no `unencrypted` method",
+    );
+    std::fs::write(
+        fresh.path().join("terraform.tfstate"),
+        tofu_encrypted_tfstate(),
+    )
+    .unwrap();
     ok(oxid(&db, fresh.path(), &["init"]));
     assert_eq!(
         db.rows(fresh.path(), "SELECT kid FROM encryption_keys")
