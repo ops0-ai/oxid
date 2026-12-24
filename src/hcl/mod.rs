@@ -1,4 +1,5 @@
 pub mod json_parser;
+mod overrides;
 pub mod parser;
 
 use std::collections::HashMap;
@@ -82,40 +83,42 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
         );
     }
 
-    // Terraform merges these into the other files; loading them as ordinary files would
-    // declare their blocks twice.
-    if let Some(file) = tf_files
-        .iter()
-        .chain(&tf_json_files)
-        .find(|p| is_override_file(p))
-    {
-        anyhow::bail!(
-            "{}: override files are not supported yet (Terraform merges `override.tf` and \
-             `*_override.tf` files into the configuration). Move its contents into the blocks \
-             it overrides.",
-            file.display()
-        );
-    }
-
-    // Parse native files first, then JSON files (matches Terraform behavior)
+    // Native files first, then JSON files (matches Terraform behavior); override files are
+    // merged into them afterwards, by file name, as in OpenTofu.
     let mut declared = HashMap::new();
-    for file in &tf_files {
-        tracing::debug!("Parsing HCL file: {}", file.display());
+    let mut files = Vec::new();
+    let mut override_files = Vec::new();
+    for file in tf_files.iter().chain(&tf_json_files) {
         let content = std::fs::read_to_string(file)?;
-        let (body, lines) = parser::hcl_body(&content, file)?;
+        let (body, lines) = match tf_json_files.contains(file) {
+            true => (
+                json_parser::tf_json_body(&content, file)?,
+                parser::Lines::default(),
+            ),
+            false => parser::hcl_body(&content, file)?,
+        };
+        if is_override_file(file) {
+            override_files.push((file, body));
+            continue;
+        }
         check_declarations(&mut declared, &body, &lines.blocks, file)?;
-        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?)
-            .with_context(|| file.display().to_string())?;
+        files.push(overrides::File {
+            path: file.clone(),
+            body,
+            lines,
+        });
+    }
+    override_files.sort_by_key(|(f, _)| f.file_name().map(|n| n.to_os_string()));
+    for (file, body) in override_files {
+        tracing::debug!("Merging override file: {}", file.display());
+        overrides::merge(&mut files, file, body)?;
     }
 
-    for file in &tf_json_files {
-        tracing::debug!("Parsing tf.json file: {}", file.display());
-        let content = std::fs::read_to_string(file)?;
-        let body = json_parser::tf_json_body(&content, file)?;
-        check_declarations(&mut declared, &body, &[], file)?;
-        let lines = parser::Lines::default();
-        merge_workspace(&mut workspace, parser::parse_hcl_body(body, file, &lines)?)
-            .with_context(|| file.display().to_string())?;
+    for file in files {
+        tracing::debug!("Parsing config file: {}", file.path.display());
+        let partial = parser::parse_hcl_body(file.body, &file.path, &file.lines)?;
+        merge_workspace(&mut workspace, partial)
+            .with_context(|| file.path.display().to_string())?;
     }
 
     workspace.resolve_provider_sources();
@@ -139,6 +142,15 @@ fn is_override_file(path: &Path) -> bool {
         .or_else(|| name.strip_suffix(".tofu"))
         .unwrap_or(name);
     stem == "override" || stem.ends_with("_override")
+}
+
+/// A `provider` block's `alias`, as written.
+fn provider_alias(block: &hcl::Block) -> Option<String> {
+    let alias = block.body().attributes().find(|a| a.key() == "alias")?;
+    Some(match alias.expr() {
+        hcl::Expression::String(s) => s.clone(),
+        other => other.to_string(),
+    })
 }
 
 /// Refuse a second declaration of a resource, data source, variable, output, local value or
@@ -231,23 +243,16 @@ fn check_declarations(
                 }
             }
             ("provider", [n, ..]) => {
-                let alias = block.body().attributes().find(|a| a.key() == "alias");
-                names.push(match alias.map(|a| a.expr()) {
-                    Some(e) => {
-                        let a = match e {
-                            hcl::Expression::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        (
-                            format!("provider.{n}.{a}"),
-                            "Duplicate provider configuration".into(),
-                            format!(
-                                "A provider configuration for \"{n}\" with alias \"{a}\" was \
+                names.push(match provider_alias(block) {
+                    Some(a) => (
+                        format!("provider.{n}.{a}"),
+                        "Duplicate provider configuration".into(),
+                        format!(
+                            "A provider configuration for \"{n}\" with alias \"{a}\" was \
                                  already given"
-                            ),
-                            "Each configuration for the same provider must have a distinct alias.",
-                        )
-                    }
+                        ),
+                        "Each configuration for the same provider must have a distinct alias.",
+                    ),
                     None => (
                         format!("provider.{n}"),
                         "Duplicate provider configuration".into(),

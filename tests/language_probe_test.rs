@@ -271,7 +271,7 @@ probes! {
     // Section 4.9: the backend's non-literal `path` names no file oxid can read. init only warns
     // (a new project may have no state); plan refuses (tests/state_commands_test.rs).
     probe_12_backend_variable => "12_backend_variable";
-    // Section 3.2: override files stay refused at load.
+    // Override files are merged, as in OpenTofu (tests/override_files_test.rs).
     probe_13_override_file => "13_override_file";
     probe_14_terraform_functions => "14_terraform_functions";
     probe_15_templatestring => "15_templatestring";
