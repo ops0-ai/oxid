@@ -190,7 +190,10 @@ fn sighup_and_sigterm_stop_a_run_as_an_interrupt() {
         let out = reader.join().unwrap() + &errors.unwrap().join().unwrap();
         assert_eq!(status.code(), Some(130), "signal {sig}: {out}");
         assert_eq!(lock_count(dir.path()), 0, "signal {sig}: {out}");
-        let runs = query(dir.path(), "SELECT status, error_code FROM runs");
+        let runs = query(
+            dir.path(),
+            "SELECT status, error_code FROM runs WHERE operation = 'apply'",
+        );
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert_eq!(runs[0]["status"], "failed", "signal {sig}: {runs:?}");
         assert_eq!(
@@ -371,6 +374,12 @@ async fn unfinished_operations_of_an_expired_run_block_changes() {
             dir.path(),
             &["state", "pending", "clear", "terraform_data.other"],
         ));
+        let marked = query(
+            dir.path(),
+            "SELECT status, error_code FROM runs WHERE id = 'r-asleep'",
+        );
+        assert_eq!(marked[0]["status"], "crashed", "{marked:?}");
+        assert_eq!(marked[0]["error_code"], "lease_expired", "{marked:?}");
         std::fs::write(
             dir.path().join("main.tf"),
             "resource \"terraform_data\" \"a\" { input = \"2\" }\n",
@@ -465,7 +474,10 @@ fn sighup_after_the_terminal_hung_up() {
     let status = exit_within(&mut child, 30);
     assert_eq!(status.code(), Some(130));
     assert_eq!(lock_count(dir.path()), 0);
-    let runs = query(dir.path(), "SELECT status, error_code FROM runs");
+    let runs = query(
+        dir.path(),
+        "SELECT status, error_code FROM runs WHERE operation = 'apply'",
+    );
     assert_eq!(runs[0]["status"], "failed", "{runs:?}");
     assert_eq!(runs[0]["error_code"], "interrupted", "{runs:?}");
     assert!(eventually(5, || !alive(&m)), "local-exec left running");
@@ -747,4 +759,277 @@ async fn pg_frozen_database_stops_fast() {
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(saved["objects"].as_array().unwrap().len(), 10, "{out}");
+}
+
+/// Insert an unfinished `update` of run `run` at `terraform_data.a` (SQLite project `dir`).
+fn pending_update_of(dir: &Path, run: &str) {
+    let db = rusqlite::Connection::open(dir.join(".oxid/oxid.db")).unwrap();
+    db.execute(
+        "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, created_at) \
+         SELECT 'p-left', id, ?1, 'terraform_data.a', 'update', '2026-12-24T00:00:00Z' \
+         FROM workspaces",
+        [run],
+    )
+    .unwrap();
+}
+
+/// A second interrupt stops at once, dropping the work before it finishes its run: the run is
+/// still recorded as finished (interrupted), not left `running` with no lock, where nothing
+/// would reap it and its operations would block their addresses for good. Before, the row
+/// stayed `running` and the next apply was refused there.
+#[test]
+fn a_second_interrupt_still_finishes_the_run() {
+    let config = "resource \"terraform_data\" \"a\" { input = \"1\" }\noutput \"o\" { value = terraform_data.a.output }\n";
+    let dir = project(config);
+    let never = dir.path().join("never");
+    let mut child = oxid_cmd(
+        dir.path(),
+        &["apply", "-auto-approve"],
+        &[
+            ("OXID_TEST_FAULT", "pause-before-outputs:run"),
+            ("OXID_TEST_PAUSE_FILE", never.to_str().unwrap()),
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    // Paused before its outputs: its changes saved, its run still open.
+    let paused = "SELECT 1 FROM runs r WHERE r.status = 'running' AND EXISTS \
+                  (SELECT 1 FROM run_resources x WHERE x.run_id = r.id)";
+    assert!(eventually(120, || !query(dir.path(), paused).is_empty()));
+    // As a CI cancel: SIGINT, then SIGTERM.
+    signal(&child, libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(500));
+    signal(&child, libc::SIGTERM);
+    let status = exit_within(&mut child, 30);
+    let mut err = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+    assert_eq!(status.code(), Some(130), "{err}");
+    let runs = query(dir.path(), "SELECT id, status, error_code FROM runs");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "failed", "{runs:?}");
+    assert_eq!(runs[0]["error_code"], "interrupted", "{runs:?}");
+    assert_eq!(lock_count(dir.path()), 0);
+    // Its leftover operation is reported to the next apply, not refused.
+    pending_update_of(dir.path(), runs[0]["id"].as_str().unwrap());
+    std::fs::write(dir.path().join("main.tf"), config.replace("\"1\"", "\"2\"")).unwrap();
+    let out = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert!(out.contains("update, run"), "{out}");
+}
+
+/// This machine slept past its lease: another command marked its run crashed (`lease_expired`)
+/// while it was stopped. Once it goes on and ends, its run is not left `lease_expired`
+/// (refused by a database that finishes only running runs, it is released, `unlocked`), and a
+/// process killed while stopped is cleared by the next command on the same host. Either way the
+/// next apply is not refused at an address naming that dead run. SQLite here, PostgreSQL with
+/// `OXID_TEST_PG_URL` (`pg_a_slept_run_is_not_left_lease_expired`).
+#[test]
+fn a_slept_run_is_not_left_lease_expired() {
+    slept_run(None);
+}
+
+#[tokio::test]
+async fn pg_a_slept_run_is_not_left_lease_expired() {
+    let Some(url) = common::pg_url() else {
+        return;
+    };
+    let schema = format!("h112_b_locks_{}", uuid::Uuid::new_v4().simple());
+    let (u, sc) = (url.clone(), schema.clone());
+    let done = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(|| slept_run(Some((u.as_str(), sc.as_str()))))
+    })
+    .await
+    .unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    if let Err(e) = done {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// Runs `sql` (one text column per row, as strings) on the project's database.
+fn rows_of(dir: &Path, pg: Option<(&str, &str)>, sql: &str) -> Vec<Vec<Option<String>>> {
+    match pg {
+        None => {
+            let db = rusqlite::Connection::open(dir.join(".oxid/oxid.db")).unwrap();
+            let mut stmt = db.prepare(sql).unwrap();
+            let n = stmt.column_count();
+            stmt.query_map([], |r| {
+                (0..n).map(|i| r.get::<_, Option<String>>(i)).collect()
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        }
+        Some((url, schema)) => {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                use sqlx::Row;
+                let pool = sqlx::PgPool::connect(url).await.unwrap();
+                let sql = sql.replace("FROM ", &format!("FROM {schema}."));
+                let rows = sqlx::query(&sql).fetch_all(&pool).await.unwrap();
+                (rows.iter())
+                    .map(|r| {
+                        (0..r.len())
+                            .map(|i| r.get::<Option<String>, _>(i))
+                            .collect()
+                    })
+                    .collect()
+            })
+        }
+    }
+}
+
+fn slept_run(pg: Option<(&str, &str)>) {
+    for end in ["continue", "kill"] {
+        let m = marker();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.tf"),
+            format!(
+                "resource \"terraform_data\" \"a\" {{\n  provisioner \"local-exec\" {{\n    \
+                 command = \"echo started; sleep 8; echo {m}\"\n  }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        let mut env: Vec<(&str, &str)> = vec![("OXID_TEST_LOCK_TTL_SECS", "4")];
+        if let Some((url, schema)) = pg {
+            env.extend([("OXID_DATABASE_URL", url), ("OXID_DATABASE_SCHEMA", schema)]);
+        }
+        // Each case its own state: drop what the previous one left (PostgreSQL shares it).
+        if let Some((url, schema)) = pg {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let pool = sqlx::PgPool::connect(url).await.unwrap();
+                sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            });
+        }
+        ok(oxid_cmd(dir.path(), &["init"], &env).output().unwrap());
+        let mut child = oxid_cmd(dir.path(), &["apply", "-auto-approve"], &env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+        assert!(lines.any(|l| l.contains("(local-exec): started")));
+        std::thread::spawn(move || lines.for_each(drop));
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut all = String::new();
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut all);
+            all
+        });
+        // Asleep past its 4 s lease; another command then takes a lock and marks it.
+        signal(&child, libc::SIGSTOP);
+        std::thread::sleep(Duration::from_secs(6));
+        let other = ["state", "pending", "clear", "terraform_data.other"];
+        ok(oxid_cmd(dir.path(), &other, &env).output().unwrap());
+        let marked = rows_of(
+            dir.path(),
+            pg,
+            "SELECT status, error_code FROM runs WHERE operation = 'apply'",
+        );
+        assert_eq!(
+            marked,
+            [[
+                Some("crashed".to_string()),
+                Some("lease_expired".to_string())
+            ]],
+            "{end}"
+        );
+        match end {
+            "continue" => signal(&child, libc::SIGCONT),
+            _ => signal(&child, libc::SIGKILL),
+        }
+        let _ = exit_within(&mut child, 60);
+        let err = errors.join().unwrap();
+        let run = rows_of(
+            dir.path(),
+            pg,
+            "SELECT id FROM runs WHERE operation = 'apply'",
+        )[0][0]
+            .clone()
+            .unwrap();
+        // The killed one: cleared by the next command on this host.
+        if end == "kill" {
+            ok(oxid_cmd(dir.path(), &other, &env).output().unwrap());
+        }
+        let now = rows_of(
+            dir.path(),
+            pg,
+            "SELECT error_code FROM runs WHERE operation = 'apply'",
+        );
+        assert_ne!(now[0][0].as_deref(), Some("lease_expired"), "{end}: {err}");
+        // Its leftover operation is reported, not refused.
+        let ws = rows_of(dir.path(), pg, "SELECT id FROM workspaces")[0][0]
+            .clone()
+            .unwrap();
+        let insert = format!(
+            "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, created_at) \
+             VALUES ('p-left', '{ws}', '{run}', 'terraform_data.a', 'update', \
+             '2026-12-24T00:00:00Z')"
+        );
+        match pg {
+            None => {
+                let db = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+                db.execute(&insert, []).unwrap();
+            }
+            Some((url, schema)) => {
+                let insert = insert.replace("INTO ", &format!("INTO {schema}."));
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let pool = sqlx::PgPool::connect(url).await.unwrap();
+                    sqlx::query(&insert).execute(&pool).await.unwrap();
+                });
+            }
+        }
+        std::fs::write(
+            dir.path().join("main.tf"),
+            "resource \"terraform_data\" \"a\" { input = \"2\" }\n",
+        )
+        .unwrap();
+        let o = oxid_cmd(dir.path(), &["apply", "-auto-approve"], &env)
+            .output()
+            .unwrap();
+        let out = text(&o);
+        assert!(!out.contains("Refusing to change"), "{end}: {out}");
+        assert!(
+            eventually(10, || !alive(&m)),
+            "{end}: local-exec left running"
+        );
+    }
+}
+
+/// `state unlock --run` that releases nothing of a run that still blocks (another scoped
+/// login's run; injected here) says so and fails, instead of "Released 0 lock(s)" and exit 0.
+#[test]
+fn unlock_of_a_run_this_login_may_not_release_fails() {
+    let dir = project("resource \"terraform_data\" \"a\" {}\n");
+    let db = rusqlite::Connection::open(dir.path().join(".oxid/oxid.db")).unwrap();
+    db.execute(
+        "INSERT INTO runs (id, workspace_id, started_at, status, operation, resources_planned, \
+         holder) SELECT 'r-other', id, '2026-12-24T00:00:00Z', 'running', 'apply', 1, \
+         'someone@elsewhere pid=1 host=zzz id=x' FROM workspaces",
+        [],
+    )
+    .unwrap();
+    let o = oxid_cmd(
+        dir.path(),
+        &["state", "unlock", "--run", "r-other"],
+        &[("OXID_TEST_FAULT", "unlock-nothing:run")],
+    )
+    .output()
+    .unwrap();
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("Run r-other is still running"), "{out}");
+    assert!(!out.contains("Released 0 lock(s)"), "{out}");
 }

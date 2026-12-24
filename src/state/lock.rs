@@ -391,6 +391,32 @@ pub fn note_interrupts() {
     }
 }
 
+/// Windows: note console events (Ctrl-C, Ctrl-Break, closing) in [`signalled`] as they come, as
+/// unix notes signals, so one between the lock wait and the hold is not lost. Added after
+/// tokio's handler, so it runs first, and passes each event on to it.
+#[cfg(windows)]
+fn note_console_events() {
+    unsafe extern "system" fn noted(event: u32) -> i32 {
+        // CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT: those `Interrupts` listens for.
+        if event <= 2 {
+            SIGNALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        0 // not handled here: the next handler (tokio's) gets it too
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: registers a handler that only stores to an atomic; it stays for the process.
+        let added =
+            unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(noted), 1) };
+        if added == 0 {
+            tracing::warn!(
+                "cannot note console events: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    });
+}
+
 /// Start no new resource operations (those in progress finish): state could not be saved.
 pub fn request_stop() {
     STOP.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -594,6 +620,8 @@ impl Interrupts {
                 (Ok(c), Ok(b), Ok(x)) => Some((c, b, x)),
                 _ => None,
             };
+            // After tokio's: console handlers run last added first.
+            note_console_events();
             Ok(Self { console })
         }
         #[cfg(not(any(unix, windows)))]
