@@ -295,7 +295,7 @@ pub async fn detect(
     if !is_object_id(commit) || !is_object_id(tree) {
         return Current::default();
     }
-    let inside = |p: &PathBuf| p.strip_prefix(&top).ok().map(Path::to_path_buf);
+    let inside = |p: &PathBuf| p.strip_prefix(&top).ok().map(slash);
     let rel_dirs: Vec<PathBuf> = dirs.iter().filter_map(inside).collect();
     let rel_vars: Vec<PathBuf> = vars.iter().filter_map(inside).collect();
     let dirty = is_dirty(&top, &rel_dirs, &rel_vars, yaml).await;
@@ -428,6 +428,15 @@ async fn is_dirty(top: &Path, dirs: &[PathBuf], vars: &[PathBuf], yaml: bool) ->
     false
 }
 
+/// `path` with `/` separators: as git names paths in a tree (`<commit>:<path>` takes no `\\`),
+/// and as the configuration hash covers them, so it is the same on every platform.
+fn slash(path: &Path) -> PathBuf {
+    match cfg!(windows) {
+        true => PathBuf::from(path.to_string_lossy().replace('\\', "/")),
+        false => path.to_path_buf(),
+    }
+}
+
 /// SHA-256 over each configuration file directly in `dirs` and each of `vars`: its path
 /// relative to `base` and its contents.
 fn files_hash(base: &Path, dirs: &[PathBuf], vars: &[PathBuf], yaml: bool) -> String {
@@ -449,7 +458,7 @@ fn files_hash(base: &Path, dirs: &[PathBuf], vars: &[PathBuf], yaml: bool) -> St
     files.dedup();
     let mut h = Sha256::new();
     for file in files {
-        let rel = file.strip_prefix(base).unwrap_or(&file);
+        let rel = slash(file.strip_prefix(base).unwrap_or(&file));
         let data = std::fs::read(&file).unwrap_or_default();
         h.update(rel.as_os_str().as_encoded_bytes());
         h.update([0]);

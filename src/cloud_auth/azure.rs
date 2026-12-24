@@ -385,7 +385,10 @@ async fn cli_token(settings: &Settings, resource: &str) -> Result<String> {
 
 /// `az <args>`'s JSON output.
 async fn az(args: &[&str]) -> Result<Value> {
-    let out = tokio::process::Command::new("az")
+    // Windows installs the Azure CLI as `az.cmd`, which Go's PATH lookup (PATHEXT) finds
+    // and a plain `az` does not.
+    let program = if cfg!(windows) { "az.cmd" } else { "az" };
+    let out = tokio::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
