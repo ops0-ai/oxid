@@ -377,7 +377,8 @@ fn canaries(db: &Db) {
     }
 
     if db.is_pg() {
-        // The errored file cannot be created: its objects are printed on stderr instead.
+        // The errored file cannot be created in .oxid: its objects go to an owner-only file in
+        // the temp directory, which must be as clean as the rest.
         let fault = [("OXID_TEST_FAULT", "fail-save:terraform_data.w[\"two\"]")];
         let writes = ["-var", &token, "-var", "writes=[\"two\"]"];
         let work = d.join(".oxid");
@@ -391,7 +392,13 @@ fn canaries(db: &Db) {
         );
         mode(0o700).unwrap();
         let printed = exits(&o, 1, "apply with an unwritable errored file");
-        assert!(printed.contains("they are printed above"), "{printed}");
+        let temp = (printed.split("the objects were written to ").nth(1))
+            .and_then(|rest| rest.split(" instead.").next())
+            .unwrap_or_else(|| panic!("no temp errored file named: {printed}"));
+        let temp = std::path::Path::new(temp);
+        assert!(temp.starts_with(std::env::temp_dir()), "{printed}");
+        clean("the temp errored file", &std::fs::read(temp).unwrap());
+        std::fs::remove_file(temp).unwrap();
         outputs.push(printed);
     }
 
