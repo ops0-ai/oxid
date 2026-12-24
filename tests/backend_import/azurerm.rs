@@ -55,24 +55,27 @@ fn port_of(r: &Request) -> String {
 
 // ─── Azurite ────────────────────────────────────────────────────────────────
 
-/// Whether the Docker daemon answers (`docker info` hangs while it is down: 10s at most).
-fn docker_up() -> bool {
-    Command::new("docker")
-        .args(["info", "--format", "{{.ServerVersion}}"])
-        .stdout(std::process::Stdio::null())
+/// The OS of the containers the Docker daemon runs (`linux`, `windows`), or `None` when it
+/// does not answer (`docker info` hangs while it is down: 10s at most).
+fn docker_os() -> Option<String> {
+    use std::io::Read;
+    let mut c = Command::new("docker")
+        .args(["info", "--format", "{{.OSType}}"])
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .is_ok_and(|mut c| {
-            for _ in 0..100 {
-                if let Ok(Some(s)) = c.try_wait() {
-                    return s.success();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            let _ = c.kill();
-            let _ = c.wait();
-            false
-        })
+        .ok()?;
+    for _ in 0..100 {
+        if let Ok(Some(s)) = c.try_wait() {
+            let mut os = String::new();
+            c.stdout.take()?.read_to_string(&mut os).ok()?;
+            return s.success().then(|| os.trim().to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+    None
 }
 
 /// An Azurite blob service container, removed on drop.
@@ -91,9 +94,18 @@ impl Drop for Azurite {
 
 impl Azurite {
     fn start() -> Option<Azurite> {
-        if !docker_up() {
-            skip("docker unavailable");
-            return None;
+        match docker_os().as_deref() {
+            Some("linux") => {}
+            // Azurite's image is Linux only, and Windows runners have no Linux containers
+            // (their daemon, when it runs, runs Windows ones): not a missing prerequisite.
+            _ if cfg!(windows) => {
+                eprintln!("skipped: Azurite needs Linux containers, which this Windows host lacks");
+                return None;
+            }
+            _ => {
+                skip("docker unavailable");
+                return None;
+            }
         }
         let name = format!(
             "oxid-test-azurite-{}",
@@ -564,21 +576,31 @@ fn azurerm_azure_ad_credentials() {
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let args_log = root.path().join("az-args");
-    let script = format!(
-        "#!/bin/sh\necho \"$@\" >> '{}'\necho '{{\"accessToken\":\"stortok\"}}'\n",
-        args_log.display()
-    );
-    std::fs::write(bin.join("az"), script).unwrap();
+    // On Windows the CLI is `az.cmd`, as Microsoft installs it.
+    #[cfg(windows)]
+    std::fs::write(
+        bin.join("az.cmd"),
+        format!(
+            "@echo off\r\necho %*>> \"{}\"\r\necho {{\"accessToken\":\"stortok\"}}\r\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\necho '{{\"accessToken\":\"stortok\"}}'\n",
+            args_log.display()
+        );
+        std::fs::write(bin.join("az"), script).unwrap();
         std::fs::set_permissions(bin.join("az"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let path = path.to_string_lossy().into_owned();
     imported(run("cli", azuread, &[("PATH", path.as_str())]));
     let args = std::fs::read_to_string(&args_log).unwrap();
     assert!(

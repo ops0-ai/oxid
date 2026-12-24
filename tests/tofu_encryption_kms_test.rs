@@ -310,8 +310,16 @@ fn aws_body(key: &str) -> String {
 }
 
 fn external_body() -> String {
-    let script = fixture("external-key.sh");
-    format!("      command = [\"sh\", \"{}\"]", script.display())
+    format!(
+        "      command = [\"sh\", \"{}\"]",
+        fixture_in_hcl("external-key.sh")
+    )
+}
+
+/// A fixture's path as an HCL string holds it: `/`-separated (a `\\` starts an escape there;
+/// Windows takes `/` too, and its runners have Git's `sh`).
+fn fixture_in_hcl(name: &str) -> String {
+    fixture(name).display().to_string().replace('\\', "/")
 }
 
 /// A key provider set up against a stub (or the real service): its `kind`, its block's body
@@ -637,10 +645,9 @@ fn openbao_redirect_namespace_and_tls_settings() {
 /// The external command gets the environment providers get: none of oxid's own secrets.
 #[test]
 fn the_external_command_gets_no_oxid_secrets() {
-    let script = fixture("external-key.sh");
     let check = format!(
         "      command = [\"sh\", \"-c\", \"test -z \\\"$OXID_STATE_OLD_PASSPHRASE\\\" || exit 9; exec sh {}\"]",
-        script.display()
+        fixture_in_hcl("external-key.sh")
     );
     let mut p = Project::new(&Db::Sqlite, MAIN);
     p.write("enc.tf", &block("external", &check));
