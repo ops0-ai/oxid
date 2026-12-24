@@ -12,6 +12,14 @@ oxid reads `.tf`, `.tf.json`, `.tofu` and `.tofu.json` files, `.tfvars`, `-var`,
 over plugin protocols 5 and 6, and talks to them directly over gRPC: there is no `terraform` or `tofu` binary
 underneath. Providers tested live: AWS and Google Cloud. Azure has not been tested live.
 
+Override files (`override.tf`, `*_override.tf` and their `.tf.json`, `.tofu` and `.tofu.json`
+forms) are merged into the blocks they override, in every module, by OpenTofu's rules: arguments
+replace arguments, nested blocks replace every block of their type, `lifecycle` merges
+`create_before_destroy`, `prevent_destroy` and `ignore_changes` one by one, and each
+`required_providers` entry replaces its own. As in OpenTofu, an override file may not set
+`depends_on` or hold `moved`, `import`, `removed`, `check`, condition or validation blocks.
+An `encryption` block in an override file is not supported yet: keep it in a primary file.
+
 The built-in functions are checked against `tofu console` on 1,928 cases. The 9 known differences
 (number literals, and one refinement) are listed in
 [`tests/fixtures/functions/gaps.txt`](../tests/fixtures/functions/gaps.txt).
@@ -91,7 +99,6 @@ changed.
 |---|---|
 | WinRM connections (`connection { type = "winrm" }`) for `remote-exec` and `file` | when a plan would run one: a create, or with `when = destroy` a delete (at apply when `type` is not the literal `"winrm"`, a variable for example) |
 | `connection` through an HTTP proxy (`proxy_host`) | apply |
-| override files (`override.tf`, `*_override.tf`) | load |
 | `for_each` on a child module's own `provider` block (declare the instances in the root module and pass each one in `providers`) | load |
 | variables and locals in a module's `source` or `version` (early evaluation) | load |
 | variables and locals in `backend` settings | when oxid reads that backend to import state (leave them out of the block and pass them with `-backend-config`; `init` warns for a local `path` and imports nothing) |

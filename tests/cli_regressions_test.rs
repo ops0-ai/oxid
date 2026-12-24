@@ -5987,10 +5987,11 @@ fn duplicate_declarations_are_refused() {
     ok(oxid(dir.path(), &["validate"]));
 }
 
-/// Terraform merges override files into the configuration; oxid refuses them rather than load
-/// them as ordinary files (which would declare their blocks twice).
+/// Override files are merged into the blocks they override, as in Terraform, not loaded as
+/// ordinary files (which would declare their blocks twice). The merge rules are in
+/// tests/override_files_test.rs.
 #[test]
-fn override_files_are_refused() {
+fn override_files_are_merged() {
     for name in ["override.tf", "a_override.tf", "a_override.tf.json"] {
         let dir = project(&format!(
             "{NULL_ONLY}resource \"null_resource\" \"a\" {{}}\n"
@@ -6000,15 +6001,8 @@ fn override_files_are_refused() {
             false => "resource \"null_resource\" \"a\" {}\n",
         };
         std::fs::write(dir.path().join(name), content).unwrap();
-        for args in [&["validate"][..], &["plan"]] {
-            let t = refused(
-                dir.path(),
-                args,
-                &[],
-                "override files are not supported yet",
-            );
-            assert!(t.contains(name), "{t}");
-        }
+        let t = ok(oxid(dir.path(), &["validate"]));
+        assert!(t.contains("1 resource(s)"), "{t}");
     }
 }
 

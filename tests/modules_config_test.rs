@@ -337,15 +337,15 @@ fn test_missing_or_remote_child_is_an_error_naming_the_call() {
         "{e}"
     );
 
-    // Override files stay refused, in a child too.
+    // An error in a child's override file names the module.
     let dir = dir_with(&[
         ("main.tf", "module \"a\" {\n  source = \"./a\"\n}\n"),
         ("a/main.tf", "resource \"null_resource\" \"x\" {}\n"),
-        ("a/override.tf", "resource \"null_resource\" \"x\" {}\n"),
+        ("a/override.tf", "resource \"null_resource\" \"y\" {}\n"),
     ]);
     let e = err_of(load_workspace(dir.path()));
     assert!(
-        e.contains("module.a") && e.contains("override files are not supported"),
+        e.contains("module.a") && e.contains("Missing resource to override"),
         "{e}"
     );
 }

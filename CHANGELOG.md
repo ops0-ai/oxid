@@ -154,6 +154,14 @@
   `init`), `init` before `plan` in the preflight, how to stop Terraform writers per backend, that
   an imported workspace is writable at once, checking serials before a rollback push, and keeping
   the `backend` block after the move.
+- **Override files are merged.** `override.tf`, `*_override.tf` and their `.tf.json`, `.tofu` and
+  `.tofu.json` forms were refused at load; they are now merged into the blocks they override, in
+  the root module and in child modules, by OpenTofu 1.11's rules (lexical file order; arguments
+  replace arguments, nested blocks replace their whole type, `lifecycle` merged argument by
+  argument, `required_providers` entry by entry, `backend` and `cloud` replacing each other), with
+  OpenTofu's errors for a missing base block, `depends_on`, and `moved`, `import`, `removed`,
+  `check`, condition and validation blocks. An `encryption` block in an override file stays
+  refused.
 
 ## v0.11.0 (2026-12-23)
 
