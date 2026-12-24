@@ -3021,7 +3021,7 @@ fn postgres_tls_is_verified_by_default() {
     use oxid::state::postgres::connect_options;
     use sqlx::postgres::PgSslMode;
     if std::env::var_os("PGSSLMODE").is_some() {
-        eprintln!("PGSSLMODE is set; skipping");
+        common::skip("PGSSLMODE is set, and changes the defaults this checks");
         return;
     }
     let mode = |url: &str, key: bool| {

@@ -369,6 +369,19 @@ mod otel {
 
     /// All of the flush on exit, whatever the collector does.
     pub(super) const FLUSH_CAP: Duration = Duration::from_secs(2);
+
+    /// [`FLUSH_CAP`]; debug builds take `OXID_TEST_FLUSH_CAP_SECS` instead (the tests' way to
+    /// check what is sent without a stalled host cutting the flush off).
+    fn flush_cap() -> Duration {
+        #[cfg(debug_assertions)]
+        if let Some(secs) = std::env::var("OXID_TEST_FLUSH_CAP_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            return Duration::from_secs(secs);
+        }
+        FLUSH_CAP
+    }
     const DEFAULT_TIMEOUT_MS: u64 = 3000;
     const MAX_TIMEOUT_MS: u64 = 10000;
 
@@ -667,6 +680,7 @@ mod otel {
         }
         // Each provider shuts down on its own thread, in parallel, so neither uses up the
         // other's time and a hung export thread cannot hold the process.
+        let cap = flush_cap();
         let (tx, rx) = std::sync::mpsc::channel::<usize>();
         let mut origins: Vec<&'static str> = Vec::new();
         let mut unfinished: Vec<usize> = Vec::new();
@@ -691,18 +705,18 @@ mod otel {
             let provider = provider.clone();
             flush(
                 origin,
-                Box::new(move || provider.shutdown_with_timeout(FLUSH_CAP)),
+                Box::new(move || provider.shutdown_with_timeout(cap)),
             );
         }
         if let Some((provider, origin)) = &exporters.logs {
             let provider = provider.clone();
             flush(
                 origin,
-                Box::new(move || provider.shutdown_with_timeout(FLUSH_CAP)),
+                Box::new(move || provider.shutdown_with_timeout(cap)),
             );
         }
         drop(tx);
-        let deadline = Instant::now() + FLUSH_CAP;
+        let deadline = Instant::now() + cap;
         while !unfinished.is_empty() {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(i) => unfinished.retain(|&u| u != i),
@@ -723,8 +737,8 @@ mod otel {
         let _ = FAILURE.set(format!("{origin} ({kind})"));
     }
 
-    /// The OTLP client: our reqwest 0.12, blocking, on the SDK's export threads (never a tokio
-    /// thread). One attempt, no redirects, the response body never read.
+    /// The OTLP client: our reqwest 0.12, run to completion on the SDK's export threads (never
+    /// a tokio thread). One attempt, no redirects, the response body never read.
     #[derive(Debug)]
     struct Client {
         /// No proxy then: `HTTP_PROXY` would carry the headers off this machine.
@@ -732,14 +746,15 @@ mod otel {
         timeout: Duration,
         ca: Option<Vec<reqwest::Certificate>>,
         origin: String,
-        /// Built on the first export, on the export thread: a blocking client must not be
-        /// made inside a tokio runtime.
-        inner: OnceLock<Option<reqwest::blocking::Client>>,
+        /// Built on the first export, on the export thread (never inside a tokio runtime): a
+        /// runtime of its own that runs each request on that thread. Not reqwest's blocking
+        /// client, whose start-up handshake with its runtime thread could hang the export.
+        inner: OnceLock<Option<(tokio::runtime::Runtime, reqwest::Client)>>,
     }
 
     impl Client {
         fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, String> {
-            let client = self
+            let (runtime, client) = self
                 .inner
                 .get_or_init(|| {
                     // Windows retries a refused loopback connect for about 2 s, past the flush
@@ -750,7 +765,11 @@ mod otel {
                         true => self.timeout.min(Duration::from_millis(500)),
                         false => self.timeout,
                     };
-                    let mut builder = reqwest::blocking::Client::builder()
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    let mut builder = reqwest::Client::builder()
                         .timeout(self.timeout)
                         .connect_timeout(connect)
                         .redirect(reqwest::redirect::Policy::none());
@@ -760,30 +779,30 @@ mod otel {
                     for ca in self.ca.iter().flatten() {
                         builder = builder.add_root_certificate(ca.clone());
                     }
-                    builder.build().ok()
+                    let client = runtime.block_on(async { builder.build() }).ok()?;
+                    Some((runtime, client))
                 })
                 .as_ref()
                 .ok_or("client")?;
             let (parts, body) = request.into_parts();
-            let response = client
+            let sent = client
                 .request(parts.method, parts.uri.to_string())
                 .headers(parts.headers)
-                .body(body)
-                .send()
-                .map_err(|e| {
-                    // A connect that times out (Windows retries a refused SYN for a while)
-                    // is a connect failure.
-                    if e.is_connect() {
-                        "connect"
-                    } else if e.is_timeout() {
-                        "timeout"
-                    } else {
-                        "invalid response"
-                    }
-                })?;
-            let status = response.status();
-            // Dropped unread: closes the connection, whatever the collector sends.
-            drop(response);
+                .body(body);
+            // In the runtime, to the end: the response is dropped unread there, which closes
+            // the connection, whatever the collector sends.
+            let status = runtime.block_on(async { sent.send().await.map(|r| r.status()) });
+            let status = status.map_err(|e| {
+                // A connect that times out (Windows retries a refused SYN for a while)
+                // is a connect failure.
+                if e.is_connect() {
+                    "connect"
+                } else if e.is_timeout() {
+                    "timeout"
+                } else {
+                    "invalid response"
+                }
+            })?;
             if !status.is_success() {
                 return Err(format!("HTTP {}", status.as_u16()));
             }

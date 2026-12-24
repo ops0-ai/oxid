@@ -253,17 +253,19 @@ pub fn fails(o: Output) -> String {
     t
 }
 
-/// The `tofu` binary (`OXID_TEST_TOFU`, else on PATH, else Homebrew's), or `None` (skipped).
+/// The `tofu` binary (`OXID_TEST_TOFU`, else on PATH, else Homebrew's), or `None` (skipped;
+/// a failure under CI, see `common::skip`). The includer also has `mod common;`.
 pub fn tofu() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let name = format!("tofu{}", std::env::consts::EXE_SUFFIX);
     let candidates = std::env::var_os("OXID_TEST_TOFU")
         .map(PathBuf::from)
         .into_iter()
-        .chain(std::env::split_paths(&path).map(|d| d.join("tofu")))
+        .chain(std::env::split_paths(&path).map(|d| d.join(&name)))
         .chain([PathBuf::from("/opt/homebrew/bin/tofu")]);
     let found = candidates.into_iter().find(|p| p.is_file());
     if found.is_none() {
-        eprintln!("skipped: tofu not found");
+        crate::common::skip("tofu not found (OXID_TEST_TOFU, PATH)");
     }
     found
 }

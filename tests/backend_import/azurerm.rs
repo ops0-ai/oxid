@@ -22,9 +22,7 @@ const KEY: &str =
 
 /// A missing prerequisite: skipped locally, a failure under CI (as `common::pg_url`).
 fn skip(why: &str) {
-    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
-    assert!(!ci, "{why} under CI: the azurerm tests must run, not skip");
-    eprintln!("skipped: {why}");
+    crate::common::skip(why);
 }
 
 /// A metadata host document pointing Azure AD and Resource Manager at `stub` and blobs at
@@ -96,14 +94,10 @@ impl Azurite {
     fn start() -> Option<Azurite> {
         match docker_os().as_deref() {
             Some("linux") => {}
-            // Azurite's image is Linux only, and Windows runners have no Linux containers
-            // (their daemon, when it runs, runs Windows ones): not a missing prerequisite.
-            _ if cfg!(windows) => {
-                eprintln!("skipped: Azurite needs Linux containers, which this Windows host lacks");
-                return None;
-            }
+            // Azurite's image is Linux only: off Linux (no Docker, or a Windows-containers
+            // daemon) not a missing prerequisite.
             _ => {
-                skip("docker unavailable");
+                crate::common::skip_without_linux_containers("Azurite needs Linux containers");
                 return None;
             }
         }

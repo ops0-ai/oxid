@@ -1,0 +1,47 @@
+# Weekly update pull requests, grouped, so pinned versions do not go stale. Version updates
+# wait 14 days after a release (cooldown), as the project adopts no dependency younger than
+# that; security updates are not delayed (they need Dependabot security updates turned on in
+# the repository's settings).
+version: 2
+updates:
+  # The workflows (.github/workflows) and the composite action. Dependabot keeps the full-SHA
+  # pins and rewrites their version comments. The example workflows under
+  # integrations/github-actions/examples are left out on purpose: they are templates users copy,
+  # pinned to a placeholder SHA of this action, and are bumped with each release.
+  - package-ecosystem: github-actions
+    directories:
+      - "/"
+      - "/integrations/github-actions"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      cargo-minor-and-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        patterns: ["*"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  # The Atlantis example image's base images, pinned by digest.
+  - package-ecosystem: docker
+    directory: "/integrations/atlantis"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      atlantis-images:
+        patterns: ["*"]

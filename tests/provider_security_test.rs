@@ -802,6 +802,21 @@ fn lock_file_refuses_a_different_version() {
 
 // ── stalled downloads ──────────────────────────────────────────────────────
 
+/// The registry's timeouts divided by this (debug builds, `OXID_TEST_HTTP_TIMEOUT_SCALE`), and
+/// the servers' delays below with them: the same races in a tenth of the time.
+const SCALE: u32 = 10;
+
+/// Scales this process's registry timeouts. Set once, before any test reads it again.
+fn fast() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("OXID_TEST_HTTP_TIMEOUT_SCALE", SCALE.to_string()));
+}
+
+/// `secs` divided as the registry's timeouts are in this process.
+fn scaled(secs: u64) -> std::time::Duration {
+    oxid::provider::registry::scaled_timeout(std::time::Duration::from_secs(secs))
+}
+
 /// A server on 127.0.0.1 that answers each connection with `respond`; returns its base URL.
 async fn stalling_server<F, Fut>(respond: F) -> String
 where
@@ -825,7 +840,8 @@ async fn silent(mut sock: tokio::net::TcpStream) {
     tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
 }
 
-/// Sends headers for a 1 MB body, then 1 byte every 30 s: each read beats the read timeout.
+/// Sends headers for a 1 MB body, then 1 byte every 30 s (scaled): each read beats the read
+/// timeout.
 async fn trickle(mut sock: tokio::net::TcpStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _ = sock.read(&mut [0; 4096]).await;
@@ -834,7 +850,7 @@ async fn trickle(mut sock: tokio::net::TcpStream) {
         return;
     }
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::time::sleep(scaled(30)).await;
         if sock.write_all(b"x").await.is_err() {
             return;
         }
@@ -864,25 +880,23 @@ async fn download_gives_up(url: String, why: &str) {
         .with_lock_file(dir.path().join(".terraform.lock.hcl"));
     let started = std::time::Instant::now();
     let got = tokio::time::timeout(
-        std::time::Duration::from_secs(180),
+        scaled(180),
         client.download_provider(&source, &dir.path().join("null")),
     )
     .await
-    .expect("the download hung past 180 s");
+    .expect("the download hung past 180 s (scaled)");
     let e = format!("{:#}", got.unwrap_err());
     assert!(
         e.contains("provider archive") && e.contains("127.0.0.1") && e.contains(why),
         "{e}"
     );
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(130),
-        "{e}"
-    );
+    assert!(started.elapsed() < scaled(130), "{e}");
 }
 
 /// A server that accepts and never answers fails the download once the read timeout passes.
 #[tokio::test]
 async fn download_from_a_silent_server_gives_up() {
+    fast();
     let base = stalling_server(silent).await;
     download_gives_up(format!("{base}/p.zip"), "timed out").await;
 }
@@ -891,14 +905,53 @@ async fn download_from_a_silent_server_gives_up() {
 /// fails it.
 #[tokio::test]
 async fn download_from_a_trickling_server_gives_up() {
+    fast();
     let base = stalling_server(trickle).await;
     download_gives_up(format!("{base}/p.zip"), "too slow").await;
+}
+
+/// The trickling download at the real timeouts (about a minute), for the nightly job:
+/// `cargo test --test provider_security_test trickle_at_real_timeouts -- --include-ignored`.
+/// It runs in a child process of its own, so the other tests' scale never reaches it.
+#[tokio::test]
+#[ignore = "slow: about a minute at the real registry timeouts"]
+async fn trickle_at_real_timeouts() {
+    if std::env::var_os("OXID_REAL_TIMEOUTS_CHILD").is_some() {
+        assert_eq!(scaled(60), std::time::Duration::from_secs(60));
+        let base = stalling_server(trickle).await;
+        download_gives_up(format!("{base}/p.zip"), "too slow").await;
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["trickle_at_real_timeouts", "--exact", "--include-ignored"])
+        .env("OXID_REAL_TIMEOUTS_CHILD", "1")
+        .env_remove("OXID_TEST_HTTP_TIMEOUT_SCALE")
+        .output()
+        .unwrap();
+    let all =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && all.contains("1 passed"), "{all}");
+}
+
+/// The scale is read in debug builds only: a release build (`cargo test --release`) keeps the
+/// real timeouts whatever the variable says.
+#[test]
+fn http_timeout_scale_is_debug_only() {
+    use oxid::provider::registry::{scaled_timeout, HTTP_READ_TIMEOUT};
+    fast();
+    let expected = if cfg!(debug_assertions) {
+        HTTP_READ_TIMEOUT / SCALE
+    } else {
+        HTTP_READ_TIMEOUT
+    };
+    assert_eq!(scaled_timeout(HTTP_READ_TIMEOUT), expected);
 }
 
 /// A redirect (as the registry's to GitHub release assets) to a silent or trickling server
 /// fails the same way.
 #[tokio::test]
 async fn download_redirected_to_a_stalling_server_gives_up() {
+    fast();
     let redirect_to = |target: String| {
         stalling_server(move |mut sock| {
             let location = format!("{target}/asset.zip");
@@ -924,20 +977,18 @@ async fn download_redirected_to_a_stalling_server_gives_up() {
 #[tokio::test]
 async fn registry_query_to_a_stalling_server_gives_up() {
     use oxid::provider::registry::RegistryClient;
+    fast();
     let gives_up = |base: String, why: &'static str| async move {
         let started = std::time::Instant::now();
         let got = tokio::time::timeout(
-            std::time::Duration::from_secs(180),
+            scaled(180),
             RegistryClient::with_base_url(&base).list_versions("acme", "null"),
         )
         .await
-        .expect("the registry query hung past 180 s");
+        .expect("the registry query hung past 180 s (scaled)");
         let e = format!("{:#}", got.unwrap_err());
         assert!(e.contains(why), "{e}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(130),
-            "{e}"
-        );
+        assert!(started.elapsed() < scaled(130), "{e}");
     };
     tokio::join!(
         gives_up(stalling_server(silent).await, "timed out"),
@@ -949,6 +1000,7 @@ async fn registry_query_to_a_stalling_server_gives_up() {
 #[tokio::test]
 async fn slow_but_complete_registry_answer_is_read() {
     use oxid::provider::registry::RegistryClient;
+    fast();
     let base = stalling_server(|mut sock| async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _ = sock.read(&mut [0; 4096]).await;
@@ -958,7 +1010,7 @@ async fn slow_but_complete_registry_answer_is_read() {
         // Each gap under the read timeout, the last byte past the low-speed window.
         for part in [&body[..1], &body[1..2], &body[2..]] {
             let _ = sock.write_all(part).await;
-            tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+            tokio::time::sleep(scaled(50)).await;
         }
     })
     .await;

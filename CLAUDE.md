@@ -13,7 +13,7 @@ Oxid is a standalone infrastructure-as-code engine (Apache-2.0) — an alternati
 **Tool management:** This project uses [mise](https://mise.jdx.dev) to pin tool versions. Running `mise install` in the repo root installs everything defined in `mise.toml`.
 
 **Prerequisites (all managed via mise.toml):**
-- **Rust 1.93+** — mise uses rustup under the hood. If rustup is not installed, install it first: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+- **Rust 1.101+** — mise uses rustup under the hood. If rustup is not installed, install it first: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - **protoc** (protobuf compiler) — required by `build.rs` for gRPC codegen from `proto/tfplugin5.proto` and `proto/tfplugin6.proto`
 
 ```bash

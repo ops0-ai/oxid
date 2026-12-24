@@ -2,6 +2,7 @@
 name = "oxid"
 version = "0.11.1"
 edition = "2021"
+rust-version = "1.101"
 description = "Standalone infrastructure-as-code engine — OSS alternative to Terraform/OpenTofu"
 license = "Apache-2.0"
 repository = "https://github.com/ops0-ai/oxid"
@@ -27,7 +28,7 @@ hcl-rs = "0.20.2"
 petgraph = "0.6"
 
 # State storage - SQLite
-rusqlite = { version = "0.32", features = ["bundled", "hooks", "functions"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "functions"] }
 
 # State storage - PostgreSQL (feature-gated)
 sqlx = { version = "0.8.1", features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono", "uuid"], optional = true }
@@ -196,3 +197,7 @@ opt-level = 3
 [profile.dev.package.ghash]
 opt-level = 3
 
+# sqlx's SQLite driver is never built (see vendor/sqlx-sqlite-unused/Cargo.toml); this lets
+# rusqlite use a libsqlite3-sys whose bundled SQLite has the fix for RUSTSEC-2026-0459.
+[patch.crates-io]
+sqlx-sqlite = { path = "vendor/sqlx-sqlite-unused" }

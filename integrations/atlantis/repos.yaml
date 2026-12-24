@@ -8,11 +8,17 @@
 # `-allow-stale-for=ADDRESS` flags only (`atlantis plan -- -allow-stale-for=ADDRESS`); any other
 # flag fails the step. The saved plan carries them to apply.
 #
+# Plan runs code the pull request supplies (providers, modules, `data "external"` programs) on
+# the server, with its environment: list only the repositories you trust (never `/.*/`), and
+# see README.md for the allowlist, plan login and read-only credentials to pair with this.
+# `-lockfile=readonly` installs only the providers the repository's lock file records.
+#
 # replay.sh runs exactly these steps, in Atlantis's order and environment; keep them in this
 # shape (one `run:` or `env:` step per item, one line each) so it can read them.
 repos:
-  - id: /.*/
+  - id: github.com/your-org/infra
     workflow: oxid
+    apply_requirements: [approved, mergeable]
 
 workflows:
   oxid:
@@ -22,7 +28,7 @@ workflows:
             name: OXID_WORKSPACE
             command: 'echo "$WORKSPACE"'
         - run: if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then git fetch -q --unshallow || [ "$(git rev-parse --is-shallow-repository)" = false ]; fi
-        - run: oxid init -input=false
+        - run: oxid init -input=false -lockfile=readonly
         - run: set -f; args=$(printf %s "$COMMENT_ARGS" | sed 's/\\//g' | tr ',' ' '); for a in $args; do case "$a" in -allow-stale-for=?*) ;; *) echo "only -allow-stale-for=ADDRESS may be passed to oxid, not $a" >&2; exit 1;; esac; done; oxid plan -input=false -out "$PLANFILE" $args
         - run: oxid show --json "$PLANFILE" > "$SHOWFILE"
     apply:

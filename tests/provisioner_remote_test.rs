@@ -115,19 +115,19 @@ fn host_key(port: u16) -> String {
 /// Start both servers (or `None`, skipped, without docker or the OpenSSH tools).
 fn lab() -> Option<Lab> {
     if run("docker", &["info"]).is_none() {
-        eprintln!("skipped: docker unavailable");
+        common::skip_without_linux_containers("docker unavailable");
         return None;
     }
     if run("ssh-keygen", &["-?"]).is_none() && !Path::new("/usr/bin/ssh-keygen").exists() {
-        eprintln!("skipped: ssh-keygen not found");
+        common::skip("ssh-keygen not found");
         return None;
     }
-    // Without the image (and no registry to pull it from) the lab is skipped; once it is
-    // there, any failure fails the test.
+    // Without the image (and no registry to pull it from) the lab is skipped locally; under
+    // CI, and once it is there, any failure fails the test.
     if run("docker", &["image", "inspect", IMAGE]).is_none()
         && run("docker", &["pull", IMAGE]).is_none()
     {
-        eprintln!("skipped: {IMAGE} not available");
+        common::skip(&format!("{IMAGE} not available"));
         return None;
     }
     let keys = tempfile::tempdir().unwrap();

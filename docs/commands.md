@@ -403,7 +403,7 @@ oxid state encryption disable [-lost-key]  # decrypt everything; -lost-key drops
 oxid state replace-provider FROM TO    # use another provider for every resource that uses FROM (-auto-approve; then name TO in required_providers)
 oxid state migrate [--dry-run]         # apply (or list) pending state schema migrations
 oxid state setup-roles                 # PostgreSQL: enforce writes in the database (0.11)
-oxid state grant-writer ROLE -login    # PostgreSQL: a writer login with a scope (-workspace, -module, -type, -pin)
+oxid state grant-writer ROLE -login -workspace GLOB  # PostgreSQL: a writer login with a scope (-module, -type, -pin; -plan-only for a plan login)
 oxid state revoke-writer ROLE          # PostgreSQL: remove its scopes (-scope ID for one)
 oxid state writers [-json]             # PostgreSQL: every scope, and every login that bypasses them
 oxid import tfstate [path]             # import a .tfstate file or the configured backend

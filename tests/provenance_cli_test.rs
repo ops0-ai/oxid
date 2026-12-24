@@ -55,8 +55,7 @@ impl Db {
             Db::Sqlite => {
                 let conn = rusqlite::Connection::open(dir.join(".oxid/oxid.db")).unwrap();
                 let mut stmt = conn.prepare(sql).unwrap();
-                let names: Vec<String> =
-                    stmt.column_names().iter().map(|n| n.to_string()).collect();
+                let names: Vec<String> = stmt.column_names().map(|n| n.to_string()).collect();
                 let rows = stmt
                     .query_map([], |row| {
                         let mut obj = serde_json::Map::new();

@@ -20,26 +20,35 @@ Include what you can of:
 Leave real secrets, credentials and state files out of the report. If a secret leaked, rotate
 it first.
 
-We will acknowledge the report, keep you informed while we work on a fix, and credit you in the
-advisory unless you ask us not to.
+We aim to acknowledge a report within 3 working days, keep you informed while we work on a fix,
+and credit you in the advisory unless you ask us not to.
 
 ## Supported versions
 
 | Version | Supported |
 |---|---|
-| 0.9.x (current stable) | Yes |
-| 0.8.x | Yes, until 0.10.0 |
-| 0.7.x and older | No, please upgrade |
+| 0.11.x (current stable) | Yes |
+| 0.10.x | Security fixes until 0.12.0 |
+| 0.9.x and older | No, please upgrade |
+
+Fixes ship in a patch release of the current minor line. The previous minor line gets security
+fixes until the next minor release; older lines get none.
 
 ## Scope
 
 Oxid runs infrastructure changes with your cloud credentials, so these areas matter most. Reports
 about any of them are welcome.
 
-**State holds secrets.** As in Terraform, resource attributes in state (passwords, keys, tokens)
-are stored as plain JSON, on SQLite in `.oxid/oxid.db` and on PostgreSQL in oxid's tables.
-Sensitive outputs are encrypted on PostgreSQL with `OXID_STATE_ENCRYPTION_KEY`. Saved plan files
-and `plan --json` or `show --json` output contain secret values too. A secret shown where Oxid
+**State holds secrets.** Without a key, state is stored as Terraform stores it: resource
+attributes (passwords, keys, tokens) are plain JSON, on SQLite in `.oxid/oxid.db` and on
+PostgreSQL in oxid's tables. From 0.11, with a key configured (a passphrase, AWS KMS, GCP KMS or
+OpenTofu's `encryption` block), secrets are encrypted before they reach the database: sensitive
+attributes, values that hold a run's secret, provider private data, the crash journal, sensitive
+outputs, saved plan files and errored-objects files. Ids and other attributes stay readable so
+`oxid query` works, and backups taken before encryption was turned on keep their plain text. See
+[docs/security.md](docs/security.md) and [docs/encryption.md](docs/encryption.md). A secret
+written in plain text where a key is configured is a vulnerability. `plan --json` and
+`show --json` output contain secret values, as in Terraform. A secret shown where Oxid
 says it is masked (plan output, `oxid show`, `state show`, logs, `oxid query`) is a
 vulnerability, apart from the cases the docs already list: for example error messages stored as
 the provider wrote them, and history rows written before an attribute became sensitive (see the
@@ -67,6 +76,22 @@ password the PostgreSQL role is switched to with `SET ROLE`, which
 unless the URL or `PGSSLMODE` asks for something weaker, and warns when it does. A connection
 that skips verification without being asked to is a vulnerability. See
 [docs/postgresql.md](docs/postgresql.md).
+
+**Releases and installers.** Every release from 0.10.0 is signed keyless by the release
+workflow, with build provenance and an SBOM ([docs/verifying-a-release.md](docs/verifying-a-release.md)).
+`install.sh`, `install.ps1`, the GitHub Action and the Atlantis image check the published
+SHA-256 and, when a verifier is available (`gh` or `cosign`; the Action and the image always, for 0.10.0 and later),
+the signature or provenance against that workflow at the release's tag. A way to make one of
+them install an archive that the release workflow did not build and sign is in scope.
+
+**CI integrations run code from the pull request.** The GitHub Action and the Atlantis workflow
+run `oxid plan` on the pull request's configuration. Plan runs the providers, modules and
+`data "external"` programs that configuration names, with the runner's environment: its
+database login and cloud credentials. That is expected, as with Terraform; give plan jobs a
+plan-only database login (`oxid state grant-writer -plan-only`) and read-only cloud credentials,
+and let only trusted users trigger plans. A way for a plan to write state, or for a plan-only
+login to apply, take locks or change resources, is in scope. A provider or program the pull
+request names doing harm with the rights the plan job was given is not.
 
 ### Run provenance is attribution, not authentication
 

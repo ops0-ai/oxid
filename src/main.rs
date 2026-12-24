@@ -801,7 +801,8 @@ enum StateCommands {
         /// The writer role (a login per pipeline, team or person)
         role: String,
 
-        /// Workspaces it may write: a name or a glob, `*` matching any text (default `*`)
+        /// Workspaces it may write (required): a name or a glob, `*` matching any text
+        /// (`-workspace '*'` for every workspace)
         #[arg(long)]
         workspace: Option<String>,
 
@@ -817,6 +818,11 @@ enum StateCommands {
         /// It may pin and unpin the workspace (needs a whole-workspace scope)
         #[arg(long)]
         pin: bool,
+
+        /// A plan login: it reads state and records `plan -out` runs, and the database refuses
+        /// its apply, import, `state rm` and locks (only with -workspace)
+        #[arg(long)]
+        plan_only: bool,
 
         /// Give the role a login, with the password in OXID_WRITER_PASSWORD
         #[arg(long)]
@@ -8715,6 +8721,7 @@ async fn state_roles(cli: &Cli, backend: &PostgresBackend, command: &StateComman
             module,
             type_glob,
             pin,
+            plan_only,
             login,
             existing,
             ..
@@ -8733,15 +8740,21 @@ async fn state_roles(cli: &Cli, backend: &PostgresBackend, command: &StateComman
                 module: module.clone(),
                 type_glob: type_glob.clone(),
                 pin: *pin,
+                plan_only: *plan_only,
             };
             let done = backend
                 .grant_writer(role, &spec, password.as_deref(), *existing)
                 .await?;
             let scope = &done.scope;
             output::formatter::print_success(&format!(
-                "{} {} may write workspaces `{}`{}{}{} (scope {}).",
+                "{} {} may {} workspaces `{}`{}{}{} (scope {}).",
                 if done.created { "Created role" } else { "Role" },
                 done.role,
+                if scope.plan_only {
+                    "plan (read, and record plan runs in)"
+                } else {
+                    "write"
+                },
                 scope.workspace,
                 scope
                     .module
@@ -8788,7 +8801,7 @@ async fn state_roles(cli: &Cli, backend: &PostgresBackend, command: &StateComman
             }
             for s in &w.scopes {
                 println!(
-                    "  {:>4}  {:<24} workspace `{}`  module `{}`  type `{}`{}{}",
+                    "  {:>4}  {:<24} workspace `{}`  module `{}`  type `{}`{}{}{}",
                     s.id,
                     s.role,
                     s.workspace,
@@ -8797,6 +8810,7 @@ async fn state_roles(cli: &Cli, backend: &PostgresBackend, command: &StateComman
                         .map_or("*", |m| if m.is_empty() { "<root>" } else { m }),
                     s.type_glob.as_deref().unwrap_or("*"),
                     if s.pin { "  pin" } else { "" },
+                    if s.plan_only { "  plan-only" } else { "" },
                     if s.role_exists {
                         ""
                     } else {

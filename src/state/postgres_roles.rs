@@ -41,6 +41,49 @@ pub fn writers_role_name(database: &str, schema: &str) -> String {
     role_name("writers", database, schema)
 }
 
+/// The plan-only group of oxid's tables in `database` and `schema` (`grant-writer -plan-only`):
+/// not a writer; it reads what writers read and runs only [`PLAN_FUNCTIONS`].
+pub fn planners_role_name(database: &str, schema: &str) -> String {
+    role_name("planners", database, schema)
+}
+
+/// What `plan -out` writes: its run row and results. Every other write function refuses a
+/// plan-only login (no EXECUTE).
+const PLAN_FUNCTIONS: [&str; 3] = ["oxid_begin_run", "oxid_finish_run", "oxid_run_results"];
+
+/// The plan-only group, if it exists and is oxid's: NOLOGIN, no attributes, a member of no
+/// role, and administered only by the owner role and its members (a group someone else made
+/// and still holds ADMIN on would let them add a login that reads every table).
+async fn planners(
+    conn: &mut sqlx::PgConnection,
+    schema: &str,
+    owner: &str,
+) -> Result<Option<String>> {
+    let name = planners_role_name(&PostgresBackend::database(&mut *conn).await?, schema);
+    let ours: Option<bool> = sqlx::query_scalar(
+        "SELECT NOT (r.rolcanlogin OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                     OR r.rolreplication OR r.rolbypassrls)
+                AND NOT EXISTS (SELECT 1 FROM pg_auth_members a WHERE a.member = r.oid)
+                AND NOT EXISTS (SELECT 1 FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member
+                                WHERE a.roleid = r.oid AND a.admin_option
+                                  AND NOT pg_has_role(m.oid, $2::regrole, 'MEMBER'))
+         FROM pg_roles r WHERE r.rolname = $1",
+    )
+    .bind(&name)
+    .bind(owner)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match ours {
+        None => Ok(None),
+        Some(true) => Ok(Some(name)),
+        Some(false) => bail!(
+            "Role {name} exists but is not one oxid made (it has a login or attributes, is a \
+             member of another role, or a role outside the owner role holds ADMIN on it). \
+             Nothing was changed: check who made it, drop it, and run the command again."
+        ),
+    }
+}
+
 /// The enforcement recorded for `schema`, if `setup-roles` ran (none before migration 13).
 /// Writers cannot read it: a refusal reads as enforced, by an owner the caller is not.
 pub(crate) async fn enforcement(
@@ -82,7 +125,8 @@ fn is_denied(e: &sqlx::Error) -> bool {
 /// After setup-roles and after each migration (as the owner role or a member): oxid's write
 /// functions are SECURITY DEFINER and executable by the writers group only (helpers,
 /// `oxid__*`, by nobody else); writers read every oxid table but the private ones; functions
-/// the owner creates later are not executable by PUBLIC.
+/// the owner creates later are not executable by PUBLIC. The plan-only group, if any, reads
+/// what writers read and runs [`PLAN_FUNCTIONS`] only.
 pub(crate) async fn harden(
     tx: &mut sqlx::PgConnection,
     schema: &str,
@@ -100,14 +144,25 @@ pub(crate) async fn harden(
         .map(|n| format!("'{n}'"))
         .collect::<Vec<_>>()
         .join(", ");
+    let planners = planners(&mut *tx, schema, owner).await?;
+    let plan_grant = match &planners {
+        Some(p) => format!(
+            "IF fname = ANY (ARRAY['{}']::name[]) THEN
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO {p}', f);
+      END IF;",
+            PLAN_FUNCTIONS.join("', '")
+        ),
+        None => String::new(),
+    };
     sqlx::query(&format!(
         r#"DO $do$
 DECLARE
   f regprocedure;
   api boolean;
+  fname name;
   g text;
 BEGIN
-  FOR f, api IN SELECT p.oid::regprocedure, p.proname NOT LIKE 'oxid\_\_%'
+  FOR f, api, fname IN SELECT p.oid::regprocedure, p.proname NOT LIKE 'oxid\_\_%', p.proname
                 FROM pg_proc p
                 WHERE p.pronamespace = '{schema}'::regnamespace
                   AND p.proname = ANY (ARRAY[{names}]::name[])
@@ -121,6 +176,7 @@ BEGIN
     IF api THEN
       EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER', f);
       EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO {writers}', f);
+      {plan_grant}
     END IF;
   END LOOP;
 END $do$"#
@@ -132,7 +188,11 @@ END $do$"#
     ))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!("GRANT USAGE ON SCHEMA {schema} TO {writers}"))
+    let readers = std::iter::once(writers.as_str())
+        .chain(planners.as_deref())
+        .collect::<Vec<_>>()
+        .join(", ");
+    sqlx::query(&format!("GRANT USAGE ON SCHEMA {schema} TO {readers}"))
         .execute(&mut *tx)
         .await?;
     let tables = existing_tables(&mut *tx, schema).await?;
@@ -143,7 +203,7 @@ END $do$"#
         .collect();
     if !readable.is_empty() {
         sqlx::query(&format!(
-            "GRANT SELECT ON {} TO {writers}",
+            "GRANT SELECT ON {} TO {readers}",
             readable.join(", ")
         ))
         .execute(&mut *tx)
@@ -219,6 +279,8 @@ pub struct Scope {
     #[serde(rename = "type")]
     pub type_glob: Option<String>,
     pub pin: bool,
+    /// The role is plan-only (`grant-writer -plan-only`): it writes run rows, nothing else.
+    pub plan_only: bool,
 }
 
 /// `oxid state writers`.
@@ -248,20 +310,27 @@ pub struct ScopeSpec {
     pub module: Option<String>,
     pub type_glob: Option<String>,
     pub pin: bool,
+    /// Plan-only: the role runs `plan -out` (run rows) but writes no resource, lock or output.
+    pub plan_only: bool,
 }
 
 impl ScopeSpec {
     fn check(&self) -> Result<()> {
+        if self.plan_only && (self.pin || self.module.is_some() || self.type_glob.is_some()) {
+            bail!("-plan-only takes -workspace only (no -module, -type or -pin)");
+        }
         if self.pin && (self.module.is_some() || self.type_glob.is_some()) {
             bail!(
                 "-pin needs a whole-workspace scope: it cannot be given with -module or -type (a \
                  module's writer must not move the pin other teams apply under)"
             );
         }
-        if let Some(w) = &self.workspace {
-            if w.is_empty() || w.contains('\0') {
-                bail!("-workspace needs a workspace name or glob (`*` matches any text)");
-            }
+        match &self.workspace {
+            Some(w) if !w.is_empty() && !w.contains('\0') => {}
+            _ => bail!(
+                "-workspace is required: a workspace name or glob (`*` matches any text; \
+                 `-workspace '*'` for every workspace)"
+            ),
         }
         if let Some(m) = self.module.as_deref().filter(|m| !m.is_empty()) {
             let parsed = crate::config::address::ModuleInstance::parse(m)
@@ -649,8 +718,8 @@ impl PostgresBackend {
             ))
             .execute(&mut *tx)
             .await?;
-            // Writers keep what harden() grants them.
-            if grantee != writers {
+            // Writers and planners keep what harden() grants them.
+            if grantee != writers && grantee != planners_role_name(&database, &schema) {
                 revoked.push(Revoked {
                     grantee,
                     privilege,
@@ -828,6 +897,10 @@ impl PostgresBackend {
         if [&e.owner_role, &e.writers_role, &self.query_role].contains(&&role) {
             bail!("{role} is one of oxid's own roles, not a writer");
         }
+        let planners_role = planners_role_name(&Self::database(&mut tx).await?, &self.schema);
+        if role == planners_role {
+            bail!("{role} is one of oxid's own roles, not a writer");
+        }
         let found: Option<(bool, bool, bool)> = sqlx::query_as(
             "SELECT r.rolsuper, r.rolcreaterole, pg_has_role(r.oid, $2::regrole, 'MEMBER')
              FROM pg_roles r WHERE r.rolname = $1",
@@ -836,6 +909,27 @@ impl PostgresBackend {
         .bind(&e.owner_role)
         .fetch_optional(&mut *tx)
         .await?;
+        if found.is_some() {
+            // One kind per role: a writer's scopes would make a plan-only scope writable.
+            let (other, kind) = match spec.plan_only {
+                true => (&e.writers_role, "a writer"),
+                false => (&planners_role, "plan-only"),
+            };
+            let member: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_roles g WHERE g.rolname = $2
+                                AND pg_has_role($1::regrole, g.oid, 'MEMBER'))",
+            )
+            .bind(&role)
+            .bind(other)
+            .fetch_one(&mut *tx)
+            .await?;
+            if member {
+                bail!(
+                    "{role} is {kind} already: revoke it first (`oxid state revoke-writer \
+                     {role}`), or use another role"
+                );
+            }
+        }
         let admins: Vec<String> = sqlx::query_scalar(
             "SELECT m.rolname::text FROM pg_auth_members a
              JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member
@@ -905,14 +999,37 @@ impl PostgresBackend {
                 .await
                 .with_context(|| format!("Failed to create or alter role {role}"))?;
         }
-        // As the owner role, which holds ADMIN on the writers group and owns the scopes.
+        let group = match spec.plan_only {
+            false => e.writers_role.clone(),
+            true => {
+                if planners(&mut tx, &self.schema, &e.owner_role)
+                    .await?
+                    .is_none()
+                {
+                    for sql in [
+                        format!("CREATE ROLE {planners_role} NOLOGIN"),
+                        format!(
+                            "GRANT {planners_role} TO {} WITH ADMIN OPTION",
+                            e.owner_role
+                        ),
+                    ] {
+                        sqlx::query(&sql).execute(&mut *tx).await?;
+                    }
+                }
+                planners_role
+            }
+        };
+        // As the owner role, which holds ADMIN on the groups and owns the scopes.
         sqlx::query(&format!("SET LOCAL ROLE {}", e.owner_role))
             .execute(&mut *tx)
             .await?;
-        sqlx::query(&format!("GRANT {} TO {role}", e.writers_role))
+        if spec.plan_only {
+            harden(&mut tx, &self.schema, &e).await?;
+        }
+        sqlx::query(&format!("GRANT {group} TO {role}"))
             .execute(&mut *tx)
             .await?;
-        let workspace = spec.workspace.clone().unwrap_or_else(|| "*".to_string());
+        let workspace = spec.workspace.clone().unwrap_or_default();
         let id: i64 = sqlx::query_scalar(&format!(
             "INSERT INTO {}.writer_scopes (role_oid, role_name, workspace_glob, module_prefix,
                  type_glob, can_pin)
@@ -939,6 +1056,7 @@ impl PostgresBackend {
                 module: spec.module.clone(),
                 type_glob: spec.type_glob.clone(),
                 pin: spec.pin,
+                plan_only: spec.plan_only,
             },
             admins,
         })
@@ -973,19 +1091,22 @@ impl PostgresBackend {
         .bind(&role)
         .fetch_one(&mut *tx)
         .await?;
-        let member: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid
-                            JOIN pg_roles m ON m.oid = a.member
-                            WHERE g.rolname = $1 AND m.rolname = $2)",
-        )
-        .bind(&e.writers_role)
-        .bind(&role)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !left && member {
-            sqlx::query(&format!("REVOKE {} FROM {role}", e.writers_role))
-                .execute(&mut *tx)
-                .await?;
+        let planners_role = planners_role_name(&Self::database(&mut tx).await?, &self.schema);
+        for group in [&e.writers_role, &planners_role] {
+            let member: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid
+                                JOIN pg_roles m ON m.oid = a.member
+                                WHERE g.rolname = $1 AND m.rolname = $2)",
+            )
+            .bind(group)
+            .bind(&role)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !left && member {
+                sqlx::query(&format!("REVOKE {group} FROM {role}"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         tx.commit().await?;
         Ok(removed)
@@ -1008,6 +1129,7 @@ impl PostgresBackend {
                 .await?
             }
         };
+        let planners_role = planners_role_name(&Self::database(&mut tx).await?, &self.schema);
         let scopes = match &e {
             None => Vec::new(),
             Some(_) => {
@@ -1019,27 +1141,35 @@ impl PostgresBackend {
                     Option<String>,
                     Option<String>,
                     bool,
+                    bool,
                 );
                 let rows: Vec<Row> = sqlx::query_as(&format!(
                     "SELECT s.id, s.role_name, EXISTS (SELECT 1 FROM pg_roles r
                                   WHERE r.oid = s.role_oid AND r.rolname = s.role_name),
-                                s.workspace_glob, s.module_prefix, s.type_glob, s.can_pin
+                                s.workspace_glob, s.module_prefix, s.type_glob, s.can_pin,
+                                EXISTS (SELECT 1 FROM pg_auth_members a
+                                        JOIN pg_roles g ON g.oid = a.roleid
+                                        WHERE g.rolname = $1 AND a.member = s.role_oid)
                          FROM {}.writer_scopes s ORDER BY s.role_name, s.id",
                     self.schema
                 ))
+                .bind(&planners_role)
                 .fetch_all(&mut *tx)
                 .await
                 .context("Only an administrator (a member of the owner role) lists writers")?;
                 rows.into_iter()
                     .map(
-                        |(id, role, role_exists, workspace, module, type_glob, pin)| Scope {
-                            id,
-                            role,
-                            role_exists,
-                            workspace,
-                            module,
-                            type_glob,
-                            pin,
+                        |(id, role, role_exists, workspace, module, type_glob, pin, plan_only)| {
+                            Scope {
+                                id,
+                                role,
+                                role_exists,
+                                workspace,
+                                module,
+                                type_glob,
+                                pin,
+                                plan_only,
+                            }
                         },
                     )
                     .collect()
@@ -1088,6 +1218,7 @@ mod tests {
             module: Some("module.apps[\"web\"]".into()),
             type_glob: Some("aws_iam_*".into()),
             pin: false,
+            plan_only: false,
         };
         ok.check().unwrap();
         let bad_type = ScopeSpec {
@@ -1095,5 +1226,12 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_type.check().is_err());
+        let plan_module = ScopeSpec {
+            workspace: Some("prod".into()),
+            module: Some("module.a".into()),
+            plan_only: true,
+            ..Default::default()
+        };
+        assert!(plan_module.check().is_err());
     }
 }

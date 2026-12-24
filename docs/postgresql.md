@@ -227,28 +227,31 @@ oxid state setup-roles            # -auto-approve: no question about a public sc
 # One writer per pipeline, team or person; repeat for more scopes
 OXID_WRITER_PASSWORD='...' oxid state grant-writer ci_team_a -login -workspace 'prod-*' -module module.team_a
 OXID_WRITER_PASSWORD='...' oxid state grant-writer ci_infra -login -workspace prod -pin
+# PR plans: reads state and records plan runs; the database refuses its writes and locks
+OXID_WRITER_PASSWORD='...' oxid state grant-writer oxid_plan -login -plan-only -workspace prod
 oxid state writers -json          # every scope, and every login that bypasses them
 oxid state revoke-writer ci_team_a [-scope ID]
 ```
 
 What each kind of login can do once `setup-roles` has run:
 
-| | Writer, in scope | Writer, out of scope | Query role | Administrator |
-|---|---|---|---|---|
-| `SELECT` every row of the state (secrets too, unless the workspace is encrypted) | yes | yes | no: redacted views only | yes |
-| `plan` | yes | yes | no | yes |
-| `apply`, `destroy -target`, `state rm`, `state mv`, `taint`, `import ADDRESS ID` | yes | refused `write_not_permitted` | no | yes |
-| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` on oxid's tables in raw SQL | no | no | no | yes |
-| update or delete history rows | no | no | no | yes |
-| write under another login's name (`db_user`, `db_role`) | no | no | no | yes (it owns the tables) |
-| the workspace lock (a full `destroy`, `import tfstate`), root outputs, `sync` | with a whole-workspace scope | no | no | yes |
-| moving the workspace pin | with a whole-workspace scope granted `-pin` | no | no | yes |
-| `state migrate`, `workspace delete`, `setup-roles`, `grant-writer`, `revoke-writer`, `writers` | no | no | no | yes |
-| `state encryption` commands, making a new workspace's key | no | no | no | yes |
+| | Writer, in scope | Writer, out of scope | Plan-only login | Query role | Administrator |
+|---|---|---|---|---|---|
+| `SELECT` every row of the state (secrets too, unless the workspace is encrypted) | yes | yes | yes | no: redacted views only | yes |
+| `plan` | yes | yes | yes (`plan -out` in its workspaces) | no | yes |
+| `apply`, `destroy -target`, `state rm`, `state mv`, `taint`, `import ADDRESS ID` | yes | refused `write_not_permitted` | refused `write_not_permitted` | no | yes |
+| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` on oxid's tables in raw SQL | no | no | no | no | yes |
+| update or delete history rows | no | no | no | no | yes |
+| write under another login's name (`db_user`, `db_role`) | no | no | no | no | yes (it owns the tables) |
+| the workspace lock (a full `destroy`, `import tfstate`), root outputs, `sync` | with a whole-workspace scope | no | no | no | yes |
+| moving the workspace pin | with a whole-workspace scope granted `-pin` | no | no | no | yes |
+| `state migrate`, `workspace delete`, `setup-roles`, `grant-writer`, `revoke-writer`, `writers` | no | no | no | no | yes |
+| `state encryption` commands, making a new workspace's key | no | no | no | no | yes |
 
 "Administrator" is a member of the owner role (and anyone who outranks it: see below).
 
-A scope is a workspace name or glob (`-workspace`, `*` matches any text, default `*`), a module
+A scope is a workspace name or glob (`-workspace`, required; `*` matches any text, so
+`-workspace '*'` is every workspace), a module
 and the modules inside it (`-module module.team_a`, which does not cover `module.team_ab`; `""`
 for the root module only; default any), and a resource type or glob (`-type 'aws_iam_*'`,
 default any). `-pin` (moving the workspace pin, and advancing it in advance mode) needs a
@@ -257,7 +260,19 @@ a whole-workspace scope too. `grant-writer` creates the role (`-login` gives it 
 password in `OXID_WRITER_PASSWORD`; else it is `NOLOGIN`, to grant to people's logins), refuses
 one that exists unless `-existing` is given (and names who holds `ADMIN` on it), and refuses a
 superuser, a `CREATEROLE` role and a member of the owner role. `revoke-writer` removes the role's
-scopes and, when none is left, its writers-group membership; the role itself stays.
+scopes and, when none is left, its writers-group (or plan group) membership; the role itself
+stays.
+
+`grant-writer -plan-only` (with `-workspace` only) makes a plan login, for PR plans: a member
+of the plan group `oxid_planners_<database>_<schema>_<hash>` instead of the writers group. That
+group reads what writers read and may run only the run-row functions (`oxid_begin_run`,
+`oxid_finish_run`, `oxid_run_results`), so the login runs `oxid init` on a migrated schema and
+`oxid plan -out`, and PostgreSQL refuses its locks and every other write (`permission denied for
+function`, reported as `write_not_permitted`): `apply`, `import`, `state rm` and the rest.
+`oxid state writers` marks its scopes `plan-only`. A role is a writer or plan-only, never both.
+The group is made by the first `grant-writer -plan-only` (no migration); a later `setup-roles`
+keeps its grants. A plan login still reads every secret of a workspace that is not encrypted:
+use [state encryption](encryption.md) where pushers to a branch must not see them.
 
 A writer's `plan` and `apply` work as before. An apply that would change an address outside the
 login's scopes is refused (`write_not_permitted`, naming the addresses, recorded as a refused

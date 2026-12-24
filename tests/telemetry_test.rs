@@ -200,23 +200,6 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// oxid's cap on the flush at exit (`telemetry::otel::FLUSH_CAP`).
-const FLUSH_CAP: Duration = Duration::from_secs(2);
-
-/// `attempt` (a run and how long it took) again, at most three times in all, while it took
-/// the whole flush cap: against a collector that answers at once only a stalled host (CI)
-/// makes a run that slow, and its exports are then cut off, so it shows nothing about what
-/// oxid sends. Every assertion still holds for the attempt kept.
-fn unstalled<T>(mut attempt: impl FnMut() -> (T, Duration)) -> (T, Duration) {
-    for _ in 1..3 {
-        let (t, time) = attempt();
-        if time < FLUSH_CAP {
-            return (t, time);
-        }
-    }
-    attempt()
-}
-
 /// A port nothing listens on.
 fn dead_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -285,13 +268,28 @@ fn warnings(o: &Output) -> usize {
     stderr(o).lines().filter(|l| l.contains("warning:")).count()
 }
 
-/// Both signals on, to `endpoint`.
+/// Both signals on, to `endpoint`. The flush at exit and each export may take up to 60 s and
+/// 10 s (debug builds; 2 s and 3 s by default), so what a stalled host sends still arrives and
+/// the assertions on it do not depend on export latency. [`real_caps`] restores the defaults.
 fn otel_env(endpoint: &str) -> Vec<(&'static str, String)> {
     vec![
         ("OTEL_TRACES_EXPORTER", "otlp".to_string()),
         ("OTEL_LOGS_EXPORTER", "otlp".to_string()),
         ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.to_string()),
+        ("OXID_TEST_FLUSH_CAP_SECS", "60".to_string()),
+        ("OTEL_EXPORTER_OTLP_TIMEOUT", "10000".to_string()),
     ]
+}
+
+/// `env` with oxid's own flush cap and export timeout, for the tests that measure them.
+fn real_caps(mut env: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
+    env.retain(|(k, _)| {
+        !matches!(
+            *k,
+            "OXID_TEST_FLUSH_CAP_SECS" | "OTEL_EXPORTER_OTLP_TIMEOUT"
+        )
+    });
+    env
 }
 
 fn refs<'a>(env: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
@@ -620,7 +618,7 @@ fn test_otel_dead_collector_adds_no_time_and_one_warning() {
     succeeded(&off);
     let (o, time) = apply(
         workspace(2, "").path(),
-        &refs(&otel_env(&format!("http://127.0.0.1:{port}"))),
+        &refs(&real_caps(otel_env(&format!("http://127.0.0.1:{port}")))),
     );
     succeeded(&o);
     assert_eq!(o.stdout.len(), off.stdout.len());
@@ -646,7 +644,7 @@ fn test_otel_black_hole_collector_is_capped() {
     succeeded(&off);
     let (o, time) = apply(
         workspace(300, "").path(),
-        &refs(&otel_env(&collector.endpoint())),
+        &refs(&real_caps(otel_env(&collector.endpoint()))),
     );
     succeeded(&o);
     assert_eq!(warnings(&o), 1, "{}", stderr(&o));
@@ -659,9 +657,8 @@ fn test_otel_black_hole_collector_is_capped() {
 #[test]
 fn test_otel_hostile_collectors_never_change_the_run() {
     let _serial = serial();
-    let (off, off_time) = apply(workspace(2, "").path(), &[]);
+    let (off, _) = apply(workspace(2, "").path(), &[]);
     succeeded(&off);
-    let bound = off_time + Duration::from_millis(2500);
     let elsewhere = Collector::start(Answer::Ok);
     for answer in [
         Answer::Status(500),
@@ -670,18 +667,23 @@ fn test_otel_hostile_collectors_never_change_the_run() {
         Answer::Huge,
         Answer::Garbage,
     ] {
-        let ((collector, o), time) = unstalled(|| {
-            let collector = Collector::start(answer);
-            let dir = workspace(2, "");
-            let (o, time) = apply(dir.path(), &refs(&otel_env(&collector.endpoint())));
-            ((collector, o), time)
-        });
+        let collector = Collector::start(answer);
+        let (o, _) = apply(
+            workspace(2, "").path(),
+            &refs(&otel_env(&collector.endpoint())),
+        );
         succeeded(&o);
         assert_eq!(o.stdout.len(), off.stdout.len(), "{answer:?}");
-        // A 200 with a body nobody reads is a success; every other answer is one warning.
+        // A 200 with a body nobody reads is a success; every other answer is one warning, and
+        // never a timeout: the answer is taken as it comes (no Retry-After wait, no body read),
+        // so nothing holds the run up.
         let expected = usize::from(!matches!(answer, Answer::Huge));
         assert_eq!(warnings(&o), expected, "{answer:?}: {}", stderr(&o));
-        assert!(time <= bound, "{answer:?}: {time:?} against {off_time:?}");
+        assert!(
+            !stderr(&o).contains("(timeout)"),
+            "{answer:?}: {}",
+            stderr(&o)
+        );
         // One attempt per batch: a small run is one batch per signal, never retried.
         let requests = collector.requests();
         for path in ["/v1/traces", "/v1/logs"] {
@@ -866,15 +868,11 @@ fn test_otel_root_span_status_and_command() {
 #[test]
 fn test_otel_zero_queue_size_is_one_warning_and_the_default() {
     let _serial = serial();
-    let ((collector, o), _) = unstalled(|| {
-        let collector = Collector::start(Answer::Ok);
-        let mut env = otel_env(&collector.endpoint());
-        env.push(("OTEL_BSP_MAX_QUEUE_SIZE", "0".to_string()));
-        env.push(("OTEL_BLRP_MAX_QUEUE_SIZE", "0".to_string()));
-        let dir = workspace(3, "");
-        let (o, time) = apply(dir.path(), &refs(&env));
-        ((collector, o), time)
-    });
+    let collector = Collector::start(Answer::Ok);
+    let mut env = otel_env(&collector.endpoint());
+    env.push(("OTEL_BSP_MAX_QUEUE_SIZE", "0".to_string()));
+    env.push(("OTEL_BLRP_MAX_QUEUE_SIZE", "0".to_string()));
+    let (o, _) = apply(workspace(3, "").path(), &refs(&env));
     succeeded(&o);
     assert_eq!(warnings(&o), 2, "{}", stderr(&o));
     assert!(

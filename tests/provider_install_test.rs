@@ -4,6 +4,9 @@
 //! `OXID_TEST_FAULT=allow-local:providers`; the tests that use `tofu` and the public
 //! registries run only where `tofu` is installed.
 
+#[allow(dead_code)]
+mod common;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -746,17 +749,10 @@ fn test_shared_cache_concurrent_inits() {
     assert_eq!(entries.len(), 1, "{entries:?}");
 }
 
-/// `tofu` on this machine, with the public registries reachable; `None` skips the test.
+/// `tofu` on this machine (the public registries must be reachable); `None` skips the test
+/// (a failure under CI, see `common::require`).
 fn tofu() -> Option<PathBuf> {
-    let found = std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .map(|d| Path::new(d).join("tofu"))
-        .find(|p| p.is_file());
-    if found.is_none() {
-        eprintln!("skipped: tofu is not installed");
-    }
-    found
+    common::require("tofu", "shares a plugin cache with tofu")
 }
 
 fn tofu_init(tofu: &Path, dir: &Path, cache: &Path) -> String {

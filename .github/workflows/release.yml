@@ -5,17 +5,51 @@ on:
     tags:
       - "v*"
 
-# Read-only by default: only `release` and the attest jobs write to the repository.
+# Read-only by default: only `release`, the attest jobs and `verify` write to the repository.
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
+# The order (design 0007, section 9.2):
+#   gate -> build, build-gnu, build-windows -> smoke -> release (a draft) -> attest,
+#   attest-windows -> verify (checks every asset, then publishes) -> homebrew
+# Nothing is public until `verify` passes: a failed signing or check leaves a draft and the tap
+# unchanged. Every action is pinned to a full commit SHA; the compiler comes from
+# rust-toolchain.toml, protoc is a pinned zip with its SHA-256, and no cargo cache is restored
+# into a release build.
 jobs:
+  gate:
+    name: Check the tag and CI
+    runs-on: ubuntu-latest
+    # CI's Windows job takes about an hour; the gate waits for it.
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: The tag matches Cargo.toml and the versions users copy
+        run: scripts/check-release-versions.sh "$GITHUB_REF_NAME"
+
+      - name: Wait for a green CI run of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          scripts/wait-for-ci.sh "$GITHUB_SHA"
+          Check Format Clippy Test "PostgreSQL 14" "PostgreSQL 17" macOS "Linux arm64"
+          "Windows (clippy and tests)" "GitHub Action" "Upgrade from released versions"
+          Build "Security Audit"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: gate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       matrix:
         include:
@@ -39,33 +73,40 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install protoc (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
       - name: Install protoc (macOS)
+        # The musl builds get protoc inside the cross image (Cross.toml), checked the same way.
         if: runner.os == 'macOS'
-        run: brew install protobuf
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-osx-universal_binary.zip -o "$RUNNER_TEMP/protoc.zip"
+          echo "f05a5e7b9bb25464c4f3bf4f4bc9323794e1bd0ff5cb8001bdcb144f8b30fffa  $RUNNER_TEMP/protoc.zip" | shasum -a 256 -c -
+          unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> "$GITHUB_ENV"
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
+      - name: Install Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+          rustc -V
 
       - name: Install cross (musl targets)
         if: matrix.use_cross
         # The cross commit v0.11.0 was built with (its base images are pinned in Cross.toml).
         run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
+      - name: Keep build paths out of the binary
+        # Paths of the checkout and of CARGO_HOME are mapped to /oxid and /cargo, so the binary
+        # carries no runner path (cross mounts both at their host paths and passes RUSTFLAGS
+        # into its container). For cargo, the target's own variable, which adds to the rustflags
+        # in .cargo/config.toml instead of replacing them.
+        run: |
+          flags="--remap-path-prefix=${GITHUB_WORKSPACE}=/oxid --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+          if [ "${{ matrix.use_cross }}" = true ]; then
+            echo "RUSTFLAGS=${flags}" >> "$GITHUB_ENV"
+          else
+            var=$(printf '%s' "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+            echo "CARGO_TARGET_${var}_RUSTFLAGS=${flags}" >> "$GITHUB_ENV"
+          fi
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Build (cargo)
         if: ${{ !matrix.use_cross }}
@@ -75,12 +116,24 @@ jobs:
         if: matrix.use_cross
         run: cross build --locked --release --target ${{ matrix.target }}
 
-      - name: Package binary
+      - name: No runner paths in the binary
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../${{ matrix.artifact }}.tar.gz oxid
-          cd ../../..
+          n=$(grep -acE '/(home|Users)/runner/' target/${{ matrix.target }}/release/oxid || true)
+          echo "lines with runner paths: $n"
+          [ "$n" = 0 ]
+
+      - name: Package binary
+        # Reproducible: sorted, the commit's time, owner 0, no gzip timestamp.
+        run: |
+          tar=tar
+          if [ "$RUNNER_OS" = macOS ]; then
+            command -v gtar >/dev/null || brew install gnu-tar
+            tar=gtar
+          fi
+          "$tar" --format=gnu --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            --mode='u=rwx,go=rx' -C target/${{ matrix.target }}/release -cf - oxid | gzip -9n > ${{ matrix.artifact }}.tar.gz
           shasum -a 256 ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
+          cat ${{ matrix.artifact }}.tar.gz.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -93,25 +146,41 @@ jobs:
   build-gnu:
     # In Rocky Linux 8 (glibc 2.28), so the binaries run on older distributions too.
     name: Build ${{ matrix.target }}
+    needs: gate
     runs-on: ${{ matrix.runner }}
-    container: rockylinux:8
+    timeout-minutes: 60
+    container: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
     strategy:
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, artifact: oxid-linux-amd64, runner: ubuntu-latest, protoc: linux-x86_64, protoc_sha256: ed8fca87a11c888fed329d6a59c34c7d436165f662a2c875246ddb1ac2b6dd50 }
-          - { target: aarch64-unknown-linux-gnu, artifact: oxid-linux-arm64, runner: ubuntu-24.04-arm, protoc: linux-aarch_64, protoc_sha256: 99975a8c11b83cd65c3e1151ae1714bf959abc0521acb659bf720524276ab0c8 }
+          - { target: x86_64-unknown-linux-gnu, artifact: oxid-linux-amd64, runner: ubuntu-latest, protoc: linux-x86_64, protoc_sha256: ed8fca87a11c888fed329d6a59c34c7d436165f662a2c875246ddb1ac2b6dd50, rustup_sha256: 20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c }
+          - { target: aarch64-unknown-linux-gnu, artifact: oxid-linux-arm64, runner: ubuntu-24.04-arm, protoc: linux-aarch_64, protoc_sha256: 99975a8c11b83cd65c3e1151ae1714bf959abc0521acb659bf720524276ab0c8, rustup_sha256: e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c }
     steps:
       - run: dnf install -y gcc gcc-c++ make git unzip perl-core && dnf clean all
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install protoc and Rust
+      - name: Install protoc and rustup
+        # rustup-init 1.28.2 with its SHA-256; the toolchain itself comes from rust-toolchain.toml.
         run: |
-          curl -fsSL https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-${{ matrix.protoc }}.zip -o /tmp/protoc.zip
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-${{ matrix.protoc }}.zip -o /tmp/protoc.zip
           echo "${{ matrix.protoc_sha256 }}  /tmp/protoc.zip" | sha256sum -c -
           unzip -o /tmp/protoc.zip -d /usr/local && chmod +x /usr/local/bin/protoc
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "https://static.rust-lang.org/rustup/archive/1.28.2/$(uname -m)-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init
+          echo "${{ matrix.rustup_sha256 }}  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Keep build paths out of the binary
+        run: |
+          var=$(printf '%s' "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+          echo "CARGO_TARGET_${var}_RUSTFLAGS=--remap-path-prefix=${GITHUB_WORKSPACE}=/oxid --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" >> "$GITHUB_ENV"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
@@ -122,12 +191,18 @@ jobs:
           echo "needs $need"
           [ "$(printf '%s\nGLIBC_2.28\n' "$need" | sort -V | tail -1)" = GLIBC_2.28 ]
 
+      - name: No runner paths in the binary
+        run: |
+          n=$(grep -acE '/(home|Users)/runner/|/github/home/|/__w/' target/${{ matrix.target }}/release/oxid || true)
+          echo "lines with runner paths: $n"
+          [ "$n" = 0 ]
+
       - name: Package binary
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../${{ matrix.artifact }}.tar.gz oxid
-          cd ../../..
+          tar --format=gnu --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            --mode='u=rwx,go=rx' -C target/${{ matrix.target }}/release -cf - oxid | gzip -9n > ${{ matrix.artifact }}.tar.gz
           sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
+          cat ${{ matrix.artifact }}.tar.gz.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -142,40 +217,59 @@ jobs:
   # needed.
   build-windows:
     name: Build x86_64-pc-windows-msvc
+    needs: gate
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install protoc
-        run: choco install protoc --no-progress -y
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'protoc.zip'
+          Invoke-WebRequest -UseBasicParsing https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-win64.zip -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($got -ne 'b55901fc748d1679f3a803bdc2a920e1897eb02433c501b5a589ea08c4623844') { throw "protoc zip SHA-256 mismatch: $got" }
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'protoc')
+          "PROTOC=$(Join-Path $env:RUNNER_TEMP 'protoc\bin\protoc.exe')" >> $env:GITHUB_ENV
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: x86_64-pc-windows-msvc
+      - name: Install Rust (rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add x86_64-pc-windows-msvc
+          rustc -V
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-
+      - name: Keep build paths out of the binary
+        # The target's own variable adds to the stack size and static C runtime flags in
+        # .cargo/config.toml (RUSTFLAGS would replace them).
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=$env:GITHUB_WORKSPACE=/oxid --remap-path-prefix=$cargoHome=/cargo" >> $env:GITHUB_ENV
+          "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> $env:GITHUB_ENV
 
       - name: Build
-        # Stack size and static C runtime come from .cargo/config.toml (no RUSTFLAGS here, which
-        # would replace them).
         run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: No runner paths in the binary
+        shell: bash
+        run: |
+          n=$(grep -acE 'runneradmin|[A-Za-z]:\\a\\oxid' target/x86_64-pc-windows-msvc/release/oxid.exe || true)
+          echo "lines with runner paths: $n"
+          [ "$n" = 0 ]
 
       - name: Package binary
         shell: pwsh
         run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/oxid.exe'
+          (Get-Item $exe).LastWriteTimeUtc = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH).UtcDateTime
           $zip = "oxid-windows-amd64.zip"
-          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/oxid.exe -DestinationPath $zip
+          Compress-Archive -Path $exe -DestinationPath $zip
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
           [IO.File]::WriteAllText("$zip.sha256", "$hash  $zip`n")
+          Get-Content "$zip.sha256"
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -185,14 +279,69 @@ jobs:
             oxid-windows-amd64.zip
             oxid-windows-amd64.zip.sha256
 
-  release:
-    name: Create Release
+  # Each archive, unpacked on a machine of its kind, starts, reports the tag's version and runs
+  # init, apply, a no-change plan and state export (scripts/release-smoke.sh). The musl builds
+  # run in Alpine.
+  smoke:
+    name: Smoke test ${{ matrix.artifact }}
     needs: [build, build-gnu, build-windows]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { artifact: oxid-linux-amd64, runner: ubuntu-latest, archive: tar.gz }
+          - { artifact: oxid-linux-arm64, runner: ubuntu-24.04-arm, archive: tar.gz }
+          - { artifact: oxid-linux-musl-amd64, runner: ubuntu-latest, archive: tar.gz, alpine: true }
+          - { artifact: oxid-linux-musl-arm64, runner: ubuntu-24.04-arm, archive: tar.gz, alpine: true }
+          - { artifact: oxid-darwin-arm64, runner: macos-latest, archive: tar.gz }
+          - { artifact: oxid-darwin-amd64, runner: macos-15-intel, archive: tar.gz }
+          - { artifact: oxid-windows-amd64, runner: windows-latest, archive: zip }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download the archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+
+      - name: Check and unpack it
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          f=${{ matrix.artifact }}.${{ matrix.archive }}
+          if command -v sha256sum >/dev/null; then sha256sum -c "$f.sha256"; else shasum -a 256 -c "$f.sha256"; fi
+          mkdir bin
+          if [ "${{ matrix.archive }}" = zip ]; then unzip -q "$f" -d bin; else tar xzf "$f" -C bin; fi
+          ls -l bin
+
+      - name: Smoke test
+        if: ${{ !matrix.alpine }}
+        shell: bash
+        run: scripts/release-smoke.sh "dist/bin/oxid$([ "$RUNNER_OS" = Windows ] && echo .exe || true)" "$GITHUB_REF_NAME"
+
+      - name: Smoke test (Alpine)
+        if: matrix.alpine
+        run: >
+          docker run --rm -v "$PWD:/w" -w /w
+          alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+          sh scripts/release-smoke.sh dist/bin/oxid "$GITHUB_REF_NAME"
+
+  # A draft: not public, not `latest`, until `verify` has checked every asset.
+  release:
+    name: Create the draft release
+    needs: smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -201,15 +350,17 @@ jobs:
 
       - name: Get version from tag
         id: version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-      - name: Fetch full history for changelog
-        run: git fetch --prune --unshallow --tags 2>/dev/null || true
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
         run: |
           VERSION=${{ steps.version.outputs.VERSION }}
-          PREV_TAG=$(git tag --sort=-version:refname | grep -v "^${VERSION}$" | head -1)
+          # The previous tag this one contains, in version order with v1.2.3-rc.1 before v1.2.3;
+          # a stable release compares with the previous stable one.
+          case "$VERSION" in *-*) skip='^$' ;; *) skip='-' ;; esac
+          PREV_TAG=$(git -c versionsort.suffix=- tag --list 'v[0-9]*' --sort=-version:refname --merged HEAD \
+            | grep -vxF "$VERSION" | grep -v -- "$skip" | head -n 1 || true)
+          echo "previous tag: ${PREV_TAG:-none}"
 
           cat > /tmp/release_notes.md << 'HEADER'
           ## What's Changed
@@ -217,10 +368,12 @@ jobs:
           HEADER
 
           if [ -n "$PREV_TAG" ]; then
-            git log ${PREV_TAG}..HEAD --pretty=format:"- %s (%h)" --no-merges >> /tmp/release_notes.md
-            echo "" >> /tmp/release_notes.md
-            echo "" >> /tmp/release_notes.md
-            echo "**Full Changelog**: https://github.com/ops0-ai/oxid/compare/${PREV_TAG}...${VERSION}" >> /tmp/release_notes.md
+            {
+              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/ops0-ai/oxid/compare/${PREV_TAG}...${VERSION}"
+            } >> /tmp/release_notes.md
           else
             git log --pretty=format:"- %s (%h)" --no-merges >> /tmp/release_notes.md
           fi
@@ -244,6 +397,7 @@ jobs:
           Or with Homebrew (macOS and Linux):
 
           \`\`\`bash
+          brew trust ops0-ai/tap
           brew install ops0-ai/tap/oxid
           \`\`\`
 
@@ -261,28 +415,229 @@ jobs:
 
           ### Verify
 
+          Every archive has a \`.sha256\`, a keyless Sigstore signature (\`.sigstore.json\`), GitHub
+          build provenance and an SBOM (\`.cdx.json\`). To check them, see
+          [Verifying a release](https://github.com/ops0-ai/oxid/blob/${VERSION}/docs/verifying-a-release.md).
+
           \`\`\`bash
           oxid --version
           \`\`\`
           EOF
 
-      - name: Create GitHub Release
+      - name: Create the draft GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: "Oxid ${{ steps.version.outputs.VERSION }}"
           body_path: /tmp/release_notes.md
-          draft: false
+          draft: true
           prerelease: ${{ contains(steps.version.outputs.VERSION, '-') }}
           files: |
             artifacts/**/*.tar.gz
             artifacts/**/*.zip
             artifacts/**/*.sha256
 
+  # Signatures, provenance and an SBOM per tarball (design 0007, section 9.2). The 14 assets
+  # above (six tarballs and the Windows zip, each with its .sha256) are not touched: each
+  # target adds <archive>.sigstore.json and <artifact>.cdx.json (attest-windows for the zip).
+  # No --clobber: a re-run cannot replace a signature already on the release (delete the asset
+  # from the draft by hand first).
+  attest:
+    name: Sign and attest ${{ matrix.artifact }}
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, artifact: oxid-linux-amd64 }
+          - { target: aarch64-unknown-linux-gnu, artifact: oxid-linux-arm64 }
+          - { target: x86_64-unknown-linux-musl, artifact: oxid-linux-musl-amd64 }
+          - { target: aarch64-unknown-linux-musl, artifact: oxid-linux-musl-arm64 }
+          - { target: x86_64-apple-darwin, artifact: oxid-darwin-amd64 }
+          - { target: aarch64-apple-darwin, artifact: oxid-darwin-arm64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download the tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts
+
+      - name: Install Rust (rust-toolchain.toml, for cargo metadata)
+        run: rustup toolchain install && rustc -V
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-cyclonedx@0.5.10
+
+      - name: SBOM (CycloneDX, the crates built for this target)
+        run: |
+          cargo cyclonedx -f json --spec-version 1.5 --no-build-deps \
+            --target ${{ matrix.target }} --override-filename ${{ matrix.artifact }}.cdx
+          mv ${{ matrix.artifact }}.cdx.json artifacts/
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the tarball (keyless, GitHub OIDC)
+        run: |
+          f=artifacts/${{ matrix.artifact }}.tar.gz
+          cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/${{ matrix.artifact }}.tar.gz
+
+      - name: Attest the SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: artifacts/${{ matrix.artifact }}.tar.gz
+          sbom-path: artifacts/${{ matrix.artifact }}.cdx.json
+
+      - name: Add the signature and the SBOM to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            artifacts/${{ matrix.artifact }}.tar.gz.sigstore.json \
+            artifacts/${{ matrix.artifact }}.cdx.json
+
+  # The Windows zip's signature, provenance and SBOM, as `attest` does for each tarball.
+  attest-windows:
+    name: Sign and attest oxid-windows-amd64
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download the zip
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: oxid-windows-amd64
+          path: artifacts
+
+      - name: Install Rust (rust-toolchain.toml, for cargo metadata)
+        run: rustup toolchain install && rustc -V
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-cyclonedx@0.5.10
+
+      - name: SBOM (CycloneDX, the crates built for this target)
+        run: |
+          cargo cyclonedx -f json --spec-version 1.5 --no-build-deps \
+            --target x86_64-pc-windows-msvc --override-filename oxid-windows-amd64.cdx
+          mv oxid-windows-amd64.cdx.json artifacts/
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the zip (keyless, GitHub OIDC)
+        run: |
+          f=artifacts/oxid-windows-amd64.zip
+          cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/oxid-windows-amd64.zip
+
+      - name: Attest the SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: artifacts/oxid-windows-amd64.zip
+          sbom-path: artifacts/oxid-windows-amd64.cdx.json
+
+      - name: Add the signature and the SBOM to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            artifacts/oxid-windows-amd64.zip.sigstore.json \
+            artifacts/oxid-windows-amd64.cdx.json
+
+  # Every asset of the draft, as users will download it: its checksum, its signature against
+  # this workflow's identity at this tag, its provenance and SBOM attestations; and the Linux
+  # x86_64 binaries report the tag's version. Then, and only then, the release is published.
+  verify:
+    name: Verify and publish
+    needs: [release, attest, attest-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      # Reading and publishing a draft both need write access.
+      contents: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Download every asset of the draft
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dl
+          ls -l dl
+
+      - name: Check each archive
+        run: |
+          set -euo pipefail
+          cd dl
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG}"
+          workflow="${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+          archives=(oxid-linux-amd64.tar.gz oxid-linux-arm64.tar.gz oxid-linux-musl-amd64.tar.gz
+            oxid-linux-musl-arm64.tar.gz oxid-darwin-amd64.tar.gz oxid-darwin-arm64.tar.gz
+            oxid-windows-amd64.zip)
+          for f in "${archives[@]}"; do
+            a=${f%.tar.gz}; a=${a%.zip}
+            echo "== $f"
+            for x in "$f" "$f.sha256" "$f.sigstore.json" "$a.cdx.json"; do
+              [ -s "$x" ] || { echo "::error::$x is missing from the draft"; exit 1; }
+            done
+            sha256sum -c "$f.sha256"
+            cosign verify-blob --bundle "$f.sigstore.json" --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --signer-workflow "$workflow" \
+              --source-ref "refs/tags/${TAG}"
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --signer-workflow "$workflow" \
+              --source-ref "refs/tags/${TAG}" --predicate-type https://cyclonedx.org/bom
+          done
+          n=$(find . -type f | wc -l)
+          [ "$n" = $(( ${#archives[@]} * 4 )) ] || { echo "::error::the draft has $n assets, want $(( ${#archives[@]} * 4 ))"; ls; exit 1; }
+          echo "all ${#archives[@]} archives and their $n assets verified"
+
+      - name: The Linux x86_64 binaries report the tag's version
+        run: |
+          set -euo pipefail
+          for a in oxid-linux-amd64 oxid-linux-musl-amd64; do
+            mkdir -p "bin-$a"
+            tar xzf "dl/$a.tar.gz" -C "bin-$a" oxid
+            got=$("bin-$a/oxid" version | head -n 1)
+            echo "$a: $got"
+            [ "$got" = "oxid ${TAG}" ] || { echo "::error::$a reports '$got', want 'oxid ${TAG}'"; exit 1; }
+          done
+
+      - name: Publish the release
+        run: |
+          latest=false
+          case "$TAG" in *-*) ;; *) latest=true ;; esac
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest"
+
   homebrew:
     name: Update Homebrew tap
-    needs: release
+    needs: verify
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -347,124 +702,3 @@ jobs:
           git diff --cached --quiet && { echo "formula already at ${VERSION}"; exit 0; }
           git commit -m "oxid ${VERSION}"
           git push origin HEAD:main
-
-  # Signatures, provenance and an SBOM per tarball (design 0007, section 9.2). The 14 assets
-  # above (six tarballs and the Windows zip, each with its .sha256) are not touched: each
-  # target adds <archive>.sigstore.json and <artifact>.cdx.json (attest-windows for the zip).
-  attest:
-    name: Sign and attest ${{ matrix.artifact }}
-    needs: release
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    strategy:
-      matrix:
-        include:
-          - { target: x86_64-unknown-linux-gnu, artifact: oxid-linux-amd64 }
-          - { target: aarch64-unknown-linux-gnu, artifact: oxid-linux-arm64 }
-          - { target: x86_64-unknown-linux-musl, artifact: oxid-linux-musl-amd64 }
-          - { target: aarch64-unknown-linux-musl, artifact: oxid-linux-musl-arm64 }
-          - { target: x86_64-apple-darwin, artifact: oxid-darwin-amd64 }
-          - { target: aarch64-apple-darwin, artifact: oxid-darwin-arm64 }
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Download the tarball
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ${{ matrix.artifact }}
-          path: artifacts
-
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-cyclonedx@0.5.10
-
-      - name: SBOM (CycloneDX, the crates built for this target)
-        run: |
-          cargo cyclonedx -f json --spec-version 1.5 --no-build-deps \
-            --target ${{ matrix.target }} --override-filename ${{ matrix.artifact }}.cdx
-          mv ${{ matrix.artifact }}.cdx.json artifacts/
-
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign the tarball (keyless, GitHub OIDC)
-        run: |
-          f=artifacts/${{ matrix.artifact }}.tar.gz
-          cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: artifacts/${{ matrix.artifact }}.tar.gz
-
-      - name: Attest the SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: artifacts/${{ matrix.artifact }}.tar.gz
-          sbom-path: artifacts/${{ matrix.artifact }}.cdx.json
-
-      - name: Add the signature and the SBOM to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$GITHUB_REF_NAME" --clobber \
-            artifacts/${{ matrix.artifact }}.tar.gz.sigstore.json \
-            artifacts/${{ matrix.artifact }}.cdx.json
-
-  # The Windows zip's signature, provenance and SBOM, as `attest` does for each tarball.
-  attest-windows:
-    name: Sign and attest oxid-windows-amd64
-    needs: release
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Download the zip
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: oxid-windows-amd64
-          path: artifacts
-
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-cyclonedx@0.5.10
-
-      - name: SBOM (CycloneDX, the crates built for this target)
-        run: |
-          cargo cyclonedx -f json --spec-version 1.5 --no-build-deps \
-            --target x86_64-pc-windows-msvc --override-filename oxid-windows-amd64.cdx
-          mv oxid-windows-amd64.cdx.json artifacts/
-
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign the zip (keyless, GitHub OIDC)
-        run: |
-          f=artifacts/oxid-windows-amd64.zip
-          cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: artifacts/oxid-windows-amd64.zip
-
-      - name: Attest the SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: artifacts/oxid-windows-amd64.zip
-          sbom-path: artifacts/oxid-windows-amd64.cdx.json
-
-      - name: Add the signature and the SBOM to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$GITHUB_REF_NAME" --clobber \
-            artifacts/oxid-windows-amd64.zip.sigstore.json \
-            artifacts/oxid-windows-amd64.cdx.json

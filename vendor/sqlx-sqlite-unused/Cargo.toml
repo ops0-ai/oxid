@@ -1,0 +1,28 @@
+# An empty stand-in for sqlx-sqlite 0.8.6, which oxid never builds (sqlx is used for PostgreSQL
+# only). Cargo.lock is resolved for every feature, so the real crate's `links = "sqlite3"`
+# (libsqlite3-sys 0.30) would block rusqlite's newer libsqlite3-sys. The features mirror the real
+# crate's so sqlx 0.8.6 resolves; enabling any of them builds nothing.
+# shortcut: drop this stub (and the [patch] in Cargo.toml) when sqlx moves to 0.9, whose
+# sqlx-sqlite accepts libsqlite3-sys up to 0.40.
+[package]
+name = "sqlx-sqlite"
+version = "0.8.6"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+any = []
+bundled = []
+chrono = []
+json = []
+migrate = []
+offline = []
+preupdate-hook = []
+regexp = []
+time = []
+unbundled = []
+uuid = []

@@ -1,0 +1,51 @@
+# cargo-deny configuration, run by CI's Security Audit job (`cargo deny --locked check`).
+#
+# Advisory ignores: each one needs a reason that says why oxid is not exposed, a review date and
+# the release expected to remove it. CI fails on an ignore without "review" and "remove" in its
+# reason, and on an ignore that no longer matches anything (advisory-not-detected), so the list
+# always equals what `cargo audit` reports.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 (Marvin timing attack): used for rsadecrypt() on ciphertext from the configuration and for signing GCP service-account JWTs, both on the local machine with no remote timing oracle; pgp 0.21 also pulls it in for signature verification only. Review 2027-03-31; remove in 0.12 by moving to rsa 0.10." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing variability, through pgp 0.21 and elliptic-curve: oxid only verifies provider SHA256SUMS signatures with public keys, no secret is involved. Review 2027-03-31; remove in 0.12 with the pgp upgrade." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1 AVX-512 backend bug, through pgp 0.21: that backend is not selected in stable-compiler builds, and oxid only verifies public-key signatures. Review 2027-03-31; remove in 0.12 with the pgp upgrade." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (not a vulnerability): used for timestamps by oxid and sqlx; no maintained drop-in replacement yet. Review 2027-03-31; remove in 0.12 if sqlx and oxid move off it." },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained (not a vulnerability), through serde_yaml 0.9 for .yaml configurations and yamldecode(); input size and alias expansion are bounded by oxid. Review 2027-03-31; remove in 0.12 by replacing serde_yaml." },
+    { id = "RUSTSEC-2025-0119", reason = "number_prefix unmaintained (not a vulnerability), through indicatif 0.17 for progress output; formats numbers only. Review 2027-03-31; remove in 0.12 with an indicatif upgrade." },
+]
+
+[licenses]
+# Permissive licenses compatible with distributing oxid under Apache-2.0.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "BSL-1.0",
+    "0BSD",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# The local stand-in for sqlx's unused SQLite driver (see Cargo.toml) is a path dependency.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

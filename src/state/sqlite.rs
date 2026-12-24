@@ -1502,7 +1502,7 @@ impl StateBackend for SqliteBackend {
              LIMIT ?3",
             )?;
             let rows = stmt
-                .query_map(params![workspace_id, address, limit], |row| {
+                .query_map(params![workspace_id, address, limit as i64], |row| {
                     Ok(super::models::ResourceHistory {
                         id: row.get(0)?,
                         workspace_id: row.get(1)?,
@@ -1527,7 +1527,7 @@ impl StateBackend for SqliteBackend {
         // names, secrets redacted: the state database is out of its reach (an authorizer on
         // it cannot stop a read through a JOIN ... USING column, which it is never asked about).
         let lower = sql.to_ascii_lowercase();
-        let isolated = Connection::open_in_memory()?;
+        let mut isolated = Connection::open_in_memory()?;
         {
             let conn = self.conn.lock().unwrap();
             // One read transaction: the copies are one snapshot.
@@ -1566,7 +1566,7 @@ impl StateBackend for SqliteBackend {
             | AuthAction::Function { .. }
             | AuthAction::Recursive => Authorization::Allow,
             _ => Authorization::Deny,
-        }));
+        }))?;
         query_read_only(&isolated, sql)
     }
 
@@ -2383,7 +2383,7 @@ fn has_table(db: &Connection, table: &str) -> rusqlite::Result<bool> {
 fn copy_table(src: &Connection, dst: &Connection, table: &str, rows: bool) -> rusqlite::Result<()> {
     let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let mut select = src.prepare(&format!("SELECT * FROM main.{}", quote(table)))?;
-    let columns: Vec<String> = select.column_names().iter().map(|c| quote(c)).collect();
+    let columns: Vec<String> = select.column_names().map(quote).collect();
     dst.execute_batch(&format!(
         "CREATE TABLE {} ({})",
         quote(table),
@@ -2411,6 +2411,7 @@ fn copy_table(src: &Connection, dst: &Connection, table: &str, rows: bool) -> ru
 }
 
 fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
+    use rusqlite::fallible_iterator::FallibleIterator;
     let mut batch = rusqlite::Batch::new(conn, sql);
     let Some(mut stmt) = batch.next()? else {
         anyhow::bail!("Empty query");
@@ -2421,9 +2422,8 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<ser
     if !stmt.readonly() {
         anyhow::bail!("Only read-only queries are allowed");
     }
-    let column_names = super::query::unique_column_names(
-        stmt.column_names().iter().map(|s| s.to_string()).collect(),
-    );
+    let column_names =
+        super::query::unique_column_names(stmt.column_names().map(|s| s.to_string()).collect());
 
     let rows = stmt.query_map([], |row| {
         let mut map = serde_json::Map::new();
