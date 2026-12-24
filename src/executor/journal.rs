@@ -386,7 +386,6 @@ pub fn scan_for(
             super::eval::value_string_leaves(value, &mut given);
         }
     }
-    given.extend(OPENED.read().map(|o| o.clone()).unwrap_or_default());
     if let Ok(mut all) = SCANNED.write() {
         *all = scan_forms(given);
     }
@@ -404,22 +403,6 @@ fn scan_forms(values: Vec<String>) -> Vec<String> {
     forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
     forms.dedup();
     forms
-}
-
-/// The strings ephemeral resources opened in this run made (see [`scan_also`]).
-static OPENED: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
-
-/// Scan also for `values`, what an ephemeral resource opened in this run made (its result's
-/// strings that its configuration did not give it), from now on and after `scan_for`.
-pub fn scan_also(values: &[String]) {
-    if let Ok(mut opened) = OPENED.write() {
-        opened.extend(values.iter().cloned());
-    }
-    if let Ok(mut all) = SCANNED.write() {
-        all.extend(scan_forms(values.to_vec()));
-        all.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        all.dedup();
-    }
 }
 
 /// Whether the scan looks for anything this run (most runs: no).
@@ -448,13 +431,20 @@ fn redacted(text: &str) -> Option<String> {
 /// Fail when `text` (state, a plan file, an output) holds an ephemeral value this run noted,
 /// as shown or JSON-escaped: the backstop of the sink checks. The error names no value.
 pub fn assert_no_ephemeral_bytes(text: &str) -> Result<()> {
-    match scanned().iter().any(|f| text.contains(f.as_str())) {
-        false => Ok(()),
-        true => anyhow::bail!(
-            "an ephemeral value would be written to state or a plan (an internal error, or a \
-             provider returning it): nothing was written"
-        ),
+    let forms = scanned();
+    if !forms.iter().any(|f| text.contains(f.as_str())) {
+        return Ok(());
     }
+    // The attribute that holds it, when `text` is JSON (a state, a plan's object).
+    let at = (serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|v| holding_path(&v, &forms))
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" (at `{p}`)"))
+        .unwrap_or_default();
+    anyhow::bail!(
+        "an ephemeral value would be written to state or a plan{at} (an internal error, or a \
+         provider returning it): nothing was written"
+    )
 }
 
 /// [`assert_no_ephemeral_bytes`] of `v`'s JSON.
@@ -462,6 +452,33 @@ pub fn assert_no_ephemeral_json(v: &serde_json::Value) -> Result<()> {
     match !scanning() {
         true => Ok(()),
         false => assert_no_ephemeral_bytes(&v.to_string()),
+    }
+}
+
+/// The path (`.tags["Name"]`, `[0]`) of a part of `v` whose text holds one of `forms`.
+fn holding_path(v: &serde_json::Value, forms: &[String]) -> Option<String> {
+    use serde_json::Value as Json;
+    match v {
+        Json::Object(m) => m.iter().find_map(|(k, x)| {
+            let step = match k.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                true => format!(".{k}"),
+                false => format!("[{}]", Json::from(k.as_str())),
+            };
+            let held = forms.iter().any(|f| k.contains(f.as_str()));
+            (if held {
+                Some(String::new())
+            } else {
+                holding_path(x, forms)
+            })
+            .map(|rest| format!("{step}{rest}"))
+        }),
+        Json::Array(items) => (items.iter().enumerate())
+            .find_map(|(i, x)| holding_path(x, forms).map(|rest| format!("[{i}]{rest}"))),
+        Json::String(s) => forms
+            .iter()
+            .any(|f| s.contains(f.as_str()))
+            .then(String::new),
+        _ => None,
     }
 }
 
@@ -643,24 +660,9 @@ impl StateWriter {
             },
             journal: next.as_ref(),
         };
-        // What the provider returned is new data: scanned before anything is written.
-        let held = match write {
-            RowWrite::Upsert(r, _) => assert_no_ephemeral_bytes(&r.attributes_json)
-                .and_then(|_| assert_no_ephemeral_bytes(&String::from_utf8_lossy(&r.private))),
-            _ => Ok(()),
-        };
-        // (Not the old object of `then_destroy`: it is in state already, not new data.)
-        let held = held.and_then(|_| history_attributes.map_or(Ok(()), assert_no_ephemeral_bytes));
-        if let Err(e) = held {
-            let mut unsaved = UnsavedObject::new(&change, &e);
-            unsaved.old_object = match keep_open {
-                true => self.ops().get(address).and_then(|(.., old)| old.clone()),
-                false => then_destroy.cloned(),
-            };
-            unsaved.redact();
-            self.failed(&e, Some(unsaved));
-            return Err(e.context(format!("{address}: saving the new state was refused")));
-        }
+        // What the provider returned is saved whatever its bytes: refusing it here, after the
+        // provider made the object, would leave the object out of state. Ephemeral values are
+        // kept out by their marks before the provider is called, as OpenTofu keeps them out.
         let queued = Queued::Change {
             address: address.to_string(),
             row: match write {
@@ -694,6 +696,8 @@ impl StateWriter {
                     true => self.ops().get(address).and_then(|(.., old)| old.clone()),
                     false => then_destroy.cloned(),
                 };
+                // An errored file holds no ephemeral value either.
+                unsaved.redact();
                 self.failed(&e, Some(unsaved));
                 Err(e.context(format!(
                     "{address}: saving the new state failed; no new operations start"

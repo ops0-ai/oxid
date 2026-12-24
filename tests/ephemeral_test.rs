@@ -363,8 +363,9 @@ both!(
     test_ephemeral_pre_apply_scan_postgres
 );
 
-/// A provider answer holding the value fails the commit: the errored file holds the object
-/// redacted, `state recover` does not write it.
+/// A provider answer holding the value, after the provider made the object: saved, as OpenTofu
+/// saves what a provider returns. Refusing the commit then (0.10) would leave the object out of
+/// state; the ephemeral value is kept out by its marks before the provider is called.
 fn provider_answer(db: &Db) {
     let dir = project(
         db,
@@ -381,40 +382,20 @@ resource "terraform_data" "a" {{
     );
     let d = dir.path();
     let fault = [("OXID_TEST_FAULT", "ephemeral-answer:terraform_data.a")];
-    let out = fails(oxid(
+    ok(oxid(
         db,
         d,
         &["apply", "-auto-approve", "-var", &var()],
         &fault,
     ));
-    clean("the output", out.as_bytes());
-    let files = errored_files(d);
-    assert_eq!(files.len(), 1, "{out}");
-    let errored = std::fs::read(&files[0]).unwrap();
-    clean("the errored file", &errored);
-    let errored = String::from_utf8(errored).unwrap();
-    assert!(errored.contains("(ephemeral value removed)"), "{errored}");
-    assert!(errored.contains("oxid import resource"), "{errored}");
-    let file = files[0].display().to_string();
-    let recovered = fails(oxid(db, d, &["state", "recover", &file], &[]));
-    assert!(recovered.contains("oxid import resource"), "{recovered}");
-    clean("the state", &db.dump(d));
+    assert!(errored_files(d).is_empty());
     let rows = ok(oxid(db, d, &["state", "list"], &[]));
-    assert!(
-        !rows.lines().any(|l| l.trim().starts_with("terraform_data")),
-        "{rows}"
-    );
-    // The object exists: its journal row stays, and plans keep reporting it.
-    let plan = text(&oxid(db, d, &["plan", "-var", &var()], &[]));
-    assert!(
-        plan.contains("may exist in reality but is not in state"),
-        "{plan}"
-    );
+    assert!(rows.contains("terraform_data.a"), "{rows}");
 }
 both!(
     provider_answer,
-    test_ephemeral_provider_answer_redacted_sqlite,
-    test_ephemeral_provider_answer_redacted_postgres
+    test_ephemeral_provider_answer_saved_sqlite,
+    test_ephemeral_provider_answer_saved_postgres
 );
 
 /// A stored value passed into a child module's ephemeral variable (the rds `password_wo =

@@ -140,15 +140,16 @@ configuration and `local-exec`; anywhere they would be stored the plan fails wit
 error. A saved plan keeps only their names, so `apply tfplan` needs them set again.
 
 Two checks keep them out. Every value carries an ephemeral mark through every expression, and the
-sinks refuse a marked value before anything is sent to a provider. Behind that, every writer
-scans what it writes for the run's ephemeral strings (8 bytes or longer, as shown or JSON-escaped)
-and refuses to write a match. **The limit:** that scan knows only the values given to root
-ephemeral variables (`-var`, `-var-file`, `TF_VAR_*`), not their declared defaults, so a default
-or a value derived from one without containing it (`upper(var.secret)`, a hash of it) is caught
-by its mark alone. A provider that returns an ephemeral value in its new state
-fails the write: the object goes to the errored-objects file with the value replaced by
-`(ephemeral value removed)`, and `oxid state recover` will not save it (adopt the real object
-with `oxid import resource`).
+sinks refuse a marked value before anything is sent to a provider. Behind that, what oxid writes
+before a provider call (a plan file, plan JSON, a planned object, the configuration sent) is
+scanned for the values given to root ephemeral variables (`-var`, `-var-file`, `TF_VAR_*`; 8
+bytes or longer, as shown or JSON-escaped), and a match is refused, naming the attribute.
+**The limits:** the scan knows only those values, not declared defaults or values derived from
+them (`upper(var.secret)`), which their marks alone keep out; ephemeral resources' results are
+kept out by their marks alone (as in OpenTofu; an account id they return may well be part of
+every ARN in state); and what a provider returns after making or changing an object is saved
+as it is, since refusing it then would leave the object out of state. An errored-objects file
+never holds a scanned value: it is replaced by `(ephemeral value removed)`.
 
 ### Reading OpenTofu-encrypted state
 

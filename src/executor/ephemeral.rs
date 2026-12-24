@@ -2,8 +2,8 @@
 //! apply walk reaches their node (or before a provider whose configuration reads them is
 //! configured), renewed at the provider's `renew_at`, and closed when the walk ends, on
 //! success, error and interrupt alike. Their results are marked ephemeral, so the sink
-//! checks of design 0007 keep them out of state, plan files and outputs, and their computed
-//! strings join the byte scan.
+//! checks of design 0007 keep them out of state, plan files and outputs (their bytes are not
+//! scanned for, as in OpenTofu).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -166,23 +166,9 @@ impl EphemeralHandles {
         let typed =
             super::eval::typed_state(&opened.result, Some(&ty), marks.iter().map(String::as_str))
                 .mark(Marks::EPHEMERAL);
-        // Marks keep every part out of state, plans and outputs (as OpenTofu relies on). The
-        // secrets among them (sensitive or write-only attributes the provider made, not what
-        // the configuration gave it) are also masked in logs and scanned for as a backstop:
-        // an id, a name or an ARN is not, as such a string may well be in some state too.
-        let mut secret = Vec::new();
-        if let Value::Object(attrs) = typed.unmarked() {
-            for name in marks.iter().chain(&write_only_names(block)) {
-                if let Some(v) = attrs.get(name) {
-                    super::eval::value_string_leaves(v, &mut secret);
-                }
-            }
-        }
-        let mut given = Vec::new();
-        super::eval::value_string_leaves(&configured, &mut given);
-        secret.retain(|s| !given.contains(s));
-        super::eval::note_run_ephemerals(&secret);
-        super::journal::scan_also(&secret);
+        // Its marks alone keep it out of state, plans and outputs, as in OpenTofu: its bytes
+        // are not scanned for, as a value it returns (an account id) may be part of ordinary
+        // values (every ARN) that state holds.
 
         let private = Arc::new(Mutex::new(opened.private));
         let renew_failed = Arc::new(Mutex::new(None));
@@ -456,17 +442,6 @@ pub fn reads_ephemeral(
     provider: &crate::config::types::ProviderConfig,
 ) -> bool {
     !resource_graph::ephemeral_references(ws, provider.config.values()).is_empty()
-}
-
-/// The names of the write-only attributes of the schema block `block`.
-fn write_only_names(block: Option<&serde_json::Value>) -> Vec<String> {
-    let attrs = block
-        .and_then(|b| b.get("attributes"))
-        .and_then(|a| a.as_array());
-    (attrs.into_iter().flatten())
-        .filter(|a| a.get("write_only").and_then(|w| w.as_bool()) == Some(true))
-        .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(String::from))
-        .collect()
 }
 
 /// The provider instances (as resources name them) whose ephemeral resources the configuration
