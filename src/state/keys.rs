@@ -1277,9 +1277,10 @@ async fn workspace_lock(b: &dyn StateBackend, ws: &str) -> Result<Vec<crate::sta
             ws,
             &whole,
             crate::state::lock::process_holder(),
-            // No expiry: a long re-encryption must not lose its lock (a killed one is released
-            // as a dead holder's, see below).
-            0,
+            // A lease, renewed while the key change runs (`with_lock`): a killed one's lock
+            // ends with its lease where its holder cannot be told dead (another host, and
+            // Windows), and at once below where it can.
+            crate::state::lock::run_lock_ttl_secs(),
         )
     };
     match take().await {
@@ -1314,8 +1315,9 @@ async fn with_lock<T>(
     let locks = workspace_lock(b, ws).await?;
     // Plain and sealed values side by side until this command finishes.
     crypto::relax_strict_reads();
-    let out = f.await;
     let ids: Vec<String> = locks.into_iter().map(|l| l.lock_id).collect();
+    let ttl = crate::state::lock::run_lock_ttl_secs();
+    let out = crate::state::lock::hold_locks(b, &ids, ttl, f).await;
     let released = b.release_locks(&ids).await;
     b.key_cache().forget(ws);
     let out = out?;
