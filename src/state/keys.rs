@@ -1522,7 +1522,7 @@ async fn with_lock<T>(
     crypto::relax_strict_reads();
     let ids: Vec<String> = locks.into_iter().map(|l| l.lock_id).collect();
     let ttl = crate::state::lock::run_lock_ttl_secs();
-    let out = crate::state::lock::hold_locks(b, &ids, ttl, f).await;
+    let out = crate::state::lock::hold_key_change(b, &ids, ttl, f).await;
     let released = b.release_locks(&ids).await;
     b.key_cache().forget(ws);
     let out = out?;
