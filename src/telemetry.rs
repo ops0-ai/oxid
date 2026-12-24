@@ -742,9 +742,16 @@ mod otel {
             let client = self
                 .inner
                 .get_or_init(|| {
+                    // A loopback connect succeeds at once or is refused; Windows retries a
+                    // refused one for about 2 s, past the flush cap, so a dead local collector
+                    // read as a timeout there: 500 ms is plenty.
+                    let connect = match self.loopback {
+                        true => self.timeout.min(Duration::from_millis(500)),
+                        false => self.timeout,
+                    };
                     let mut builder = reqwest::blocking::Client::builder()
                         .timeout(self.timeout)
-                        .connect_timeout(self.timeout)
+                        .connect_timeout(connect)
                         .redirect(reqwest::redirect::Policy::none());
                     if self.loopback {
                         builder = builder.no_proxy();
