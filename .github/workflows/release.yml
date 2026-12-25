@@ -330,7 +330,14 @@ jobs:
           f=${{ matrix.artifact }}.${{ matrix.archive }}
           if command -v sha256sum >/dev/null; then sha256sum -c "$f.sha256"; else shasum -a 256 -c "$f.sha256"; fi
           mkdir bin
-          if [ "${{ matrix.archive }}" = zip ]; then unzip -q "$f" -d bin; else tar xzf "$f" -C bin; fi
+          if [ "${{ matrix.archive }}" != zip ]; then
+            tar xzf "$f" -C bin
+          elif command -v unzip >/dev/null; then
+            unzip -q "$f" -d bin
+          else
+            # Git Bash on the Windows runners has no unzip.
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath '$f' -DestinationPath bin"
+          fi
           ls -l bin
 
       - name: Smoke test
