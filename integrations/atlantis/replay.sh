@@ -119,7 +119,13 @@ stage() {
 
 pass=0
 check() { echo "ok   $1"; pass=$((pass + 1)); }
-fail() { echo "FAIL $1" >&2; exit 1; }
+# On failure, print the step's log (CI keeps nothing else).
+fail() {
+  echo "FAIL $1" >&2
+  log=$(printf '%s' "$1" | sed -n 's/.*(log: \(.*\))$/\1/p')
+  [ -n "$log" ] && [ -f "$log" ] && sed 's/^/  | /' "$log" >&2
+  exit 1
+}
 
 # The lock file the repository carries, from one init that may write it.
 checkout "$ROOT/seed" hello
