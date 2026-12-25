@@ -19,6 +19,8 @@ use super::models::*;
 pub struct SqliteBackend {
     conn: Arc<Mutex<Connection>>,
     keys: KeyCache,
+    /// The database file (none in memory): lock renewals open their own connection to it.
+    path: Option<String>,
 }
 
 impl SqliteBackend {
@@ -53,6 +55,7 @@ impl SqliteBackend {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             keys: KeyCache::default(),
+            path: Some(db_path.to_string()),
         })
     }
 
@@ -63,6 +66,7 @@ impl SqliteBackend {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             keys: KeyCache::default(),
+            path: None,
         })
     }
 
@@ -712,12 +716,12 @@ impl StateBackend for SqliteBackend {
             .with_context(|| format!("invalid lock TTL {ttl_secs}s for a renewal"))?
             .to_rfc3339();
         let lock_ids = lock_ids.to_vec();
-        self.call(move |conn| {
+        let renew = move |conn: &mut Connection| {
             // Test hook (debug builds): this call stalls, as on a hung file system.
             if crate::executor::test_fault("stall-renew", "sqlite") {
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = Self::now();
             let mut renewed = 0;
             for id in &lock_ids {
@@ -737,8 +741,25 @@ impl StateBackend for SqliteBackend {
                 .into());
             }
             Ok(())
+        };
+        let Some(path) = self.path.clone() else {
+            return self.call(renew).await;
+        };
+        // On a connection of its own, never queued behind the shared one: a long call holding
+        // that (a slow batch, VACUUM, a busy wait) must not make the lease lapse. SQLite lets it
+        // write between other transactions (busy_timeout waits for one to end).
+        let ran = tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(&path)
+                .with_context(|| format!("Failed to open state database at {path}"))?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            renew(&mut conn)
         })
-        .await
+        .await;
+        match ran {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(anyhow::anyhow!("the lock renewal was cancelled: {e}")),
+        }
     }
 
     async fn lock_holders(&self, workspace_id: &str) -> Result<Vec<String>> {
