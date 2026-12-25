@@ -17,6 +17,7 @@ use oxid::state::models::{BatchWrite, ChangeCommit, JournalClear, ResourceState,
 use oxid::state::models::{RunProvenance, WORKSPACE_LOCK_ADDRESS};
 use oxid::state::postgres::roles::{owner_role_name, writers_role_name, ScopeSpec};
 use oxid::state::postgres::PostgresBackend;
+use oxid::state::postgres_schema::{FUNCTIONS_COMMENT, PG_FUNCTIONS_VERSION};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
@@ -220,6 +221,11 @@ fn whole(workspace: &str) -> ScopeSpec {
     }
 }
 
+/// The comment this oxid's bundle records.
+fn current_bundle() -> String {
+    format!("{FUNCTIONS_COMMENT}{PG_FUNCTIONS_VERSION}")
+}
+
 fn lit(v: &Value) -> String {
     format!("'{}'::jsonb", v.to_string().replace('\'', "''"))
 }
@@ -263,10 +269,13 @@ async fn test_new_function_bodies_reach_a_database_migrated_by_0_11_1() {
 
     let next = PostgresBackend::connect(&env.url, &s).await.unwrap();
     // `state migrate --dry-run` can tell the update is due.
-    assert_eq!(next.functions_update().await.unwrap(), Some((1, 2)));
+    assert_eq!(
+        next.functions_update().await.unwrap(),
+        Some((1, PG_FUNCTIONS_VERSION))
+    );
     next.initialize().await.unwrap();
     assert_eq!(next.functions_update().await.unwrap(), None);
-    assert_eq!(env.bundle_comment().await, json!("oxid write functions 2"));
+    assert_eq!(env.bundle_comment().await, json!(current_bundle()));
     assert_eq!(sql(&env.pool, &finish).await, "OXW03");
     assert_eq!(
         env.scalar(&format!("SELECT status FROM runs WHERE id = '{run}'"))
@@ -346,7 +355,7 @@ async fn test_two_binaries_install_the_functions_once() {
     let (ra, rb) = tokio::join!(a.migrate(false), b.migrate(false));
     ra.unwrap();
     rb.unwrap();
-    assert_eq!(env.bundle_comment().await, json!("oxid write functions 2"));
+    assert_eq!(env.bundle_comment().await, json!(current_bundle()));
     let xmin = format!(
         "SELECT xmin::text FROM pg_proc WHERE oid = '{s}.oxid_commit(text, text, text, boolean, jsonb)'::regprocedure"
     );
@@ -410,7 +419,7 @@ async fn test_function_reinstall_after_setup_roles_keeps_enforcement() {
 
     // The owner (a member of the owner role) migrates with this oxid.
     env.admin.migrate(false).await.unwrap();
-    assert_eq!(env.bundle_comment().await, json!("oxid write functions 2"));
+    assert_eq!(env.bundle_comment().await, json!(current_bundle()));
     let writers = writers_role_name(&env.database, &s);
     let functions = sqlx::query_as::<_, (String, bool, Option<Vec<String>>, bool, bool, bool)>(
         r"SELECT p.oid::regprocedure::text, p.prosecdef, p.proconfig,

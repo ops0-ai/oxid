@@ -421,12 +421,19 @@ async fn hold<T>(
     let heartbeat = async {
         let mut every = tokio::time::interval(period);
         every.tick().await; // the first tick is immediate
+                            // The locks' expiry is at most a TTL after the last renewal that succeeded (or after
+                            // they were taken, just before this).
+        let mut renewed = tokio::time::Instant::now();
         loop {
             every.tick().await;
-            // Retried (a database blip) until the next renewal is due, while at least half the
-            // TTL is left; then the run stops rather than go on unprotected.
-            let deadline = tokio::time::Instant::now() + period;
+            // A renewal may take until three quarters of the TTL have passed since the last one
+            // was sent, a quarter before the locks expire: a slow answer, or this task not
+            // polled while the work holds the thread (a long synchronous batch), is waited for,
+            // and a failed try (a database blip) is retried. Then the run stops rather than go
+            // on unprotected.
+            let limit = renewed + period * 3;
             let failed = loop {
+                let sent = tokio::time::Instant::now();
                 let renew = async {
                     // Test hooks (debug builds): the database hangs, or refuses.
                     if crate::executor::test_fault("hang-renew", "run") {
@@ -438,12 +445,16 @@ async fn hold<T>(
                     backend.renew_locks(lock_ids, ttl_secs).await
                 };
                 let retry = std::time::Duration::from_secs(1).min(period / 4);
-                match tokio::time::timeout_at(deadline, renew).await {
-                    Ok(Ok(())) => break None,
+                match tokio::time::timeout_at(limit, renew).await {
+                    Ok(Ok(())) => {
+                        // The database's new expiry is at least a TTL after this was sent.
+                        renewed = sent;
+                        break None;
+                    }
                     Ok(Err(e)) if e.downcast_ref::<super::error::StateError>().is_some() => {
                         break Some(e)
                     }
-                    Ok(Err(e)) if tokio::time::Instant::now() + retry < deadline => {
+                    Ok(Err(e)) if tokio::time::Instant::now() + retry < limit => {
                         tracing::warn!("failed to renew state locks (retrying): {e:#}");
                         tokio::time::sleep(retry).await;
                     }
