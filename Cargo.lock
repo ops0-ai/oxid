@@ -3489,6 +3489,7 @@ dependencies = [
  "flate2",
  "futures",
  "glob",
+ "hcl-primitives",
  "hcl-rs",
  "hex",
  "hmac 0.12.1",

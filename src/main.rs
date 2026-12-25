@@ -2731,8 +2731,9 @@ fn backend_config_settings(values: &[String]) -> Result<state::backends::Setting
         if path.is_file() {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read -backend-config file {value}"))?;
-            let parsed: state::backends::Settings = ::hcl::from_str(&text)
-                .with_context(|| format!("-backend-config file {value} is not HCL arguments"))?;
+            let not_hcl = || format!("-backend-config file {value} is not HCL arguments");
+            crate::hcl::parser::check_operand_nesting(&text, false).with_context(not_hcl)?;
+            let parsed: state::backends::Settings = ::hcl::from_str(&text).with_context(not_hcl)?;
             out.extend(parsed);
         } else if let Some((k, v)) = value.split_once('=') {
             out.insert(k.trim().to_string(), v.to_string().into());
