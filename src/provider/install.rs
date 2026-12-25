@@ -996,6 +996,7 @@ fn finish(
         cached: false,
         local: true,
         meta: target.meta.clone(),
+        cached_binary: None,
     })
 }
 

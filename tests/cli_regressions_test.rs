@@ -3454,6 +3454,14 @@ fn naming_the_other_registry_keeps_one_provider() {
     ok(oxid(dir.path(), &["apply", "-auto-approve"]));
     let init = ok(oxid(dir.path(), &["init"]));
     assert!(!init.contains("registry.opentofu.org"), "{init}");
+    // The other host's lock entry leaves with the last row that used it, as `tofu init` drops
+    // entries nothing uses.
+    let lock = std::fs::read_to_string(dir.path().join(".terraform.lock.hcl")).unwrap();
+    assert!(!lock.contains("registry.opentofu.org"), "{lock}");
+    assert!(
+        lock.contains("provider \"registry.terraform.io/hashicorp/null\""),
+        "{lock}"
+    );
     ok(oxid(dir.path(), &["state", "export", "-out=x.tfstate"]));
     let exported = std::fs::read_to_string(dir.path().join("x.tfstate")).unwrap();
     assert!(!exported.contains("registry.opentofu.org"), "{exported}");

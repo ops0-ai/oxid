@@ -32,6 +32,16 @@ pub struct VerifiedProvider {
     /// package directory itself, or for a shared plugin cache `providers-meta/` in the working
     /// directory (see [`Target`]).
     pub meta: PathBuf,
+    /// The binary in the shared cache when `binary` is this process's private copy of it (see
+    /// [`private_exec`]), which is removed after the run: the path to show.
+    pub cached_binary: Option<PathBuf>,
+}
+
+impl VerifiedProvider {
+    /// Where the provider is, as people should see it: its package, not a private copy.
+    pub fn shown_path(&self) -> &Path {
+        self.cached_binary.as_deref().unwrap_or(&self.binary)
+    }
 }
 
 /// Where a package is installed: its directory, and where oxid's own files about it go.
@@ -196,7 +206,7 @@ pub fn private_exec(mut p: VerifiedProvider) -> Result<VerifiedProvider> {
             p.h1
         );
     }
-    p.binary = private;
+    p.cached_binary = Some(std::mem::replace(&mut p.binary, private));
     Ok(p)
 }
 
@@ -489,6 +499,7 @@ impl ProviderCache {
             cached: true,
             local: false,
             meta: target.meta,
+            cached_binary: None,
         }))
     }
 

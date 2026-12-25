@@ -2479,7 +2479,7 @@ async fn cmd_init(
                         installed_providers.push(cli_json::InitProvider {
                             source: source.clone(),
                             status,
-                            path: p.binary.display().to_string(),
+                            path: p.shown_path().display().to_string(),
                         });
                     }
                     match installed {
@@ -2489,7 +2489,7 @@ async fn cmd_init(
                                 "  {} {} overridden by dev_overrides ({})",
                                 "-".dimmed(),
                                 source.bold(),
-                                p.binary.display()
+                                p.shown_path().display()
                             );
                         }
                         Ok(p) if p.cached => {
@@ -2497,7 +2497,7 @@ async fn cmd_init(
                                 "  {} Using cached provider {} ({})",
                                 "-".dimmed(),
                                 source.bold(),
-                                p.binary.display()
+                                p.shown_path().display()
                             );
                             cached += 1;
                         }
@@ -2506,7 +2506,7 @@ async fn cmd_init(
                                 "  {} {} ({})",
                                 "+".green(),
                                 source.bold(),
-                                p.binary.display()
+                                p.shown_path().display()
                             );
                             if p.local {
                                 local.push(source.clone());
@@ -2557,6 +2557,11 @@ async fn cmd_init(
                         serde_json::json!({ "failed": failures }),
                     ));
                 }
+                // Every provider installed: entries nothing uses any more leave the lock file.
+                let keep = (providers_to_download.values())
+                    .map(|(source, _)| pm.lock_address(source))
+                    .collect::<Result<std::collections::BTreeSet<_>>>()?;
+                pm.prune_lock(&keep)?;
             }
             // A broken configuration fails init; no configuration yet is fine.
             Err(e) if loader::has_config(config_path) => return Err(e),
@@ -8768,6 +8773,11 @@ async fn cmd_encryption(
                     Some(0) => println!("  Every stored value is encrypted as the mode says."),
                     Some(n) => println!(
                         "  {n} row(s) not yet encrypted: run `oxid state encryption enable`."
+                    ),
+                    None if st.unreadable.is_some() => println!(
+                        "  {}\n  Restore that value, or drop each value no key opens with `oxid \
+                         state encryption rekey -drop-unreadable`.",
+                        st.unreadable.as_deref().unwrap_or_default()
                     ),
                     None => println!("  (Configure the key to count rows not yet encrypted.)"),
                 }

@@ -107,7 +107,7 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
             false => parser::hcl_body(&content, file)?,
         };
         if is_override_file(file) {
-            override_files.push((file, body, lines.blocks));
+            override_files.push((file, body, lines));
             continue;
         }
         check_declarations(&mut declared, &body, &lines.blocks, file)?;
@@ -120,7 +120,7 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
     override_files.sort_by_key(|(f, _, _)| f.file_name().map(|n| n.to_os_string()));
     for (file, body, lines) in override_files {
         tracing::debug!("Merging override file: {}", file.display());
-        overrides::merge(&mut files, file, body, &lines)?;
+        overrides::merge(&mut files, file, body, &lines.blocks, &lines.dynamics)?;
     }
 
     for file in files {

@@ -294,6 +294,27 @@ impl ProviderManager {
     }
 
     /// Ensure a provider is installed and verified (downloaded, or re-hashed from the cache).
+    /// The lock file address `source` is locked under (`host/namespace/type`).
+    pub fn lock_address(&self, source: &str) -> Result<String> {
+        let source = &*self.qualify(source);
+        let (namespace, provider_type) = RegistryClient::parse_source(source)?;
+        let host = match source.split('/').collect::<Vec<_>>()[..] {
+            [host, _, _] => host,
+            _ => self.registry.host(),
+        };
+        Ok(provider_address(host, &namespace, &provider_type))
+    }
+
+    /// Drop the lock file entries of providers not in `keep` (lock addresses), as `tofu init`
+    /// does: one the configuration and state no longer use (an imported row moved to the
+    /// configured registry host) leaves.
+    pub fn prune_lock(&self, keep: &std::collections::BTreeSet<String>) -> Result<()> {
+        super::lockfile::update(self.cache.lock_file(), self.readonly, |l| {
+            l.providers.retain(|address, _| keep.contains(address));
+            Ok(())
+        })
+    }
+
     pub async fn ensure_provider(
         &self,
         source: &str,
@@ -315,6 +336,7 @@ impl ProviderManager {
                 cached: true,
                 local: true,
                 meta: dir.clone(),
+                cached_binary: None,
             };
             lock(&self.verified).insert(memo_key, dev.clone());
             return Ok(dev);

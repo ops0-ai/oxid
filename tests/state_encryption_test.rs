@@ -412,6 +412,20 @@ fn rekey_unreadable_value(db: &Db) {
         "{out}"
     );
     assert!(out.contains("rekey -drop-unreadable"), "{out}");
+    assert!(out.contains("still opens with the current key"), "{out}");
+    // Stopped before it changed anything: the old key opens the workspace as before (before,
+    // the new key rows were written first, and only the new key opened it).
+    assert_eq!(p.query("SELECT kid FROM encryption_keys").len(), 1);
+    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    let status = p.ok(&["state", "encryption", "status"]);
+    assert!(status.contains("terraform_data.derived"), "{status}");
+    // The tampered value fails closed, as before the rekey; nothing says a key changed.
+    let plan = p.fails(&["plan"]);
+    assert!(plan.contains("does not open with its key"), "{plan}");
+    assert!(!plan.contains("retired key"), "{plan}");
+    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS2);
     let out = p.ok(&[
         "state",
         "encryption",
@@ -1411,5 +1425,52 @@ fn test_unfinished_enable_survives_key_changes_sqlite() {
 fn test_unfinished_enable_survives_key_changes_postgres() {
     if let Some(db) = Db::pg() {
         unfinished_enable_survives_key_changes(&db);
+    }
+}
+
+/// A rekey killed after it wrote its new key: a runner with only the old key is told the rekey
+/// did not finish and how to finish it (before: "a key row restored or changed by hand?"),
+/// the new key alone opens the workspace, and the rekey run again finishes.
+fn interrupted_rekey_says_so(db: &Db) {
+    let (mut p, _) = project(db);
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS2);
+    let o = p.run(
+        &["state", "encryption", "rekey", "-auto-approve"],
+        &[
+            ("OXID_TEST_FAULT", "kill-at:encryption rekey:key-written"),
+            ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
+        ],
+    );
+    assert!(!o.status.success());
+    killed_run_locks_expire();
+    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    let out = p.fails(&["state", "encryption", "status"]);
+    assert!(
+        out.contains("a rekey of it did not finish") && !out.contains("by hand"),
+        "{out}"
+    );
+    p.set_env("OXID_STATE_PASSPHRASE", PASS2);
+    p.ok(&["plan"]);
+    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS);
+    let st = p.ok(&["state", "encryption", "status"]);
+    assert!(st.contains("A rekey was interrupted"), "{st}");
+    p.ok(&["state", "encryption", "rekey", "-auto-approve"]);
+    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    p.ok(&["plan"]);
+}
+
+#[test]
+fn test_interrupted_rekey_says_so_sqlite() {
+    interrupted_rekey_says_so(&Db::Sqlite);
+}
+
+#[test]
+fn test_interrupted_rekey_says_so_postgres() {
+    if let Some(db) = Db::pg() {
+        interrupted_rekey_says_so(&db);
     }
 }
