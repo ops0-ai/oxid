@@ -577,8 +577,9 @@ pub trait StateBackend: Send + Sync {
     async fn reseal_workspace(&self, workspace_id: &str, plan: &Reseal) -> Result<ResealReport>;
 
     /// Remove the plain copies rewritten rows leave behind: SQLite `VACUUM` and a WAL
-    /// truncate; PostgreSQL `VACUUM FULL` of the four tables that hold values.
-    async fn compact(&self) -> Result<()>;
+    /// truncate; PostgreSQL `VACUUM FULL` of the four tables that hold values. `Ok(false)`
+    /// (said in a warning): a step could not be done, so copies may remain.
+    async fn compact(&self) -> Result<bool>;
 
     /// Before `disable` writes sensitive outputs back in plain form: PostgreSQL stores those
     /// with pgcrypto, so it needs `OXID_STATE_ENCRYPTION_KEY` (refused up front, not halfway).

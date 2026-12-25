@@ -9724,6 +9724,10 @@ fn twin_instance(instance: String, provider_map: &HashMap<String, String>) -> St
     if !default_host || instance_module(&instance).is_some() || is_keyed_instance(&instance) {
         return instance;
     }
+    // Its own source configured: that one, whatever twins are configured too.
+    if provider_map.values().any(|c| c == source) {
+        return instance;
+    }
     let configured = (provider_map.values())
         .filter(|c| one(c).is_some() && one(c) == one(source))
         .min();

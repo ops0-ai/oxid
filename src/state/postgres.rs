@@ -3792,9 +3792,10 @@ impl StateBackend for PostgresBackend {
         Ok(report)
     }
 
-    async fn compact(&self) -> Result<()> {
+    async fn compact(&self) -> Result<bool> {
         // The plain copies rewritten rows leave in the tables' pages; it takes each table's
         // lock while it runs (`enable` says so first).
+        let mut done = true;
         for table in [
             "resources",
             "resource_history",
@@ -3809,9 +3810,10 @@ impl StateBackend for PostgresBackend {
                     "warning: VACUUM FULL {table} failed ({e}): old plain copies may remain in \
                      its pages until PostgreSQL reuses them; run it as the schema's owner"
                 );
+                done = false;
             }
         }
-        Ok(())
+        Ok(done)
     }
 
     async fn check_plain_sensitive_outputs(&self, workspace_id: &str) -> Result<()> {

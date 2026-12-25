@@ -2285,12 +2285,7 @@ async fn cmd_init(
     // gone since. A run that wrote nothing (an import killed before it committed) does not
     // count, so the next init imports.
     let fresh = match (&backend, &ws_now) {
-        (Some(b), Some(ws)) => {
-            let origin = b.workspace_origin(&ws.id).await?;
-            b.count_resources(&ws.id).await? == 0
-                && origin.last_write.is_none()
-                && origin.source.is_none()
-        }
+        (Some(b), Some(ws)) => !state_written(&**b, &ws.id).await?,
         _ => true,
     };
     // A new workspace's first write makes its key: a key setup oxid cannot honour is refused
@@ -4237,8 +4232,19 @@ async fn finish_run(
     written
 }
 
+/// Whether workspace `ws_id` holds state, or a run wrote it (an import or apply, even if it is
+/// empty now: destroyed), or recorded where it came from. A run that wrote nothing (an import
+/// killed before it committed) does not count.
+async fn state_written(backend: &dyn StateBackend, ws_id: &str) -> Result<bool> {
+    if backend.count_resources(ws_id).await? > 0 {
+        return Ok(true);
+    }
+    let origin = backend.workspace_origin(ws_id).await?;
+    Ok(origin.last_write.is_some() || origin.source.is_some())
+}
+
 /// Refuse to plan an empty workspace whose configuration has Terraform state that was never
-/// imported (no run ever recorded): every resource would be planned as a duplicate create.
+/// imported (no run ever wrote it): every resource would be planned as a duplicate create.
 /// `default` is refused when the configuration's state may exist; another workspace when its
 /// own Terraform workspace's state does (`terraform.tfstate.d/<ws>`, `env:/<ws>/<key>`, ...),
 /// read to find out: a new Terraform workspace starts empty.
@@ -4249,10 +4255,7 @@ async fn check_state_imported(
     ws: &state::models::Workspace,
 ) -> Result<()> {
     use config::types::BackendConfig;
-    if cli.allow_empty_state
-        || backend.count_resources(&ws.id).await? > 0
-        || !backend.list_runs(&ws.id, 1).await?.is_empty()
-    {
+    if cli.allow_empty_state || state_written(backend, &ws.id).await? {
         return Ok(());
     }
     if ws.name != DEFAULT_WORKSPACE {

@@ -1337,3 +1337,79 @@ resource "terraform_data" "x" {
     let status = json(&p.stdout(&["state", "encryption", "status", "-json"]));
     assert_eq!(status["enabled"], true, "{status}");
 }
+
+/// An `enable` stopped before it compacted stays reported (`enable_unfinished`) across a
+/// rotate-key and a rekey, which rewrite the key rows, and a compaction that could not finish
+/// (SQLite: another connection reading, so the WAL is not truncated) does not clear it; an
+/// `enable` that compacts does. Before, rotate-key and rekey dropped the flag, and any
+/// compaction cleared it.
+fn unfinished_enable_survives_key_changes(db: &Db) {
+    let (mut p, _) = project(db);
+    p.unset_env("OXID_STATE_PASSPHRASE");
+    p.set_env(
+        "OXID_STATE_ENCRYPTION_KEY",
+        "pgcrypto-key-of-0-10-0123456789",
+    );
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    let unfinished = |p: &Project| {
+        json(&p.stdout(&["state", "encryption", "status", "-json"]))["enable_unfinished"].clone()
+    };
+    let o = p.run(
+        &["state", "encryption", "enable", "-auto-approve"],
+        &[
+            ("OXID_TEST_FAULT", "kill-at:encryption enable:resealed"),
+            ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
+        ],
+    );
+    assert!(!o.status.success());
+    killed_run_locks_expire();
+    assert_eq!(unfinished(&p), true);
+    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS2);
+    p.ok(&["state", "encryption", "rotate-key"]);
+    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    assert_eq!(unfinished(&p), true, "after rotate-key");
+    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS2);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    let o = p.run(
+        &["state", "encryption", "rekey", "-auto-approve"],
+        &[
+            ("OXID_TEST_FAULT", "kill-at:encryption rekey:keys-deleted"),
+            ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
+        ],
+    );
+    assert!(!o.status.success());
+    killed_run_locks_expire();
+    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    assert_eq!(
+        unfinished(&p),
+        true,
+        "after a rekey killed before it compacted"
+    );
+    if !db.is_pg() {
+        // A reader holds the WAL: the compaction cannot finish, so it stays unfinished.
+        let reader = rusqlite::Connection::open(p.join(".oxid/oxid.db")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM resources;")
+            .unwrap();
+        let _ = p.run(&["state", "encryption", "enable", "-auto-approve"], &[]);
+        assert_eq!(unfinished(&p), true, "after a blocked compaction");
+        drop(reader);
+    }
+    p.ok(&["state", "encryption", "enable", "-auto-approve"]);
+    assert_eq!(unfinished(&p), false);
+}
+
+#[test]
+fn test_unfinished_enable_survives_key_changes_sqlite() {
+    unfinished_enable_survives_key_changes(&Db::Sqlite);
+}
+
+#[test]
+fn test_unfinished_enable_survives_key_changes_postgres() {
+    if let Some(db) = Db::pg() {
+        unfinished_enable_survives_key_changes(&db);
+    }
+}
