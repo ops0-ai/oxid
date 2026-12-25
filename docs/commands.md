@@ -876,7 +876,9 @@ value a `sensitive_attrs` mark points to reads `"(sensitive value)"` (only `tags
 when that is what is marked; `tags["Name"]` stays readable, as in `state show`), and so does
 every other value outside `id` that shows one of them: a string equal to one, containing one
 of 4 characters or more, or containing one as JSON escapes it, or a number or boolean equal to
-one. An attribute holding an object key that shows one (a copy of a sensitive map) reads
+one (numbers by value, `48213.0` equal to `48213`). A number or boolean secret counts as its text
+too (`48213`, `true`), so `"port-48213"` is masked, and so is a number whose text is a string
+secret, under the same 4-character rule. An attribute holding an object key that shows one (a copy of a sensitive map) reads
 `"(sensitive value)"` whole, since a key cannot be masked alone. Dynamic values (`terraform_data`'s `input` and `output`) read as plain JSON, as
 `show -json` gives them, so JSON functions reach into them
 (`attributes_json -> 'input' ->> 'name'`). That covers a provider's copies, such as `terraform_data.output`

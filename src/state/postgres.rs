@@ -92,7 +92,7 @@ const REDACT_VERSION: u32 = 2;
 const REDACT_COMMENT: &str = "oxid query redaction ";
 /// In this oxid's `oxid_redact` body (0.11.2 on): a body without it (made by 0.11.1's
 /// `setup-query-role`, whose comment says version 2 too) is made again by a writer.
-const REDACT_BODY: &str = "oxid query redaction body 3";
+const REDACT_BODY: &str = "oxid query redaction body 4";
 
 /// `<views>.oxid_redact(attrs, marks, source, source_marks)`, as
 /// `engine::query_redacted` (which SQLite runs): `attrs` as plain JSON (each dynamic value
@@ -151,6 +151,9 @@ BEGIN
       FOR leaf IN SELECT jsonb_path_query(v, 'strict $.**') LOOP
         IF jsonb_typeof(leaf) IN ('number', 'boolean') THEN
           scalars := scalars || leaf;
+          -- Its text too (a number in a string, `port-48213`), as a string secret is matched.
+          found := found || CASE jsonb_typeof(leaf)
+            WHEN 'number' THEN trim_scale((leaf::text)::numeric)::text ELSE leaf::text END;
         ELSIF jsonb_typeof(leaf) = 'string' THEN
           found := found || (leaf #>> '{{}}');
         ELSIF jsonb_typeof(leaf) = 'object' THEN
@@ -219,8 +222,12 @@ BEGIN
         ) c(ck, cv))
       SELECT tp FROM t WHERE CASE jsonb_typeof(tv)
           WHEN 'string' THEN (tv #>> '{{}}') = ANY(exact) OR (tv #>> '{{}}') LIKE ANY(long)
+          -- A number or boolean equal to one, or whose text shows one (a string of digits).
           WHEN 'number' THEN tv = ANY(scalars)
-          WHEN 'boolean' THEN tv = ANY(scalars)
+            OR trim_scale((tv::text)::numeric)::text = ANY(exact)
+            OR trim_scale((tv::text)::numeric)::text LIKE ANY(long)
+          WHEN 'boolean' THEN tv = ANY(scalars) OR tv::text = ANY(exact)
+            OR tv::text LIKE ANY(long)
           ELSE false END LOOP
       attrs := jsonb_set(attrs, p, to_jsonb('(sensitive value)'::text));
     END LOOP;
