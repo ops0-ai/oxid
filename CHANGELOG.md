@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.11.2)
+## v0.11.2 (2026-12-25)
 
 - Mode full: a plain value in an encrypted workspace that no unfinished `enable` explains is refused as written outside oxid (changed by hand, or restored from a plain backup), and `enable` and `rekey` refuse to seal it, changing nothing; `enable -accept-plain` seals it as it is, recorded in the key row and refused in agent mode. Before, the refusal said to run `enable` again, which sealed the forged value so that `state show` presented it as trusted. Only an `enable` that has not finished is pointed at.
 - A KMS call that times out or cannot connect is reported as that, naming the endpoint, not as the key provider refusing the data key.
