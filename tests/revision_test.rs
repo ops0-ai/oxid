@@ -1409,7 +1409,11 @@ async fn test_git_failure_inside_a_repository_is_reported() {
     let broken = detect(p, &[], &[], false).await;
     assert!(broken.revision.commit.is_none());
     let e = broken.git_error.expect("git's error");
-    assert!(e.contains("not a git repository"), "{e}");
+    // Worded differently across git versions.
+    assert!(
+        e.contains("not a git repository") || e.contains("does not point to a valid repository"),
+        "{e}"
+    );
 }
 
 /// #60: `git status` does not show edits to files marked skip-worktree or assume-unchanged;
