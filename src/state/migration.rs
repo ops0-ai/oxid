@@ -321,7 +321,9 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
             params![version, chrono::Utc::now().to_rfc3339()],
         )?;
     }
+    crate::executor::kill_at("migrate sqlite", "before-commit");
     tx.commit()?;
+    crate::executor::kill_at("migrate sqlite", "committed");
     announce_upgrade(applied.iter().max().copied().unwrap_or(0), &pending);
     Ok(pending)
 }
@@ -387,6 +389,7 @@ fn backup_before_upgrade(conn: &Connection) {
                 .map_err(anyhow::Error::from)
         })
         .and_then(|_| {
+            crate::executor::kill_at("migrate sqlite", "backup-copied");
             std::fs::hard_link(&tmp, &copy)
                 .or_else(|e| match e.kind() {
                     std::io::ErrorKind::AlreadyExists => Err(e),
@@ -398,6 +401,7 @@ fn backup_before_upgrade(conn: &Connection) {
                 .map_err(anyhow::Error::from)
         });
     let _ = std::fs::remove_file(&tmp);
+    crate::executor::kill_at("migrate sqlite", "backup-saved");
     match made {
         Ok(_) => eprintln!("note: saved a copy of the state database before upgrading it: {copy}"),
         // Another process upgrading it at once saved one.

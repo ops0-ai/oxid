@@ -8,16 +8,14 @@
 //! sensitive values are read from files, so no variable, plan file or configuration expression
 //! holds them. The `local-exec` commands print nothing, except `terraform_data.f`'s, which
 //! prints every canary: its configuration is sensitive and ephemeral, so oxid must suppress
-//! that output (section 4.2), and the test checks it does.
+//! that output (section 4.2), and the test checks it does. The commands are for `/bin/sh -c`,
+//! or `cmd /C` on Windows (`local-exec`'s default interpreter there).
 
-#![cfg(unix)]
-
-#[cfg(feature = "postgres")]
+#[allow(dead_code)]
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -54,6 +52,7 @@ impl Db {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))] // only the Unix part uses it
     fn is_pg(&self) -> bool {
         !matches!(self, Db::Sqlite)
     }
@@ -186,8 +185,8 @@ fn project(db: &Db, config: &str) -> tempfile::TempDir {
     dir
 }
 
-/// `oxid -c . -w .oxid <args>` with only `HOME`, `PATH`, `NO_COLOR`, the backend's variables
-/// and `env` set.
+/// `oxid -c . -w .oxid <args>` with only `HOME`, `PATH`, `NO_COLOR`, the backend's variables,
+/// (Windows) the system's variables and `env` set.
 fn oxid(db: &Db, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
     cmd.current_dir(dir)
@@ -196,6 +195,7 @@ fn oxid(db: &Db, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")
         .envs(db.env())
+        .envs(common::system_env())
         .args(["-c", ".", "-w", ".oxid"])
         .args(args)
         .stdin(Stdio::null());
@@ -261,6 +261,33 @@ fn errored_files(dir: &Path) -> Vec<std::path::PathBuf> {
 
 // ─── 10.4 Canary secrets ─────────────────────────────────────────────────────
 
+/// `a`'s command: every canary reached it, the gated one as at apply. On Windows without
+/// quotes: `cmd /C` does not undo the escaping Rust gives quotes in an argument.
+const CHECK: &str = if cfg!(windows) {
+    "(if not defined TOKEN exit 1) & (if %GATED%==planning exit 1) & (if not defined PASSWORD exit 1)"
+} else {
+    r#"test -n \"$TOKEN\" && test \"$GATED\" != planning && test -n \"$PASSWORD\""#
+};
+/// `f`'s command: every canary to stderr, then a failure.
+const PRINT: &str = if cfg!(windows) {
+    "echo %TOKEN% %GATED% %PASSWORD% 1>&2 & exit 3"
+} else {
+    r#"echo \"$TOKEN $GATED $PASSWORD\" >&2; exit 3"#
+};
+/// `w`'s command.
+const HAS_TOKEN: &str = if cfg!(windows) {
+    "if not defined TOKEN exit 1"
+} else {
+    r#"test -n \"$TOKEN\""#
+};
+
+/// [`CONFIG`] with the commands of this platform.
+fn config() -> String {
+    (CONFIG.replace("@CHECK@", CHECK))
+        .replace("@PRINT@", PRINT)
+        .replace("@HAS_TOKEN@", HAS_TOKEN)
+}
+
 /// No input on `terraform_data`: on PostgreSQL a dynamic-typed value cannot be stored yet. `f`
 /// fails its provisioner, and `w` is what the failed state writes are planted on.
 const CONFIG: &str = r#"
@@ -285,7 +312,7 @@ locals {
 }
 resource "terraform_data" "a" {
   provisioner "local-exec" {
-    command     = "test -n \"$TOKEN\" && test \"$GATED\" != planning && test -n \"$PASSWORD\""
+    command     = "@CHECK@"
     environment = local.env
   }
 }
@@ -293,14 +320,14 @@ resource "terraform_data" "f" {
   count = var.fail ? 1 : 0
   provisioner "local-exec" {
     # Its output must be suppressed (section 4.2): it prints every canary.
-    command     = "echo \"$TOKEN $GATED $PASSWORD\" >&2; exit 3"
+    command     = "@PRINT@"
     environment = local.env
   }
 }
 resource "terraform_data" "w" {
   for_each = toset(var.writes)
   provisioner "local-exec" {
-    command     = "test -n \"$TOKEN\""
+    command     = "@HAS_TOKEN@"
     environment = local.env
   }
 }
@@ -316,7 +343,7 @@ output "planned" {
 /// file, the errored file, the stderr fallback, `--log-file`, `TF_LOG_PATH`, OTEL, the output
 /// or `runs.error_message`.
 fn canaries(db: &Db) {
-    let dir = project(db, CONFIG);
+    let dir = project(db, &config());
     let d = dir.path();
     let collector = Collector::start();
     let log = d.join("oxid.log");
@@ -376,7 +403,10 @@ fn canaries(db: &Db) {
         clean("the errored file", &std::fs::read(file).unwrap());
     }
 
+    // Unix only: a read-only directory is a mode there, an ACL on Windows.
+    #[cfg(unix)]
     if db.is_pg() {
+        use std::os::unix::fs::PermissionsExt;
         // The errored file cannot be created in .oxid: its objects go to an owner-only file in
         // the temp directory, which must be as clean as the rest.
         let fault = [("OXID_TEST_FAULT", "fail-save:terraform_data.w[\"two\"]")];

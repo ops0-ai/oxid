@@ -1250,7 +1250,9 @@ impl PostgresBackend {
                 .await
                 .context("Failed to grant the migrated objects to the writers")?;
         }
+        crate::executor::kill_at("migrate postgres", "before-commit");
         tx.commit().await?;
+        crate::executor::kill_at("migrate postgres", "committed");
         Ok((applied, pending))
     }
 

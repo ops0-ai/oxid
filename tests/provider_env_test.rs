@@ -1,9 +1,10 @@
 //! A provider's environment (design 0006, 5.3, 5.4 and the stub-provider part of 10.4): a stub
-//! provider installed through `dev_overrides` dumps its environment and exits.
+//! provider installed through `dev_overrides` dumps its environment and exits: a shell script,
+//! or on Windows a batch file (Rust runs a `.cmd` through `cmd.exe`).
 
-#![cfg(unix)]
+#[allow(dead_code)]
+mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -22,13 +23,20 @@ fn stub_env(env: &[(&str, String)]) -> (Output, String) {
     let dev = d.join("dev");
     std::fs::create_dir_all(&dev).unwrap();
     let dump = d.join("env.txt");
-    let bin = dev.join("terraform-provider-stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dev.join("terraform-provider-stub");
+        let script = format!("#!/bin/sh\nenv > '{}'\nexit 1\n", dump.display());
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
     std::fs::write(
-        &bin,
-        format!("#!/bin/sh\nenv > '{}'\nexit 1\n", dump.display()),
+        dev.join("terraform-provider-stub.cmd"),
+        format!("@set > \"{}\"\r\n@exit 1\r\n", dump.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let rc = d.join("cli.tfrc");
     std::fs::write(
         &rc,
@@ -64,7 +72,7 @@ fn stub_env(env: &[(&str, String)]) -> (Output, String) {
     (out, dumped)
 }
 
-/// oxid `step` in `d`, with only `env` and PATH from outside.
+/// oxid `step` in `d`, with only `env`, PATH and (Windows) the system's variables from outside.
 fn oxid(d: &Path, rc: &Path, step: &str, env: &[(&str, String)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
     cmd.current_dir(d)
@@ -74,6 +82,7 @@ fn oxid(d: &Path, rc: &Path, step: &str, env: &[(&str, String)]) -> Output {
         .env("HOME", d)
         .env("NO_COLOR", "1")
         .env("TF_CLI_CONFIG_FILE", rc)
+        .envs(common::system_env())
         .stdin(Stdio::null());
     for (k, v) in env {
         cmd.env(k, v);

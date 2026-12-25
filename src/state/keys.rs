@@ -1591,6 +1591,7 @@ pub async fn enable(
         let mut rows = b.encryption_keys(ws).await?;
         if rows.is_empty() {
             new_key(b, ws, &cfg, &[]).await?;
+            crate::executor::kill_at("encryption enable", "key-written");
             rows = b.encryption_keys(ws).await?;
         }
         let keys = unlock(b, ws, &rows, Some(&cfg)).await?;
@@ -1606,8 +1607,10 @@ pub async fn enable(
             },
         )
         .await
+        .inspect(|_| crate::executor::kill_at("encryption enable", "resealed"))
     })
     .await?;
+    crate::executor::kill_at("encryption enable", "unlocked");
     b.compact().await?;
     Ok(report)
 }
@@ -1667,6 +1670,7 @@ pub async fn rotate_key(b: &dyn StateBackend, ws: &str) -> Result<String> {
         }
         // One transaction: rows wrapped by two different keys would open with neither.
         b.update_encryption_keys(&rewrapped).await?;
+        crate::executor::kill_at("encryption rotate-key", "rewrapped");
         Ok(keys.kid().to_string())
     })
     .await
@@ -1698,6 +1702,7 @@ pub async fn rekey(
                 retire.push((row.clone(), unwrap_cached(b, &old_cfg.provider, row).await?));
             }
             new_key(b, ws, &new, &retire).await?;
+            crate::executor::kill_at("encryption rekey", "key-written");
         }
         let rows = b.encryption_keys(ws).await?;
         let keys = unlock(b, ws, &rows, Some(&new)).await?;
@@ -1732,12 +1737,14 @@ pub async fn rekey(
         // shortcut: a row both passes rewrote counts twice.
         report.rows += first.rows;
         report.dropped.splice(0..0, first.dropped);
+        crate::executor::kill_at("encryption rekey", "resealed");
         let retired: Vec<String> = rows
             .iter()
             .filter(|r| r.retired_at.is_some())
             .map(|r| r.kid.clone())
             .collect();
         b.delete_encryption_keys(ws, &retired).await?;
+        crate::executor::kill_at("encryption rekey", "keys-deleted");
         Ok((keys.kid().to_string(), report))
     })
     .await?;
@@ -1776,6 +1783,7 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
                     },
                 )
                 .await?;
+            crate::executor::kill_at("encryption disable", "resealed");
             if b.holds_sealed_values(ws).await? {
                 bail!(
                     "values were encrypted again while disable ran: run `oxid state encryption \
@@ -1784,6 +1792,7 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
             }
             let kids: Vec<String> = rows.iter().map(|r| r.kid.clone()).collect();
             b.delete_encryption_keys(ws, &kids).await?;
+            crate::executor::kill_at("encryption disable", "keys-deleted");
             return Ok(report);
         }
         // -lost-key: only for a key that is gone (a wrong or missing key), never a working
@@ -1855,6 +1864,7 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
                             })
                             .collect();
                         let row = new_key_retiring(b, ws, c, &retire).await?;
+                        crate::executor::kill_at("encryption disable -lost-key", "key-written");
                         let dek = unwrap_cached(b, &c.provider, &row).await?;
                         Some(Arc::new(WorkspaceKeys::new(
                             c.mode,
@@ -1878,6 +1888,7 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
                 },
             )
             .await?;
+        crate::executor::kill_at("encryption disable -lost-key", "resealed");
         let keep = to.as_ref().map(|k| k.kid().to_string());
         let kids: Vec<String> = b
             .encryption_keys(ws)
@@ -1887,6 +1898,7 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
             .filter(|k| Some(k) != keep.as_ref())
             .collect();
         b.delete_encryption_keys(ws, &kids).await?;
+        crate::executor::kill_at("encryption disable -lost-key", "keys-deleted");
         Ok(report)
     })
     .await?;

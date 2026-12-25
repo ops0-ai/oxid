@@ -481,7 +481,6 @@ async fn stderr_drain_never_stops_early() {
 }
 
 /// Backend and key-provider credentials (#100), each set to a value no other variable holds.
-#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests use it
 const STRIPPED: [&str; 7] = [
     "PG_CONN_STR",
     "TF_HTTP_PASSWORD",
@@ -494,7 +493,6 @@ const STRIPPED: [&str; 7] = [
 
 /// An `openbao` key provider that encrypts nothing (no `state` target): its BAO_TOKEN is still
 /// a key provider's secret.
-#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests use it
 const OPENBAO_KEY: &str = r#"
 terraform {
   encryption {
@@ -507,13 +505,14 @@ terraform {
 "#;
 
 /// #100: `local-exec` receives none of the backend and key-provider credentials.
-#[cfg(unix)]
 #[test]
 fn local_exec_gets_no_backend_or_key_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
+    // `cmd /C` on Windows: its `set` prints the environment as `env` does.
+    let dump = if cfg!(windows) { "set" } else { "env" };
     let tf = format!(
-        "{OPENBAO_KEY}resource \"terraform_data\" \"a\" {{\n  provisioner \"local-exec\" {{\n    command = \"env > env.txt\"\n  }}\n}}\n"
+        "{OPENBAO_KEY}resource \"terraform_data\" \"a\" {{\n  provisioner \"local-exec\" {{\n    command = \"{dump} > env.txt\"\n  }}\n}}\n"
     );
     std::fs::write(d.join("main.tf"), tf).unwrap();
     let mut env: Vec<(&str, String)> = STRIPPED

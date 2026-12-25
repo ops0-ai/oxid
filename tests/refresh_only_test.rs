@@ -3,8 +3,6 @@
 //! the drift shown, nothing written by the plan, and the apply saving only state. Compared with
 //! `tofu plan -refresh-only` and `tofu apply -refresh-only` 1.11.5.
 
-#![cfg(unix)]
-
 #[path = "support/plan_modes.rs"]
 mod support;
 

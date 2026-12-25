@@ -1,0 +1,10 @@
+{
+  "resource": {
+    "random_string": {
+      "a": {
+        "length": 12,
+        "special": false
+      }
+    }
+  }
+}

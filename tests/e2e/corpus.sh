@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# The module corpus: oxid against OpenTofu on 201 public example configurations, plan only and
-# offline (design 0007, section 10.6). The release gate of 0.10 is `gate` below (section 1).
+# The module corpus: oxid against OpenTofu on 261 configurations, plan only and offline (design
+# 0007, section 10.6): 201 public module examples and 60 local fixtures of newer language features
+# (override files, provider for_each, ephemeral resources and variables, import, removed, check and
+# moved blocks) on providers that need no cloud. The release gate of 0.10 is `gate` below
+# (section 1); the weekly check (.github/workflows/corpus.yml) is `check`.
 #
 # Each case of tests/e2e/corpus-cases.csv (case, module, version, example, target) is its module
-# repository at the pinned version, copied twice (tofu, oxid) so `source = "../../"` resolves. In
-# the example directory of each copy:
+# repository at the pinned version, copied twice (tofu, oxid) so `source = "../../"` resolves; a
+# case whose module is `local` (version `-`) is tests/e2e/corpus-local/, its example a directory
+# there. In the example directory of each copy:
 #   tofu init, validate, plan -out=p, show -json p
 #   oxid init, validate, plan -out=p, show --json p
 # tofu's .terraform.lock.hcl is copied into oxid's copy before `oxid init`, so both use the same
@@ -19,8 +23,12 @@
 #
 # Usage:
 #   tests/e2e/corpus.sh [case...]            run the cases (default: all), print the buckets
-#   tests/e2e/corpus.sh gate BASE RESULTS    the release gate: RESULTS (this release) against
+#   tests/e2e/corpus.sh gate BASE RESULTS    the 0.10 release gate: RESULTS (this release) against
 #                                            BASE (the 0.9.1 run); exit 1 if a threshold fails
+#   tests/e2e/corpus.sh check RESULTS [BASE] the weekly check: exit 1 if a case that is a same plan
+#                                            in BASE (default tests/e2e/corpus-baseline.csv) is
+#                                            not one in RESULTS, the same-plan count is lower, or
+#                                            oxid crashed; every case needs a BASE row
 #   tests/e2e/corpus.sh selftest             checks the bucketing and the gate on made-up rows
 # Env:
 #   OXID_BIN            oxid binary (default: <repo>/target/release/oxid)
@@ -127,6 +135,30 @@ def gate(cases_path, base_path, res_path):
         print(f"  {c}: {base[c]} -> {res[c]}")
     print("\nNot automated: wrong value without an error (P0, gate 0). Read every "
           f"'{DIFF}' diff by hand (plan.diff, json.diff in each case's work directory).")
+    return 0 if all(ok for ok, _ in checks) else 1
+
+def check(cases_path, base_path, res_path):
+    """The weekly check (.github/workflows/corpus.yml): BASE is tests/e2e/corpus-baseline.csv."""
+    names = {c["case"] for c in read(cases_path)}
+    base = {r["case"]: r["bucket"] for r in read(base_path)}
+    res = {r["case"]: r["bucket"] for r in read(res_path)}
+    fail = [f"{label} does not cover the case list: missing {sorted(names - set(got))[:5]}"
+            for label, got in (("baseline", base), ("results", res)) if names - set(got)]
+    if fail:
+        print("\n".join("FAIL " + f for f in fail)); return 1
+    same_base = sum(1 for c in names if base[c] == SAME)
+    same_res = sum(1 for c in names if res[c] == SAME)
+    lost = sorted(c for c in names if base[c] == SAME and res[c] != SAME)
+    crashes = sorted(c for c in names if res[c] == CRASH)
+    checks = [
+        (same_res >= same_base, f"same plan as OpenTofu: {same_res} (baseline {same_base})"),
+        (not lost, f"matched on the baseline and no longer: {len(lost)} {lost}"),
+        (not crashes, f"crash, panic or hang: {len(crashes)} {crashes}"),
+    ]
+    for ok, text in checks:
+        print(("ok   " if ok else "FAIL ") + text)
+    for c in sorted(c for c in names if base[c] != res[c]):
+        print(f"  {c}: {base[c]} -> {res[c]}")
     return 0 if all(ok for ok, _ in checks) else 1
 
 def summarize(cases_path, raw_path, out_path):
@@ -273,13 +305,13 @@ def selftest():
     good = dict(b)
     for i, c in enumerate(names):
         good[c] = SAME if i < 15 or 23 <= i < 83 else DIFF if i < 21 else good[c]  # 21 plan, 15+60 same
-    def run(res, base=None):
+    def run(res, base=None, fn=gate):
         out = os.path.join(tmp, "out.txt")
         bp = write("base.csv", [{"case": c, "bucket": v} for c, v in (base or b).items()], ["case", "bucket"])
         rp = write("res.csv", [{"case": c, "bucket": v} for c, v in res.items()], ["case", "bucket"])
         old, sys.stdout = sys.stdout, open(out, "w")
         try:
-            return gate(cases, bp, rp)
+            return fn(cases, bp, rp)
         finally:
             sys.stdout.close(); sys.stdout = old
     assert run(good) == 0, "a release that meets every threshold passes"
@@ -293,6 +325,18 @@ def selftest():
     assert run({**good, **{c: DIFF for c in names[9:15]}}) == 1, "a same-plan gain below 10 fails"
     flaky = {**b, **{c: FAILED for c in names[23:27]}}  # 56 same plans
     assert run({**good, **{c: SAME for c in names[15:21]}}, flaky) == 1, "a flaky baseline cannot be gated"
+    # A plan-text-only divergence (plan JSON the same, human plan not) is not a same plan, and a
+    # baseline match that diverges so fails both the gate and the weekly check.
+    text_only = bucket(raw("c30", "0/0", text="DIFF (1 lines)"))
+    assert text_only == DIFF, text_only
+    assert run({**good, "c30": text_only}) == 1, "a plan-text-only divergence fails the gate"
+    assert run(good, fn=check) == 0, "the weekly check passes on a run as good as its baseline"
+    assert run(b, good, fn=check) == 1, "fewer same plans than the baseline fail the weekly check"
+    assert run({**good, "c30": text_only}, good, fn=check) == 1, \
+        "a plan-text-only divergence fails the weekly check"
+    assert run({**good, "c90": CRASH}, fn=check) == 1, "a crash fails the weekly check"
+    assert run(good, {c: v for c, v in good.items() if c != "c99"}, fn=check) == 1, \
+        "a case without a baseline row fails the weekly check"
     d = os.path.join(tmp, "ex"); os.mkdir(d)
     open(os.path.join(d, "variables.tf"), "w").write(
         'variable "name" {}\nvariable "n" {\n  type = number\n}\n'
@@ -310,6 +354,8 @@ def selftest():
 cmd = sys.argv[1]
 if cmd == "gate":
     sys.exit(gate(*sys.argv[2:5]))
+elif cmd == "check":
+    sys.exit(check(*sys.argv[2:5]))
 elif cmd == "summarize":
     summarize(*sys.argv[2:5])
 elif cmd == "placeholders":
@@ -325,6 +371,9 @@ case "${1:-}" in
   gate)
     [ $# = 3 ] || { echo "usage: $0 gate BASELINE_RESULTS RESULTS" >&2; exit 2; }
     corpus_py gate "$CASES_FILE" "$2" "$3"; exit $? ;;
+  check)
+    [ $# = 2 ] || [ $# = 3 ] || { echo "usage: $0 check RESULTS [BASELINE]" >&2; exit 2; }
+    corpus_py check "$CASES_FILE" "${3:-$REPO/tests/e2e/corpus-baseline.csv}" "$2"; exit $? ;;
   selftest)
     corpus_py selftest; exit $? ;;
 esac
@@ -346,7 +395,8 @@ same() {
 }
 if command -v timeout > /dev/null; then TMO=(timeout "${CORPUS_TIMEOUT:-1200}")
 else TMO=(perl -e 'alarm shift; exec @ARGV or exit 127' "${CORPUS_TIMEOUT:-1200}"); fi
-src_dir() { echo "$SRC/$(echo "$1" | tr / _)@$2"; }
+# A `local` case is a fixture of tests/e2e/corpus-local/ (its example column), no download.
+src_dir() { if [ "$1" = local ]; then echo "$REPO/tests/e2e/corpus-local"; else echo "$SRC/$(echo "$1" | tr / _)@$2"; fi; }
 clone_tree() { cp -cR "$1" "$2" 2> /dev/null || { rm -rf "$2"; cp -R "$1" "$2"; }; }
 
 case_dirs() {
@@ -448,7 +498,7 @@ mkdir -p "$CACHE" "$TOFU_PLUGINS" "$SRC"
 # whose module is owner/repo pins a GitHub commit directly.
 for mv in $(for c in $CASES; do grep "^$c," "$CASES_FILE" | cut -d, -f2,3; done | sort -u); do
   module=${mv%,*}; version=${mv#*,}; d=$(src_dir "$module" "$version")
-  [ -f "$d/.corpus-fetched" ] && continue
+  [ "$module" = local ] || [ -f "$d/.corpus-fetched" ] && continue
   if [ "$(echo "$module" | tr -cd / | wc -c)" -eq 2 ]; then
     get=$(curl -fsS "https://registry.opentofu.org/v1/modules/$module/$version/download" |
       jq -r '.location // empty' | sed -n 's/^git::\(.*\)/\1/p')

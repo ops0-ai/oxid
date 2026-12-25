@@ -29,3 +29,23 @@ pub fn test_fault(kind: &str, target: &str) -> bool {
     let _ = (kind, target);
     false
 }
+
+/// Debug builds only: `OXID_TEST_FAULT=kill-at:<operation>:<step>` ends this process here at
+/// once, as `kill -9` would (tests/crash_points_test.rs). `operation` is the run's operation (or
+/// the key change, the migration); `step` names the commit boundary just passed.
+pub fn kill_at(operation: &str, step: &str) {
+    #[cfg(debug_assertions)]
+    if test_fault("kill-at", &format!("{operation}:{step}")) {
+        eprintln!("killed at {operation}:{step} (OXID_TEST_FAULT)");
+        #[cfg(unix)]
+        loop {
+            // SAFETY: signals this process. Another thread may take the signal: wait for it.
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        // No destructor runs and nothing is flushed, as with TerminateProcess.
+        #[cfg(not(unix))]
+        std::process::abort();
+    }
+    let _ = (operation, step);
+}

@@ -4,8 +4,6 @@
 //! scoped data source is hashicorp/local's `local_file` (downloaded on first use). Compared with
 //! `tofu plan` and `tofu apply` 1.11.5 on the same configurations.
 
-#![cfg(unix)]
-
 #[path = "support/plan_modes.rs"]
 mod support;
 

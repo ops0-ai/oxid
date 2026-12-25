@@ -143,6 +143,11 @@ jobs:
         timeout-minutes: 60
         run: cargo test --locked --all-features --no-fail-fast
 
+      - name: Check the corpus gate logic
+        # tests/e2e/corpus.sh's bucketing, gate and weekly check on made-up rows (no network);
+        # the full corpus runs weekly in corpus.yml.
+        run: tests/e2e/corpus.sh selftest
+
       - name: Compare modules with OpenTofu
         # The provider-free cases of tests/e2e/modules_compat.sh (modules from the registries,
         # no cloud); the AWS and Google cases download about 1.5 GB of providers and run by hand.
@@ -223,6 +228,7 @@ jobs:
           cargo test --locked --all-features --no-fail-fast
           --test enforced_writes_test --test state_backend_test --test adoption_gaps_test
           --test pg_pool_env_test --test state_encryption_test --test safe_concurrency_test
+          --test crash_points_test --test fault_points_test
 
   macos:
     name: macOS
@@ -330,7 +336,7 @@ jobs:
           cargo test --locked --all-features --no-fail-fast
           --test state_test --test state_backend_test --test state_locking_test
           --test safe_concurrency_test --test safety_test --test enforced_writes_test
-          --test migration_safety_test --test state_encryption_test
+          --test migration_safety_test --test state_encryption_test --test crash_points_test
 
   windows:
     name: Windows (clippy and tests)
@@ -565,6 +571,10 @@ jobs:
 
       - name: Build release binary
         run: cargo build --locked --release
+
+      - name: Fault hooks are compiled out
+        # OXID_TEST_FAULT (kill-at and the others) is read by debug builds only.
+        run: cargo test --locked --release --test fault_points_test fault_hooks_are_debug_only
 
   # Advisories, licenses, crate sources and bans (deny.toml). Fails on a new advisory, on an
   # ignore that no longer matches (advisory-not-detected), and on an ignore without a reason.
