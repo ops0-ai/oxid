@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::backend::StateBackend;
 use super::crypto::{self, KeyCache, KeyRow, Reseal, ResealReport};
-use super::error::{CommitUnknown, StateError};
+use super::error::{CommitUnknown, Refused, StateError};
 use super::keys;
 use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
@@ -51,7 +51,21 @@ impl SqliteBackend {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open state database at {}", db_path))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        // Switching to WAL does not wait on the busy handler: another process opening the
+        // database at the same moment (two first inits) makes it fail at once, so it is retried
+        // for as long as rusqlite's busy timeout.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;") {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                done => break done?,
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             keys: KeyCache::default(),
@@ -208,12 +222,18 @@ impl StateBackend for SqliteBackend {
         let now = Self::now();
         let name = name.to_string();
         self.call(move |conn| {
+            // Another first `init` created it meanwhile: that one is the workspace (as
+            // PostgreSQL's).
             conn.execute(
                 "INSERT INTO workspaces (id, name, created_at, updated_at, lineage, serial)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(name) DO NOTHING",
                 params![id, name, now, now, uuid::Uuid::new_v4().to_string()],
             )?;
-            Ok(id)
+            Ok(conn.query_row(
+                "SELECT id FROM workspaces WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )?)
         })
         .await
     }
@@ -1012,6 +1032,9 @@ impl StateBackend for SqliteBackend {
                     )
                     .optional()?;
                 insert_history(&tx, workspace_id, &m.to, "move", None, run_id.as_deref())?;
+                for address in [&m.from, &m.to] {
+                    end_crashed_ops(&tx, workspace_id, address, run_id.as_deref())?;
+                }
                 versions.push(version);
             }
             bump_serial(&tx, workspace_id)?;
@@ -1540,10 +1563,11 @@ impl StateBackend for SqliteBackend {
             error_message.map(str::to_string),
         );
         self.call(move |conn| {
-            conn.execute(
+            // A running run only, as PostgreSQL: a crashed or finished run stays as recorded.
+            let n = conn.execute(
                 "UPDATE runs SET completed_at = ?2, status = ?3, resources_succeeded = ?4, resources_failed = ?5,
                     error_code = ?6, error_message = ?7
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND status = 'running'",
                 params![
                     run_id,
                     now,
@@ -1554,6 +1578,12 @@ impl StateBackend for SqliteBackend {
                     error_message
                 ],
             )?;
+            if n == 0 {
+                return Err(Refused::error(
+                    "state_write_failed",
+                    format!("run {run_id} is not a running run"),
+                ));
+            }
             Ok(())
         })
         .await
@@ -1970,7 +2000,7 @@ impl StateBackend for SqliteBackend {
                 &address,
                 "import",
                 attrs.as_deref(),
-                None,
+                run_id.as_deref(),
             )?;
         }
         for (name, output) in &state.outputs {
@@ -2136,6 +2166,7 @@ impl StateBackend for SqliteBackend {
                     crypto::seal_history(k, &address, Some(&instance.history(&marks)?), &extra)?;
                 insert_history(&tx, workspace_id, &address, act, attrs.as_deref(), run_id)?;
             }
+            end_crashed_ops(&tx, workspace_id, &address, run_id)?;
             seen.insert(address);
         }
         for (name, output) in &state.outputs {
@@ -2191,6 +2222,7 @@ impl StateBackend for SqliteBackend {
                 params![workspace_id, address],
             )?;
             insert_history(&tx, workspace_id, address, "delete", None, run_id)?;
+            end_crashed_ops(&tx, workspace_id, address, run_id)?;
             removed += 1;
         }
         bump_serial(&tx, workspace_id)?;
@@ -3210,15 +3242,7 @@ fn write_change(tx: &Connection, c: &ChangeCommit<'_>) -> Result<Option<i64>> {
         }
         JournalClear::Nothing => {}
     }
-    // The address is committed under this run's lock: the updates and deletes runs that
-    // crashed (and are known to be gone) left there are reconciled.
-    tx.execute(
-        "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2
-           AND action IN ('update', 'delete') AND run_id IS NOT ?3
-           AND EXISTS (SELECT 1 FROM runs x WHERE x.id = pending_ops.run_id
-                       AND x.status = 'crashed' AND x.error_code IS NOT 'lease_expired')",
-        params![c.workspace_id, c.address, c.run_id],
-    )?;
+    end_crashed_ops(tx, c.workspace_id, c.address, c.run_id)?;
     if let Some(op) = c.journal {
         insert_pending_op(tx, op)?;
     }
@@ -3266,6 +3290,25 @@ fn check_workspace_fence(tx: &Connection, workspace_id: &str, holder: &str) -> R
         }
         .into());
     }
+    Ok(())
+}
+
+/// The address is written under this run's lock: the updates and deletes runs that crashed
+/// (and are known to be gone) left there are reconciled (#118; a commit's, a sync's and a
+/// move's, as PostgreSQL's).
+fn end_crashed_ops(
+    tx: &Connection,
+    workspace_id: &str,
+    address: &str,
+    run_id: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2
+           AND action IN ('update', 'delete') AND run_id IS NOT ?3
+           AND EXISTS (SELECT 1 FROM runs x WHERE x.id = pending_ops.run_id
+                       AND x.status = 'crashed' AND x.error_code IS NOT 'lease_expired')",
+        params![workspace_id, address, run_id],
+    )?;
     Ok(())
 }
 
