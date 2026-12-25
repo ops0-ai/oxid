@@ -42,7 +42,8 @@ fn stub_env(env: &[(&str, String)]) -> (Output, String) {
         &rc,
         format!(
             "provider_installation {{\n  dev_overrides {{\n    \"example.com/acme/stub\" = \"{}\"\n  }}\n}}\n",
-            dev.display()
+            // Forward slashes: a Windows path's backslashes are escapes in an HCL string.
+            dev.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();

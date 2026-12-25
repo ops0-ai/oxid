@@ -210,6 +210,7 @@ fn var() -> String {
 }
 
 /// Where OpenTofu allows one: `count`, `ephemeralasnull`, a `local-exec`; nothing stored.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn allowed(db: &Db) {
     let dir = project(
         db,
@@ -249,6 +250,8 @@ output "plain" {{ value = "p" }}
     assert!(replan.contains("No changes."), "{replan}");
     clean("the state", &db.dump(d));
 }
+// Unix only for now: its `cmd /C` local-exec port fails on Windows CI (tests/WINDOWS.md).
+#[cfg(unix)]
 both!(
     allowed,
     test_ephemeral_allowed_sinks_sqlite,

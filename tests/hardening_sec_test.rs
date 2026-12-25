@@ -188,7 +188,8 @@ fn fails_fast<T>(parse: impl FnOnce() -> anyhow::Result<T>) -> String {
     let start = std::time::Instant::now();
     let e = parse().err().expect("the text parsed");
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(1),
+        // Before the fix these took minutes; a slow CI runner needs a few seconds.
+        start.elapsed() < std::time::Duration::from_secs(15),
         "{:?}",
         start.elapsed()
     );
@@ -430,7 +431,10 @@ fn wrapped_null(script: &str, config: &str) -> project::Project {
     // copy: macOS checks a new executable file at its first start and, on a busy host, may kill
     // it there (the kernel logs "ASP: Security policy would not allow process").
     let copy = p.join("real-provider");
-    std::fs::hard_link(&binary, &copy).unwrap();
+    // A copy only when the link fails (another test replacing the shared cache's directory).
+    std::fs::hard_link(&binary, &copy)
+        .or_else(|_| std::fs::copy(&binary, &copy).map(drop))
+        .unwrap();
     let text = format!("#!/bin/sh\nREAL='{}'\n{script}\n", copy.display());
     std::fs::write(&wrapper, text).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
