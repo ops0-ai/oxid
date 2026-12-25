@@ -84,18 +84,24 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
     let mut reader = tokio::io::BufReader::new(stdout);
     let mut handshake_line = Vec::new();
 
-    // As go-plugin's default start timeout.
-    let read_result = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        read_line_capped(&mut reader, &mut handshake_line),
-    )
+    // As go-plugin's default start timeout. The provider's exit ends the wait too: a process it
+    // started may still hold stdout open, so no end of file would come.
+    let read_result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            read = read_line_capped(&mut reader, &mut handshake_line) => Ok(read),
+            status = child.wait() => Err(status),
+        }
+    })
     .await;
 
     match read_result {
-        Ok(Ok(0)) => bail!("Provider exited before handshake"),
-        Ok(Err(e)) => bail!("Failed to read provider handshake: {}", e),
+        Ok(Ok(Ok(0))) => bail!("Provider exited before handshake"),
+        Ok(Ok(Err(e))) => bail!("Failed to read provider handshake: {}", e),
+        Ok(Err(Ok(status))) => bail!("Provider exited before handshake ({status})"),
+        Ok(Err(Err(e))) => bail!("Failed to wait for the provider: {e}"),
         Err(_) => bail!("Provider handshake timed out after 60 seconds"),
-        Ok(Ok(_)) => {}
+        Ok(Ok(Ok(_))) => {}
     }
 
     let handshake = parse_handshake(String::from_utf8_lossy(&handshake_line).trim())?;

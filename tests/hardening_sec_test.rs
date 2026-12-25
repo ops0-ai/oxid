@@ -182,6 +182,37 @@ fn yamldecode_bounds_alias_expansion() {
     assert_eq!(v, expanded);
 }
 
+/// Brackets nested deep inside operators are refused quickly: hcl-edit parses an operand that
+/// fails twice, so each level doubled the time (the fuzzed `encryption` block took minutes).
+/// Nesting without operators, and a little within them, still parses.
+#[test]
+fn operand_nesting_is_bounded() {
+    let fuzzed = include_bytes!("../fuzz/corpus/small_configs/5782b46a7ac5ad23");
+    let fuzzed = std::str::from_utf8(&fuzzed[1..]).unwrap();
+    let start = std::time::Instant::now();
+    assert!(oxid::state::tofu_encryption::parse(fuzzed).is_err());
+    let path = Path::new("main.tf");
+    let deep = format!("a = {}", "c % c % {".repeat(40));
+    let e = oxid::hcl::parser::parse_hcl(&deep, path).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("16 levels deep inside operators"),
+        "{e:#}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    let objects = format!(
+        "locals {{\n  a = {}1{}\n}}\n",
+        "{ b = ".repeat(40),
+        " }".repeat(40)
+    );
+    oxid::hcl::parser::parse_hcl(&objects, path).unwrap();
+    let operands = format!(
+        "locals {{\n  a = {}1{}\n  s = \"${{1 + (2)}} %{{ if true }}x%{{ endif }}\"\n}}\n",
+        "1 + (".repeat(16),
+        ")".repeat(16)
+    );
+    oxid::hcl::parser::parse_hcl(&operands, path).unwrap();
+}
+
 /// `n` locals, each reading the one before, and a resource and an output reading the last.
 fn chained_locals(n: usize) -> String {
     let mut tf = String::from("locals {\n  l0 = \"x\"\n");
@@ -321,10 +352,11 @@ fn wrapped_null(script: &str, config: &str) -> project::Project {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let wrapper = dir.join("terraform-provider-null_v3.2.4_x5");
-    // A copy: the shared cache's file may be rewritten while this one runs.
+    // A hard link: the shared cache's directory may be replaced while this one runs. Not a
+    // copy: macOS checks a new executable file at its first start and, on a busy host, may kill
+    // it there (the kernel logs "ASP: Security policy would not allow process").
     let copy = p.join("real-provider");
-    std::fs::copy(&binary, &copy).unwrap();
-    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::hard_link(&binary, &copy).unwrap();
     let text = format!("#!/bin/sh\nREAL='{}'\n{script}\n", copy.display());
     std::fs::write(&wrapper, text).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -359,6 +391,29 @@ exec "$REAL" "$@""#;
     let t = project::text(&o);
     assert!(o.status.success(), "{t}");
     assert!(t.contains("1 added"), "{t}");
+}
+
+/// A provider that exits before its handshake fails the run at once, even when a process it
+/// started still holds its stdout open (before, oxid waited for the 60 s handshake timeout).
+#[cfg(unix)]
+#[test]
+fn a_provider_exiting_before_its_handshake_fails_at_once() {
+    let p = wrapped_null(
+        "( sleep 20 ) &\nexit 3",
+        "resource \"null_resource\" \"a\" {}\n",
+    );
+    let started = std::time::Instant::now();
+    let o = p.run(&["plan"], &[]);
+    let t = project::text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(
+        t.contains("Provider exited before handshake (exit status: 3)"),
+        "{t}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "{t}"
+    );
 }
 
 /// #97: what a provider logs at DEBUG (a request body holding a sensitive variable's value)
