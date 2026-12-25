@@ -332,6 +332,7 @@ fn wrapped_null(script: &str, config: &str) -> project::Project {
     p
 }
 
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests use it
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -480,6 +481,7 @@ async fn stderr_drain_never_stops_early() {
 }
 
 /// Backend and key-provider credentials (#100), each set to a value no other variable holds.
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests use it
 const STRIPPED: [&str; 7] = [
     "PG_CONN_STR",
     "TF_HTTP_PASSWORD",
@@ -492,6 +494,7 @@ const STRIPPED: [&str; 7] = [
 
 /// An `openbao` key provider that encrypts nothing (no `state` target): its BAO_TOKEN is still
 /// a key provider's secret.
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests use it
 const OPENBAO_KEY: &str = r#"
 terraform {
   encryption {
@@ -532,6 +535,7 @@ fn local_exec_gets_no_backend_or_key_credentials() {
 }
 
 /// A `terraform_remote_state` of the azurerm backend with no credentials but the Azure CLI.
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests use it
 const AZURERM_STATE: &str = r#"
 data "terraform_remote_state" "r" {
   backend = "azurerm"
