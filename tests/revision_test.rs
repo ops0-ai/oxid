@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use oxid::revision::{detect, guard, is_object_id, resolve, Checker, Item, Kind, Verdict};
+use oxid::revision::{
+    classify, detect, guard, is_object_id, resolve, Check, Checker, Item, Kind, Verdict,
+};
 use oxid::state::models::{Revision, RunWriter};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -1170,10 +1172,16 @@ async fn test_guard_on_an_update_in_promisor_shallow_and_partial_clones() {
         shallow.path(),
         &["clone", "-q", "--depth", "1", &url, dest.to_str().unwrap()],
     );
-    let current = detect(&dest, &[], &[], false).await;
+    let mut current = detect(&dest, &[], &[], false).await;
     assert_eq!(
         guard_update(&current, &wr, written).await,
         (vec![], vec!["shallow"])
+    );
+    // `OXID_STALE_GUARD=strict` (#59): refused.
+    current.strict = true;
+    assert_eq!(
+        guard_update(&current, &wr, written).await,
+        (vec!["shallow"], vec![])
     );
 }
 
@@ -1206,4 +1214,249 @@ async fn test_a_non_utf8_configuration_file_hashes_as_0_11_0() {
         c.contains_hashed(absent, tree, Some(written), hash).await,
         Verdict::Stale("not_contained")
     );
+}
+
+/// #127: the writer's run deleted (run retention): only commits made after the row's last
+/// write count as containing its writer, never a weaker check than with the run. A parallel
+/// commit made before the run has the writer's tree: with the run's start unknown it matched
+/// (0.11.1 let the update through); now refused, and the row is named as having no run.
+#[tokio::test]
+async fn test_a_deleted_writer_run_does_not_weaken_the_guard() {
+    let d = repo();
+    let p = d.path();
+    let t = t0();
+    git_at(p, t, &["commit", "-q", "--amend", "--no-edit"]);
+    git(p, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(p.join("a.tf"), "resource \"terraform_data\" \"a\" {}\n").unwrap();
+    commit_at(p, t + 1, "side a");
+    git(p, &["checkout", "-q", "-b", "feat", "main"]);
+    std::fs::write(p.join("a.tf"), "resource \"terraform_data\" \"a\" {}\n").unwrap();
+    std::fs::write(
+        p.join("gone.tf"),
+        "resource \"terraform_data\" \"gone\" {}\n",
+    )
+    .unwrap();
+    commit_at(p, t + 5, "a and gone");
+    git(p, &["rm", "-q", "gone.tf"]);
+    let w = commit_at(p, t + 10, "remove gone");
+    let wr = writer_at(p, &w, "main").await;
+    let written = t + 20;
+    // C: main merges side, then feat's first commit (gone) only.
+    git_at(p, t + 30, &["merge", "-q", "--no-ff", "-m", "side", "side"]);
+    git_at(
+        p,
+        t + 40,
+        &["merge", "-q", "--no-ff", "-m", "feat~1", "feat~1"],
+    );
+    let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap().to_rfc3339();
+    let current = detect(p, &[], &[], false).await;
+    let item = |run: Option<RunWriter>| Item {
+        address: "terraform_data.x".into(),
+        action: "update",
+        kind: Kind::Update,
+        writer: Revision {
+            run_id: Some("deleted-run".into()),
+            ..wr.clone()
+        },
+        run,
+        last_write: Some(at(written)),
+    };
+    let reasons =
+        |o: &oxid::revision::Outcome| o.refused.iter().map(|f| f.reason).collect::<Vec<_>>();
+    // With the run: refused.
+    let run = RunWriter {
+        started_at: at(written),
+        ..RunWriter::default()
+    };
+    let out = guard(&current, vec![item(Some(run))]).await;
+    assert_eq!(reasons(&out), ["not_contained"]);
+    assert!(out.runs_gone.is_empty());
+    // Without it: refused too, and named.
+    let out = guard(&current, vec![item(None)]).await;
+    assert_eq!(reasons(&out), ["not_contained"]);
+    assert_eq!(out.runs_gone, ["terraform_data.x"]);
+    // A re-create over a deleting run that is gone, with no last write: no match counts.
+    let recreate = Item {
+        action: "re-create",
+        kind: Kind::Removal,
+        last_write: None,
+        ..item(None)
+    };
+    let out = guard(&current, vec![recreate]).await;
+    assert_eq!(reasons(&out), ["not_contained"]);
+}
+
+/// #82: every planned action, with and without a stored row, and every reason the engine gives
+/// one, has its guard treatment. A new `ResourceAction` fails to compile here; a new
+/// `*_because_*` reason in the engine without a row in `REASONS` fails the test.
+#[test]
+fn test_classify_covers_every_action_and_reason() {
+    use oxid::executor::engine::ResourceAction as A;
+    // Compile-time: every variant is named.
+    fn every(a: &A) {
+        match a {
+            A::Create | A::Update | A::Delete | A::Replace | A::Read | A::NoOp | A::Forget => {}
+        }
+    }
+    let row = |w, k| Check::Row(w, k);
+    // (action, row stored, importing, rewrites the writer) -> treatment
+    let table: Vec<((A, bool, bool, bool), Check)> = vec![
+        ((A::Create, false, false, false), Check::Recreate),
+        ((A::Create, false, true, false), Check::Recreate),
+        ((A::Create, true, false, false), row("create", Kind::Update)),
+        ((A::Update, true, false, false), row("update", Kind::Update)),
+        (
+            (A::Update, false, false, false),
+            Check::Exempt("nothing is stored at the address"),
+        ),
+        ((A::NoOp, false, true, false), Check::Recreate),
+        (
+            (A::Replace, true, false, false),
+            row("replace", Kind::Removal),
+        ),
+        (
+            (A::Delete, true, false, false),
+            row("delete", Kind::Removal),
+        ),
+        (
+            (A::Delete, false, false, false),
+            Check::Exempt("nothing is stored at the address"),
+        ),
+        (
+            (A::Forget, true, false, false),
+            row("forget", Kind::Removal),
+        ),
+        ((A::Forget, true, false, true), row("forget", Kind::Removal)),
+        ((A::NoOp, true, false, true), row("update", Kind::Update)),
+        (
+            (A::NoOp, true, false, false),
+            Check::Exempt("nothing changes"),
+        ),
+        (
+            (A::Read, true, false, false),
+            Check::Exempt("a read writes no resource"),
+        ),
+        (
+            (A::Read, false, false, false),
+            Check::Exempt("nothing is stored at the address"),
+        ),
+    ];
+    for ((a, stored, importing, rewrites), want) in &table {
+        every(a);
+        assert_eq!(
+            classify(a, *stored, *importing, *rewrites),
+            *want,
+            "{a:?} {stored} {importing} {rewrites}"
+        );
+    }
+    // Each reason the engine can give, with the action it goes with: a removal or update is
+    // checked whatever the reason.
+    const REASONS: &[(&str, A)] = &[
+        ("delete_because_no_resource_config", A::Delete),
+        ("delete_because_no_module", A::Delete),
+        ("delete_because_enabled_false", A::Delete),
+        ("delete_because_count_index", A::Delete),
+        ("delete_because_each_key", A::Delete),
+        ("delete_because_wrong_repetition", A::Delete),
+        ("delete_because_no_move_target", A::Delete),
+        ("replace_because_tainted", A::Replace),
+        ("replace_because_cannot_update", A::Replace),
+        ("forgot_because_lifecycle_destroy_in_config", A::Forget),
+        ("forgot_because_lifecycle_destroy_in_state", A::Forget),
+        ("read_because_config_unknown", A::Read),
+        ("read_because_dependency_pending", A::Read),
+        ("read_because_check_nested", A::Read),
+    ];
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/executor/engine.rs"
+    ))
+    .unwrap();
+    let re = regex::Regex::new(r#""([a-z]+_because_[a-z_]+)""#).unwrap();
+    let mut found: Vec<&str> = re
+        .captures_iter(&source)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
+    found.sort();
+    found.dedup();
+    let mut listed: Vec<&str> = REASONS.iter().map(|(r, _)| *r).collect();
+    listed.sort();
+    assert_eq!(
+        found, listed,
+        "a reason without a row in REASONS (or a row for a reason gone)"
+    );
+    for (reason, a) in REASONS {
+        let want = match a {
+            A::Delete => row("delete", Kind::Removal),
+            A::Replace => row("replace", Kind::Removal),
+            A::Forget => row("forget", Kind::Removal),
+            _ => Check::Exempt("a read writes no resource"),
+        };
+        assert_eq!(classify(a, true, false, false), want, "{reason}");
+    }
+}
+
+/// #58: a `.git` that git cannot open (here a worktree file pointing nowhere; in CI, often
+/// `dubious ownership`) is not "no repository": git's error is kept for the warning.
+#[tokio::test]
+async fn test_git_failure_inside_a_repository_is_reported() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    std::fs::write(p.join("main.tf"), "resource \"terraform_data\" \"a\" {}\n").unwrap();
+    let plain = detect(p, &[], &[], false).await;
+    assert!(plain.git_error.is_none() && plain.revision.commit.is_none());
+    std::fs::write(p.join(".git"), "gitdir: /nonexistent/oxid-test\n").unwrap();
+    let broken = detect(p, &[], &[], false).await;
+    assert!(broken.revision.commit.is_none());
+    let e = broken.git_error.expect("git's error");
+    assert!(e.contains("not a git repository"), "{e}");
+}
+
+/// #60: `git status` does not show edits to files marked skip-worktree or assume-unchanged;
+/// they are dirty all the same.
+#[tokio::test]
+async fn test_skip_worktree_and_assume_unchanged_edits_are_dirty() {
+    let d = repo();
+    let p = d.path();
+    assert_eq!(dirty(p).await, Some(false));
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        git(p, &["update-index", flag, "main.tf"]);
+        assert_eq!(dirty(p).await, Some(false), "{flag}, unchanged");
+        std::fs::write(p.join("main.tf"), "resource \"terraform_data\" \"b\" {}\n").unwrap();
+        assert_eq!(dirty(p).await, Some(true), "{flag}, edited");
+        git(
+            p,
+            &["update-index", &flag.replace("--", "--no-"), "main.tf"],
+        );
+        git(p, &["checkout", "-q", "--", "main.tf"]);
+    }
+}
+
+/// #60: a checkout between loading the configuration and detecting its revision is seen: the
+/// revision would describe other files than those loaded.
+#[tokio::test]
+async fn test_a_checkout_between_load_and_detection_is_seen() {
+    let d = repo();
+    let p = d.path();
+    let first = git(p, &["rev-parse", "HEAD"]);
+    std::fs::write(p.join("main.tf"), "resource \"terraform_data\" \"b\" {}\n").unwrap();
+    git(p, &["commit", "-q", "-am", "b"]);
+    oxid::config::loader::load_workspace(p).unwrap();
+    assert!(detect(p, &[], &[], false)
+        .await
+        .changed_since_load
+        .is_empty());
+    oxid::config::loader::load_workspace(p).unwrap();
+    git(p, &["checkout", "-q", &first]);
+    let current = detect(p, &[], &[], false).await;
+    assert_eq!(current.revision.commit.as_deref(), Some(first.as_str()));
+    assert_eq!(
+        current.changed_since_load,
+        [p.canonicalize().unwrap().join("main.tf")]
+    );
+    // A file added since the load is seen too.
+    oxid::config::loader::load_workspace(p).unwrap();
+    std::fs::write(p.join("new.tf"), "").unwrap();
+    let current = detect(p, &[], &[], false).await;
+    assert_eq!(current.changed_since_load, [p.canonicalize().unwrap()]);
 }

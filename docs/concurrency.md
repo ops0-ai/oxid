@@ -46,8 +46,9 @@ At plan, and again at apply under the resource locks, oxid refuses (`stale_confi
 - **update** a resource whose last writer's commit this configuration does not contain;
 - **replace or delete** such a resource;
 - **re-create** a resource that a newer configuration deleted;
-- forget a resource with `lifecycle { destroy = false }` whose block is gone (it counts as a
-  delete), or move one with a `moved` block (it counts as an update).
+- forget a resource (a `removed` block, or `lifecycle { destroy = false }` in the configuration
+  or only in state: it counts as a delete), or move one with a `moved` block (it counts as an
+  update).
 
 "Contains" means the writer's commit is this commit, its parent, or an ancestor of it. A commit
 in this history made after the writer's run with exactly the writer's tree counts too, or (with
@@ -91,6 +92,14 @@ apply.
 
 Not checked: `destroy`, `plan -refresh-only` and `apply -refresh-only`, `state rm` and
 `state mv`.
+
+A saved plan (`plan -out`) records the revision it was planned from. Apply checks with that
+revision only when the plan file is encrypted with the workspace's key (see
+[encryption at rest](encryption.md)); a plain plan file's own hash can be recomputed by whoever
+edits it, so apply checks the checkout's own revision instead, whose configuration must be the
+plan's. The configuration is also checked to be what oxid loaded: a checkout between loading it
+and reading its commit fails the command, and a file marked `skip-worktree` or
+`assume-unchanged` with local edits counts as uncommitted.
 
 ## The refusal
 
@@ -197,8 +206,9 @@ above.
 | Case | Update | Replace, delete, re-create |
 |---|---|---|
 | The resource has no recorded commit (written before 0.11, imported from Terraform state, or from outside a git repository) | allowed, with a warning | allowed, with a warning |
-| The writer's commit is missing here (a shallow or partial clone, or more than 2000 commits back) | allowed with a warning; the row keeps its writer and records the run that changed it. Refused (`newer_writer`) when this commit is not newer than the row's last change (an old job re-run) | **refused**: fetch the full history |
+| The writer's commit is missing from a shallow clone (or, with it here, more than 2000 commits back, or in a partial clone) | allowed with a warning; the row keeps its writer and records the run that changed it. Refused (`newer_writer`) when this commit is not newer than the row's last change (an old job re-run), and with `OXID_STALE_GUARD=strict` | **refused**: fetch the full history |
 | This configuration is not in a git repository (a tarball in CI), or git fails | **refused** | **refused** |
+| The run that last wrote the resource was deleted from `runs` | checked, with a warning: only commits made after the row's last write count as containing its writer, and whether a later shallow update changed it cannot be checked | as for an update; a re-create whose deleting run is gone is not checked |
 | The writer applied uncommitted changes from another checkout | **refused** | **refused** |
 
 A row changed by such a shallow update also needs, from every later configuration, the commit of
@@ -211,6 +221,17 @@ A writer with uncommitted changes is trusted only by its own checkout. Once that
 Outside a git repository, oxid records no commit and refuses nothing, unless a resource was last
 written from a git checkout: then a copy without `.git` cannot change it (it can still create new
 resources).
+
+When the configuration is inside a repository (a `.git` at or above it) but git fails (git
+missing, a timeout, or `dubious ownership` in a CI container whose checkout another user owns),
+every plan and apply warns and names git's error: the run records no commit, so the guard
+cannot check it. Fix git (for dubious ownership, `git config --global --add safe.directory
+<path>`, or run as the checkout's owner).
+
+`OXID_STALE_GUARD=strict` refuses an update over a writer the history here cannot check (a
+shallow or partial clone, or a writer more than 2000 commits back), instead of warning (any
+other value is an error). It is off by default, since CI
+checkouts are shallow unless told otherwise.
 
 ## Pinned workspaces
 

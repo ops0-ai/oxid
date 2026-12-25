@@ -17,6 +17,7 @@ pub fn load_config(path: &str) -> Result<YamlConfig> {
     if p.is_file() {
         let content = fs::read_to_string(p)
             .with_context(|| format!("Failed to read config file: {}", path))?;
+        crate::revision::note_read(p, content.as_bytes());
         return parse_config(&content);
     }
 
@@ -43,6 +44,7 @@ pub fn load_config(path: &str) -> Result<YamlConfig> {
 /// Load and merge all yaml files from a directory.
 fn load_from_directory(dir: &Path) -> Result<YamlConfig> {
     let yamls = find_yaml_files(dir)?;
+    crate::revision::note_dir(dir, true);
     if yamls.is_empty() {
         bail!(
             "No configuration files in {}: create a configuration file (.tf, .tofu or \
@@ -91,6 +93,7 @@ fn merge_yaml_files(files: &[std::path::PathBuf]) -> Result<YamlConfig> {
     for file in files {
         let content = fs::read_to_string(file)
             .with_context(|| format!("Failed to read config file: {}", file.display()))?;
+        crate::revision::note_read(file, content.as_bytes());
         let config: YamlConfig = serde_yaml::from_str(&content)
             .with_context(|| format!("Failed to parse YAML in: {}", file.display()))?;
 

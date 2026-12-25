@@ -27,6 +27,7 @@ pub fn detect_mode(path: &Path) -> ConfigMode {
 /// - If .tf files exist → HCL mode (parse .tf files into WorkspaceConfig)
 /// - Otherwise → YAML mode (parse .yaml/.yml into WorkspaceConfig)
 pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
+    crate::revision::reset_loaded();
     let mut workspace = load_any(path)?;
     let dir = match path.is_file() {
         true => path.parent().unwrap_or(Path::new(".")),

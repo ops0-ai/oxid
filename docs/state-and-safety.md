@@ -24,7 +24,7 @@ One row per resource instead of one JSON file. Terraform and OpenTofu keep a wor
 
 | | Terraform / OpenTofu | Oxid |
 |---|---|---|
-| Stale plans | One lock covers the whole run, so other runs are refused (or wait, with `-lock-timeout`) while you review the plan. A saved plan is refused if the state changed since. | Other runs keep working while you review. At lock time, apply refuses if any resource it will change has a newer version than the plan saw, including after another run replaced it. A saved plan (`oxid apply tfplan`) is also refused if the configuration, a variable value, the lock file or the workspace changed since. |
+| Stale plans | One lock covers the whole run, so other runs are refused (or wait, with `-lock-timeout`) while you review the plan. A saved plan is refused if the state changed since. | Other runs keep working while you review. At lock time, apply refuses if any resource it will change has a newer version than the plan saw, including after another run replaced it. A saved plan (`oxid apply tfplan`) is also refused if the configuration, a variable value, the lock file or the workspace changed since, or if an `aws`, `google` or `azurerm` provider is configured for another account, project, subscription, tenant or region (or, with no account known, principal or profile) than when it was made. |
 | Crashed runs | A lock left by a crashed run blocks the whole workspace until it is released (force-unlock, or the database session ending for the pg backend). Objects created just before a crash may never reach state. | A dead run's locks are taken back by the next command on the same host, with a warning; elsewhere they expire after 10 minutes (a live run renews them). `oxid state unlock --run <id>` frees all of a run's locks, `oxid state unlock <address>` one. Every create, update and delete is journaled first, so after `kill -9` the next run lists what may exist but is not in state (or may have changed) and won't create it twice. A failed state write stops the run and saves what it could not write to `.oxid/errored-<run>.json` for `oxid state recover`. The first Ctrl-C starts nothing new and, as in Terraform, asks providers to stop the operations in progress, which usually cancels them; it saves what they report (an object a create left half-made is kept as `tainted`) and releases the locks. A second Ctrl-C exits at once. |
 | Asking questions | `terraform show` and `jq`. | `oxid query` runs read-only SQL: SELECT and WITH only, inside a read-only transaction on PostgreSQL, where it can also run as its own reader role. Sensitive values read `(sensitive value)`. |
 | Upgrades | State format versions inside the file. | Versioned, additive migrations. 0.4 databases upgrade in place; an older Oxid refuses a newer schema instead of damaging it. |
@@ -265,10 +265,14 @@ ORDER BY h.captured_at DESC;
 The run provenance columns and the user-agent tag described here are new in 0.9.0.
 
 Runs are kept forever. To keep less, delete old rows yourself; their history rows keep their
-`run_id` and lose the actor it led to:
+`run_id` and lose the actor it led to. Keep the runs that last wrote or deleted a resource: the
+[stale-config guard](concurrency.md) reads them (without them, it warns and checks less):
 
 ```sql
-DELETE FROM runs WHERE started_at < '2026-01-01';   -- run with your own database tools
+-- run with your own database tools
+DELETE FROM runs WHERE started_at < '2026-01-01'
+  AND id NOT IN (SELECT config_run_id FROM resources WHERE config_run_id IS NOT NULL)
+  AND id NOT IN (SELECT run_id FROM resource_history WHERE action = 'delete' AND run_id IS NOT NULL);
 ```
 
 (`oxid query` is read-only.) A deleted run takes its `run_resources` rows with it. Deleting a

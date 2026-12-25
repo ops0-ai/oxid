@@ -3584,8 +3584,10 @@ async fn note_managed_states(backend: &dyn StateBackend) {
     executor::builtin_provider::set_managed_states(managed);
 }
 
-/// This run's configuration revision (design 0008, 21.4), made current for the run.
-async fn detect_revision(cli: &Cli, workspace: &config::types::WorkspaceConfig) {
+/// This run's configuration revision (design 0008, 21.4), made current for the run. Warns
+/// when git fails inside a repository, and fails when the configuration changed since it was
+/// loaded (a checkout in between): the revision would not describe what is applied.
+async fn detect_revision(cli: &Cli, workspace: &config::types::WorkspaceConfig) -> Result<()> {
     let config = Path::new(&cli.config);
     let dir = match config.is_file() {
         true => config.parent().unwrap_or(Path::new(".")),
@@ -3610,7 +3612,42 @@ async fn detect_revision(cli: &Cli, workspace: &config::types::WorkspaceConfig) 
         })
         .collect();
     let yaml = matches!(loader::detect_mode(dir), loader::ConfigMode::Yaml);
-    revision::set_current(revision::detect(dir, &modules, &var_files, yaml).await);
+    let strict = match std::env::var("OXID_STALE_GUARD").ok().as_deref() {
+        None | Some("") => false,
+        Some("strict") => true,
+        Some(other) => bail!("OXID_STALE_GUARD={other:?}: the only value is `strict`."),
+    };
+    let mut current = revision::detect(dir, &modules, &var_files, yaml).await;
+    current.strict = strict;
+    if !current.changed_since_load.is_empty() {
+        let files: Vec<String> = (current.changed_since_load.iter())
+            .map(|p| p.display().to_string())
+            .collect();
+        bail!(
+            "The configuration changed while oxid read it (a git checkout or an edit at the same \
+             time?): {}. Nothing was planned or applied; run the command again.",
+            files.join(", ")
+        );
+    }
+    if let Some(e) = &current.git_error {
+        let detail = format!(
+            "{} is inside a git repository, but git failed: {e}\nThis run records no commit, so \
+             the stale-config guard cannot check it, and resources it writes record no commit \
+             for later runs to check. For \"dubious ownership\" (a checkout owned by another \
+             user, as in many CI containers), run `git config --global --add safe.directory \
+             <path>`.",
+            dir.display()
+        );
+        match output::json_ui::enabled() {
+            true => output::json_ui::warn_later("git failed in this repository", &detail),
+            false => eprintln!(
+                "\n{} git failed in this repository\n{detail}\n",
+                "Warning:".yellow().bold()
+            ),
+        }
+    }
+    revision::set_current(current);
+    Ok(())
 }
 
 /// Refuse with `pin_not_satisfied` unless this run's commit contains the workspace's pin
@@ -3760,7 +3797,7 @@ async fn stale_guard(
     quiet: bool,
 ) -> Result<()> {
     use executor::engine::ResourceAction as A;
-    use revision::Kind;
+    use revision::Check;
     let Some(current) = revision::current() else {
         return Ok(());
     };
@@ -3791,28 +3828,16 @@ async fn stale_guard(
             continue;
         }
         let row = rows.get(c.moved_from.as_deref().unwrap_or(&c.address));
-        let (action, kind, writer) = match (&c.action, row) {
-            (&A::Update, Some(r)) => ("update", Kind::Update, r.revision.clone()),
-            (&A::Replace, Some(r)) => ("replace", Kind::Removal, r.revision.clone()),
-            (&A::Delete, Some(r)) => ("delete", Kind::Removal, r.revision.clone()),
-            // A `moved` block or a changed `lifecycle { destroy }` rewrites the row's writer.
-            (&A::NoOp, Some(r)) if c.save_skip_destroy.is_some() || c.moved_from.is_some() => {
-                ("update", Kind::Update, r.revision.clone())
-            }
-            // Forgotten because its block is gone (stored `destroy = false`): a removal.
-            (&A::Forget, Some(r))
-                if c.action_reason.as_deref()
-                    == Some("forgot_because_lifecycle_destroy_in_state") =>
-            {
-                ("forget", Kind::Removal, r.revision.clone())
-            }
-            (_, None) if c.action == A::Create || c.importing.is_some() => {
-                match deleted.get(&c.address) {
-                    Some(w) => ("re-create", Kind::Removal, w.clone()),
-                    None => continue,
-                }
-            }
-            _ => continue,
+        // A `moved` block or a changed `lifecycle { destroy }` rewrites the row's writer.
+        let rewrites = c.save_skip_destroy.is_some() || c.moved_from.is_some();
+        let check = revision::classify(&c.action, row.is_some(), c.importing.is_some(), rewrites);
+        let (action, kind, writer) = match (check, row) {
+            (Check::Row(action, kind), Some(r)) => (action, kind, r.revision.clone()),
+            (Check::Recreate, _) => match deleted.get(&c.address) {
+                Some(w) => ("re-create", revision::Kind::Removal, w.clone()),
+                None => continue,
+            },
+            (Check::Row(..), None) | (Check::Exempt(_), _) => continue,
         };
         let run = writer
             .run_id
@@ -3871,14 +3896,33 @@ async fn stale_guard(
             revision::describe(&current, &outcome.warned),
         );
     }
-    if outcome.unrecorded > 0 && current.revision.commit.is_some() {
+    // Also without a commit when git failed inside a repository: the guard is not on there,
+    // and should not look on (outside a repository it is off, as documented).
+    let checking = current.revision.commit.is_some() || current.git_error.is_some();
+    if outcome.unrecorded > 0 && checking {
+        let this = match current.revision.commit {
+            Some(_) => "",
+            None => " This run records no commit either (git failed), so nothing it writes can be checked later.",
+        };
         warn(
             "Some changes cannot be checked for stale configuration",
             format!(
                 "{} of the resources this plan changes have no recorded configuration revision \
                  (written before oxid 0.11, imported from Terraform state, or from outside a git \
-                 repository).",
+                 repository).{this}",
                 outcome.unrecorded
+            ),
+        );
+    }
+    if !outcome.runs_gone.is_empty() {
+        warn(
+            "Some last writers' runs are no longer recorded",
+            format!(
+                "The runs that last wrote {} were deleted from the runs table, so whether a later \
+                 run changed them from another commit cannot be checked, and only commits made \
+                 after their last write count as containing their writer. Keep runs that last \
+                 wrote a resource (see docs/concurrency.md).",
+                outcome.runs_gone.join(", ")
             ),
         );
     }
@@ -4409,7 +4453,7 @@ async fn cmd_plan(
     reap_dead_runs(&*backend, &ws.id).await?;
     check_pending(cli, &*backend, &ws.id, None, true).await?;
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
-    detect_revision(cli, &workspace).await;
+    detect_revision(cli, &workspace).await?;
     note_managed_states(&*backend).await;
     // Destroy and refresh-only plans are not checked (design 0008, 21.7).
     let pinned = match destroy || opts.refresh_only {
@@ -4496,6 +4540,7 @@ async fn cmd_plan(
                 true => Vec::new(),
                 false => revision::overridden_writers(),
             },
+            cloud_identities: provenance::cloud_identities(),
             plan: &plan,
             sha256: String::new(),
         };
@@ -4680,6 +4725,11 @@ struct SavedPlan<P> {
     /// that same writer (not `-allow-stale`, which names no address).
     #[serde(default)]
     allow_stale_for: Vec<(String, Option<String>)>,
+    /// The providers' cloud identities when it was made (`provenance::cloud_identities`): an
+    /// apply whose providers are configured for another account, region, principal or profile
+    /// is refused.
+    #[serde(default)]
+    cloud_identities: Option<serde_json::Value>,
     plan: P,
     /// The file's SHA-256, from `read_plan_file`: not part of the body it covers.
     #[serde(skip)]
@@ -4958,6 +5008,9 @@ fn saved_plan_for(
     workspace: &config::types::WorkspaceConfig,
     origin: &mut Option<PlanOrigin>,
 ) -> Result<(executor::engine::PlanSummary, PlanOptions)> {
+    // Sealed with the workspace's key: authenticated, so what it says can be trusted. A plain
+    // file's own SHA-256 can be recomputed by whoever edits it.
+    let sealed = state::crypto::file_envelope(&data).is_some();
     let saved = read_plan_bytes(path, data, origin)?;
     revision::allow_stale_writers(saved.allow_stale_for.clone());
     // An agent may not apply a human's override (a plan file is whoever wrote it's word).
@@ -5023,8 +5076,14 @@ fn saved_plan_for(
         return Err(stale("the provider lock file (.terraform.lock.hcl)"));
     }
     check_ephemeral_given(&saved.ephemeral_variables, workspace, path)?;
-    // Applied with the revision it was planned from; this checkout's repository answers.
-    if let (Some(mut planned), Some(mut current)) = (saved.revision, revision::current()) {
+    // The providers must be configured for the same cloud identities at apply.
+    provenance::expect_cloud(saved.cloud_identities.clone());
+    // A sealed plan is applied with the revision it was planned from; this checkout's
+    // repository answers. A plain one could claim any commit (the pinned one, say): the
+    // checkout's own revision stands, and its configuration is the plan's (checked above).
+    if let (Some(mut planned), Some(mut current), true) =
+        (saved.revision, revision::current(), sealed)
+    {
         // The file is self-asserted: an id that is not one is unknown.
         let id = |v: Option<String>| v.filter(|s| revision::is_object_id(s));
         planned.commit = id(planned.commit);
@@ -5166,7 +5225,7 @@ async fn cmd_apply(
         return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
     }
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
-    detect_revision(cli, &workspace).await;
+    detect_revision(cli, &workspace).await?;
     note_managed_states(&*backend).await;
     if plan_file.is_none() && !opts.refresh_only {
         if let Err(e) = check_pin(&ws, true).await {
@@ -9573,7 +9632,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             if backend.get_resource(&ws.id, address).await?.is_some() {
                 bail!("{} is already in state", address);
             }
-            detect_revision(cli, &workspace).await;
+            detect_revision(cli, &workspace).await?;
 
             let pm = Arc::new(provider_manager(&cli.working_dir));
             let engine = ResourceEngine::new(Arc::clone(&pm), cli.parallelism);
