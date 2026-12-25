@@ -80,6 +80,9 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
     };
 
     let (tf_files, tf_json_files) = config_files(&all_entries);
+    if !path.is_file() {
+        crate::revision::note_dir(dir, false);
+    }
 
     if tf_files.is_empty() && tf_json_files.is_empty() {
         anyhow::bail!(
@@ -95,6 +98,7 @@ pub fn parse_module_dir(path: &Path) -> Result<WorkspaceConfig> {
     let mut override_files = Vec::new();
     for file in tf_files.iter().chain(&tf_json_files) {
         let content = std::fs::read_to_string(file)?;
+        crate::revision::note_read(file, content.as_bytes());
         let (body, lines) = match tf_json_files.contains(file) {
             true => (
                 json_parser::tf_json_body(&content, file)?,
@@ -339,6 +343,7 @@ fn tfvars_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
 fn parse_tfvars_file(path: &Path) -> Result<HashMap<String, Expression>> {
     let content =
         std::fs::read_to_string(path).context(format!("Failed to read {}", path.display()))?;
+    crate::revision::note_read(path, content.as_bytes());
     if path.extension().is_some_and(|e| e == "json") {
         let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&content)
             .context(format!("Failed to parse {}", path.display()))?;

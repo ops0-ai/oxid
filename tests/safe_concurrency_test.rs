@@ -1604,3 +1604,127 @@ both!(
     pin_advances_without_changes_sqlite,
     pin_advances_without_changes_postgres
 );
+
+/// #82: every forget of a stored row is a removal. A raises `count` on a resource with
+/// `lifecycle { destroy = false }` and creates `r[1]`; B, without A's commit, would forget it
+/// (reason `forgot_because_lifecycle_destroy_in_config`, unchecked in 0.11.1): refused, and the
+/// row stays.
+fn forget_by_count_refused(db: &Db) {
+    let w = World::new(db);
+    let block = |count: u32| {
+        format!(
+            "resource \"terraform_data\" \"r\" {{\n  count = {count}\n  input = \"x\"\n  lifecycle {{\n    destroy = false\n  }}\n}}\n"
+        )
+    };
+    let main = w.repo("main", &block(1));
+    ignore_state(&main);
+    commit(&main, "ignore");
+    ok(w.run(&main, &["init"]));
+    ok(w.apply(&main, &[]));
+    let a = checkout(&w, &main, "a", &[]);
+    let b = checkout(&w, &main, "b", &[]);
+    write(&a, &block(2));
+    commit(&a, "two");
+    ok(w.apply(&a, &[]));
+    let t = fails(w.apply(&b, &[]));
+    assert!(t.contains("terraform_data.r[1] (forget)"), "{t}");
+    assert_eq!(w.refused_code(&b), "stale_config");
+    assert_eq!(
+        w.addresses(&main),
+        ["terraform_data.r[0]", "terraform_data.r[1]"]
+    );
+}
+both!(
+    forget_by_count_refused,
+    forget_by_count_refused_sqlite,
+    forget_by_count_refused_postgres
+);
+
+/// #58: git failing inside a repository (`dubious ownership`, as in CI containers whose checkout
+/// another user owns) is warned on every run, naming git's error; the guard does not pass
+/// silently: an update over a row written from a commit is refused.
+#[test]
+fn git_failure_in_a_repository_is_warned() {
+    let w = World::new(&Db::Sqlite);
+    let main = base(&w, &[("r", "1")]);
+    write(&main, &config(&[("r", "2")]));
+    commit(&main, "two");
+    let plan = |args: &[&str]| {
+        w.cmd(&main, args)
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .output()
+            .unwrap()
+    };
+    let t = fails(plan(&["plan"]));
+    assert!(
+        t.contains("git failed in this repository") && t.contains("dubious ownership"),
+        "{t}"
+    );
+    assert!(t.contains("terraform_data.r (update)"), "{t}");
+    assert_eq!(w.refused_code(&main), "stale_config");
+    // Rows written while git fails record no commit; a later update over them is let through,
+    // warned as unchecked.
+    let w = World::new(&Db::Sqlite);
+    let dir = w.repo("main", &config(&[("s", "1")]));
+    ignore_state(&dir);
+    commit(&dir, "ignore");
+    let run = |args: &[&str]| {
+        w.cmd(&dir, args)
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .output()
+            .unwrap()
+    };
+    ok(run(&["init"]));
+    ok(run(&["apply", "-auto-approve"]));
+    write(&dir, &config(&[("s", "2")]));
+    commit(&dir, "two");
+    let t = ok(run(&["apply", "-auto-approve"]));
+    assert!(
+        t.contains("git failed in this repository")
+            && t.contains("This run records no commit either"),
+        "{t}"
+    );
+}
+
+/// #116: a plain plan file's revision is not trusted. Made in an old checkout before the
+/// workspace was pinned, then edited to claim the pinned commit (its SHA-256 recomputed): the
+/// apply checks the checkout's own commit, which does not contain the pin, and is refused.
+fn edited_plan_revision_is_ignored(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    let old = checkout(&w, &main, "old", &[]);
+    write(&old, &config(&[("r", "2")]));
+    commit(&old, "old change");
+    ok(w.run(&old, &["plan", "-out=p.tfplan"]));
+    std::fs::write(main.join("other.txt"), "x\n").unwrap();
+    let pinned = commit(&main, "pinned");
+    let tree = git(&main, &["rev-parse", "HEAD^{tree}"]);
+    ok(w.run(&main, &["workspace", "pin", &pinned]));
+    let file = old.join("p.tfplan");
+    let t = fails(w.run(&old, &["apply", "p.tfplan"]));
+    assert!(t.contains("does not contain the pinned commit"), "{t}");
+    // Claim the pinned commit and recompute the hash.
+    use sha2::Digest;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+    body["revision"]["commit"] = pinned.as_str().into();
+    body["revision"]["tree"] = tree.as_str().into();
+    let body = serde_json::to_string(&body).unwrap();
+    v["sha256"] = hex::encode(sha2::Sha256::digest(body.as_bytes())).into();
+    v["body"] = body.into();
+    std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    let t = fails(w.run(&old, &["apply", "p.tfplan"]));
+    assert!(t.contains("does not contain the pinned commit"), "{t}");
+    assert_eq!(w.refused_code(&old), "pin_not_satisfied");
+    let r = w.query(
+        &main,
+        "SELECT config_commit FROM resources WHERE address = 'terraform_data.r'",
+    );
+    assert_ne!(r[0]["config_commit"], pinned.as_str());
+}
+both!(
+    edited_plan_revision_is_ignored,
+    edited_plan_revision_is_ignored_sqlite,
+    edited_plan_revision_is_ignored_postgres
+);

@@ -805,6 +805,87 @@ pub fn record_cloud(instance: &str, source: &str, config: &serde_json::Value) {
     list.sort_by(|a, b| a["config"].as_str().cmp(&b["config"].as_str()));
 }
 
+/// A saved plan's cloud identities, which this apply's providers must match.
+static EXPECTED_CLOUD: Mutex<Option<Value>> = Mutex::new(None);
+
+/// The cloud identities a saved plan was made with (`None`: nothing to match).
+pub fn expect_cloud(identities: Option<Value>) {
+    *EXPECTED_CLOUD.lock().unwrap_or_else(|p| p.into_inner()) = identities;
+}
+
+/// Refused (`saved_plan_mismatch`) when a provider instance this apply configured has another
+/// cloud identity than when the saved plan was made: called once the providers are configured,
+/// before anything is changed.
+pub fn check_cloud() -> anyhow::Result<()> {
+    let expected = EXPECTED_CLOUD
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(planned) = expected else {
+        return Ok(());
+    };
+    let now = cloud_identities().unwrap_or(Value::Array(Vec::new()));
+    match cloud_mismatch(&planned, &now) {
+        None => Ok(()),
+        Some(why) => Err(crate::state::error::Refused::error(
+            "saved_plan_mismatch",
+            format!(
+                "Saved plan is stale: {why}. Apply it with the credentials and environment it \
+                 was made with, or plan again."
+            ),
+        )),
+    }
+}
+
+/// Why `now` (cloud identities, as [`cloud_identities`] lists them) differs from `planned`
+/// for a provider instance in both: the first such instance, naming the fields. Instances in
+/// only one list are not compared, nor where each value came from (`sources`). Pure.
+pub fn cloud_mismatch(planned: &Value, now: &Value) -> Option<String> {
+    let fields = |e: &Value| -> Map<String, Value> {
+        let mut m = e.as_object().cloned().unwrap_or_default();
+        m.remove("sources");
+        m
+    };
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    for p in list(planned) {
+        let Some(n) = list(now)
+            .into_iter()
+            .find(|n| n.get("config") == p.get("config"))
+        else {
+            continue;
+        };
+        let (mut p, mut n) = (fields(&p), fields(&n));
+        // With the account known on both sides, the principal and profile may differ (a
+        // read-only plan role, an apply role of the same account).
+        if p.contains_key("account") && n.contains_key("account") {
+            for m in [&mut p, &mut n] {
+                m.remove("principal");
+                m.remove("profile");
+            }
+        }
+        if p == n {
+            continue;
+        }
+        let mut keys: Vec<&String> = p.keys().chain(n.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        let show = |m: &Map<String, Value>, k: &str| match m.get(k).and_then(Value::as_str) {
+            Some(v) => format!("{v:?}"),
+            None => "unset".to_string(),
+        };
+        let differ: Vec<String> = (keys.into_iter())
+            .filter(|k| p.get(*k) != n.get(*k))
+            .map(|k| format!("{k} {} when planned, {} now", show(&p, k), show(&n, k)))
+            .collect();
+        let config = p.get("config").and_then(Value::as_str).unwrap_or("?");
+        return Some(format!(
+            "provider {config} is configured for another cloud identity ({})",
+            differ.join("; ")
+        ));
+    }
+    None
+}
+
 /// The cloud identities recorded so far, ordered by `config`.
 pub fn cloud_identities() -> Option<serde_json::Value> {
     let list = CLOUD.lock().unwrap_or_else(|p| p.into_inner());

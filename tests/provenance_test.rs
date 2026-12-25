@@ -1256,3 +1256,42 @@ fn test_cloud_env_only_for_null_config() {
         "us-east-1"
     );
 }
+
+/// #61: a saved plan's cloud identities against the apply's. Built by `cloud_identity` as the
+/// provider manager records them when it configures an instance: the same AWS provider block
+/// with another `AWS_PROFILE` at apply differs, naming the provider and field; another region
+/// differs; only where each value came from (`sources`) does not; an instance in one list only
+/// is not compared.
+#[test]
+fn test_saved_plan_cloud_identity_mismatch() {
+    use oxid::provenance::cloud_mismatch;
+    let source = "registry.terraform.io/hashicorp/aws";
+    let made = |profile: &str, region: Option<&str>| {
+        let config = match region {
+            Some(r) => json!({ "region": r }),
+            None => json!({}),
+        };
+        let env = |k: &str| match k {
+            "AWS_PROFILE" => Some(profile.to_string()),
+            "AWS_REGION" => Some("eu-central-1".to_string()),
+            _ => None,
+        };
+        json!([cloud_identity(source, source, &config, env)])
+    };
+    let staging = made("staging", None);
+    assert_eq!(cloud_mismatch(&staging, &made("staging", None)), None);
+    let why = cloud_mismatch(&staging, &made("production", None)).unwrap();
+    assert!(
+        why.contains(source)
+            && why.contains("profile \"staging\" when planned, \"production\" now"),
+        "{why}"
+    );
+    // The region in the configuration instead of the environment: same value, same identity.
+    assert_eq!(
+        cloud_mismatch(&staging, &made("staging", Some("eu-central-1"))),
+        None
+    );
+    let why = cloud_mismatch(&staging, &made("staging", Some("us-east-1"))).unwrap();
+    assert!(why.contains("region"), "{why}");
+    assert_eq!(cloud_mismatch(&staging, &json!([])), None);
+}

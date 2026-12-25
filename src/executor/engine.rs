@@ -1928,6 +1928,10 @@ impl ResourceEngine {
         read.sort();
         read.dedup();
         refuse_changing_reads(&*backend, workspace_id, &read, None).await?;
+        // The configured providers' cloud identities must be a saved plan's, before anything is
+        // written. shortcut: a provider started only for orphans (below) is not compared;
+        // start those before this check if that ever matters.
+        crate::provenance::check_cloud()?;
         checked();
         let read_deps = Arc::new(read_deps);
         // The approved plan: each apply-time provider plan is compared with it, and unchanged
