@@ -13,6 +13,9 @@
 //!
 //! The run steps (`begun`, `written`, `finished`) are the boundaries every run has: its row
 //! started, its write committed, its row finished; its locks are released after the last.
+// Unix only: a killed run's locks are reclaimed at once only by same-host reaping, which
+// Windows does not do (they wait out the lease there); see tests/WINDOWS.md.
+#![cfg(unix)]
 
 mod common;
 #[path = "common/project.rs"]
