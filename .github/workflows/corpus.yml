@@ -1,0 +1,96 @@
+name: Corpus
+
+# The module corpus (tests/e2e/corpus.sh): every case of tests/e2e/corpus-cases.csv planned by oxid
+# and OpenTofu 1.11.5, offline after init, the human plan and the plan JSON compared. Fails when a
+# case that matched in tests/e2e/corpus-baseline.csv stops matching, or the "same plan" count drops
+# below the baseline's. Weekly, and by hand before a release. Module checkouts and both provider
+# caches are kept between runs.
+on:
+  schedule:
+    - cron: "41 2 * * 2"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: oxid build (release or debug)
+        default: release
+        type: choice
+        options: [release, debug]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  corpus:
+    name: Corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      PROFILE: ${{ inputs.profile || 'release' }}
+      # corpus.sh's defaults for CORPUS_SRC, E2E_PROVIDER_CACHE and TOFU_PLUGIN_CACHE, all
+      # under ~/.cache/oxid-e2e (the cached path below).
+      CORPUS_JOBS: "4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-corpus-${{ env.PROFILE }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-corpus-${{ env.PROFILE }}-
+
+      - name: Build oxid
+        run: cargo build --locked ${{ env.PROFILE == 'release' && '--release' || '' }}
+
+      - name: Install OpenTofu
+        # The reference the corpus compares with. No wrapper: corpus.sh reads tofu's own exit codes.
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
+      - name: Restore module checkouts and providers
+        # Restored and saved separately, so a failing run still keeps what it downloaded.
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/oxid-e2e
+          key: ${{ runner.os }}-corpus-${{ hashFiles('tests/e2e/corpus-cases.csv') }}-${{ github.run_id }}
+          restore-keys: ${{ runner.os }}-corpus-
+
+      - name: Run the corpus
+        # Exits 2 when a module cannot be fetched (a partial run cannot be checked).
+        run: |
+          OXID_BIN=target/$PROFILE/oxid CORPUS_OUT=results.csv tests/e2e/corpus.sh | tee corpus.md
+          tail -n 10 corpus.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save module checkouts and providers
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/oxid-e2e
+          key: ${{ runner.os }}-corpus-${{ hashFiles('tests/e2e/corpus-cases.csv') }}-${{ github.run_id }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: corpus-results
+          path: |
+            results.csv
+            corpus.md
+          if-no-files-found: warn
+
+      - name: Compare with the baseline
+        run: tests/e2e/corpus.sh check results.csv | tee -a "$GITHUB_STEP_SUMMARY"

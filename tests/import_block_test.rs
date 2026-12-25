@@ -2,8 +2,6 @@
 //! by any id), on SQLite and PostgreSQL. Text and counts were compared with `tofu plan` and
 //! `tofu apply` 1.11.5 on the same configurations.
 
-#![cfg(unix)]
-
 #[path = "support/plan_modes.rs"]
 mod support;
 

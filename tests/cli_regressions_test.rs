@@ -1142,7 +1142,6 @@ resource "null_resource" "vpc" {{
 
 /// A value of another resource's sensitive attribute is masked wherever it shows: in the
 /// plan, the saved plan file and `state show`.
-#[cfg(unix)]
 #[test]
 fn values_of_sensitive_attributes_are_masked_in_other_resources() {
     let dir = project(
@@ -1183,7 +1182,6 @@ resource "null_resource" "b" {
 /// A removed resource whose attributes showed a sensitive variable stays masked after the
 /// variable is gone too: in the plan (with `-` lines for what is destroyed), `oxid show` of
 /// the saved plan and `state show`.
-#[cfg(unix)]
 #[test]
 fn removed_resources_keep_their_values_masked() {
     let dir = project(&format!(

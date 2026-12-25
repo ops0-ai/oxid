@@ -2,8 +2,6 @@
 //! (built in), on SQLite and PostgreSQL, and `-exclude` in `ResourceEngine::destroy_excluding`
 //! (the destroy command's selection). Reasons and counts were compared with `tofu plan` 1.11.5.
 
-#![cfg(unix)]
-
 #[path = "support/plan_modes.rs"]
 mod support;
 

@@ -1,0 +1,262 @@
+case,bucket
+vpc-simple,same plan
+vpc-complete,same plan
+vpc-ipv6-dualstack,same plan
+vpc-network-acls,same plan
+eks-managed-ng,same plan
+eks-auto-mode,same plan
+eks-karpenter,failed in both
+rds-complete-postgres,same plan
+rds-complete-mysql,same plan
+aurora-postgresql,same plan
+aurora-serverless,failed in both
+lambda-simple,planned with differences
+lambda-function-url,planned with differences
+lambda-alias,failed in both
+alb-complete-alb,failed in both
+alb-complete-nlb,failed in both
+s3-complete,same plan
+s3-object,same plan
+s3-notification,same plan
+iam-role,same plan
+iam-user,same plan
+iam-policy,same plan
+iam-irsa,same plan
+iam-group,same plan
+sg-complete,same plan
+ec2-complete,same plan
+asg-complete,same plan
+ecs-complete,failed in both
+ecs-fargate,same plan
+cloudfront-complete,failed in both
+dynamodb-basic,same plan
+dynamodb-autoscaling,same plan
+sqs-complete,same plan
+sns-complete,same plan
+kms-complete,same plan
+acm-dns,failed in both
+route53-complete,failed in both
+apigwv2-http,failed in both
+eventbridge-complete,failed in both
+eventbridge-schedules,same plan
+sfn-complete,same plan
+atlantis-github,failed in both
+ecr-complete,same plan
+cloudwatch-cis,same plan
+cloudwatch-logmetric,same plan
+secrets-complete,refused by oxid (tofu plans)
+keypair-complete,same plan
+cp-label-complete,same plan
+cp-label-asg,failed in both
+cp-s3-complete,same plan
+cp-ecs-containerdef,same plan
+cp-ecs-containerdef-multi,same plan
+cp-ecs-alb-svc,planned with differences
+cp-ecs-cluster,failed in both
+gnet-basic-custom,same plan
+gnet-secondary,same plan
+gnet-routes,same plan
+gnet-fw-policy,failed in both
+gke-simple-regional,failed in both
+gke-autopilot-public,failed in both
+gke-node-pool,failed in both
+gcs-simple,failed in both
+gcs-multiple,failed in both
+pf-simple,same plan
+pf-project-services,failed in both
+sql-postgres-public,failed in both
+sql-mysql-public,same plan
+giam-project,same plan
+giam-storage,same plan
+giam-member,same plan
+avm-rg-default,planned with differences
+avm-sa-default,planned with differences
+avm-vnet-default,failed in both
+avm-kv-default,failed in both
+vpc-flow-log,same plan
+vpc-secondary-cidr,same plan
+vpc-separate-rt,same plan
+eks-self-managed-ng,same plan
+rds-complete-mssql,same plan
+rds-replica-postgres,same plan
+aurora-mysql,same plan
+s3-replication,same plan
+s3-directory-bucket,same plan
+s3-bucket-policies,same plan
+lambda-with-vpc,planned with differences
+lambda-async,planned with differences
+ecs-ec2-autoscaling,failed in both
+dynamodb-global,same plan
+iam-oidc-provider,failed in both
+iam-read-only,same plan
+iam-account,same plan
+cloudwatch-composite,same plan
+cloudwatch-metric-stream,same plan
+ec2-session-manager,same plan
+elasticache-redis-cluster,same plan
+elasticache-serverless,same plan
+elasticache-memcached,same plan
+msk-basic,same plan
+msk-serverless,same plan
+opensearch-complete,same plan
+opensearch-collection,same plan
+efs-complete,same plan
+memorydb-redis,same plan
+redshift-complete,failed in both
+ssm-parameter-complete,same plan
+tgw-complete,same plan
+vpngw-complete,same plan
+nfw-complete,same plan
+batch-fargate,same plan
+batch-ec2,same plan
+apprunner-complete,same plan
+appsync-complete,failed in both
+notify-slack-simple,planned with differences
+ga-complete,same plan
+fsx-lustre,same plan
+dms-serverless,same plan
+eks-pod-identity,same plan
+amp-complete,same plan
+amg-complete,same plan
+rds-proxy-pg-cluster,same plan
+emr-serverless,same plan
+emr-virtual,same plan
+cgw-complete,same plan
+datadog-simple,failed in both
+elb-complete,same plan
+ecr-repo-template,same plan
+acm-email,same plan
+apigwv2-websocket,planned with differences
+eventbridge-archive,same plan
+eventbridge-pipes,same plan
+eventbridge-default-bus,same plan
+gnet-auto-mode,same plan
+gnet-firewall-rule,failed in both
+gnet-vpc-peering,failed in both
+gnet-submodule-fw,same plan
+gnet-regional-fw-policy,failed in both
+gke-standard,failed in both
+gke-safer,failed in both
+gnat-basic,same plan
+grouter-simple,same plan
+grouter-nat,same plan
+gaddr-ip-only,same plan
+gaddr-global-ext,same plan
+gvm-instance-template,same plan
+gvm-compute-instance,failed in both
+gvm-mig,failed in both
+gpubsub-simple,failed in both
+gpubsub-subs-only,failed in both
+gbq-basic,same plan
+gbq-multiple-tables,same plan
+gmem-basic,same plan
+gmem-minimal,same plan
+gdns-private,failed in both
+gdns-public,failed in both
+gsa-simple,same plan
+gsa-multiple,failed in both
+gkms-simple,same plan
+glog-storage,same plan
+glog-pubsub,same plan
+glb-https-redirect,failed in both
+glb-cdn-policy,failed in both
+gvpcsc-simple,failed in both
+gorgpol-basic,failed in both
+gcr-simple,same plan
+gcr-v2,failed in both
+giam-folder,same plan
+giam-kms-keyring,same plan
+giam-custom-role,failed in both
+giam-pubsub-topic,same plan
+pf-fabric,failed in both
+pf-budget,same plan
+sql-mssql-public,same plan
+sql-postgres-ha,same plan
+aks-named-cluster,failed in both
+aks-startup,failed in both
+avm-vm-linux,failed in both
+avm-aks-default,planned with differences
+avm-kv-create-key,failed in both
+avm-uai-default,failed in both
+avm-nsg-default,planned with differences
+avm-pip-default,planned with differences
+avm-law-default,failed in both
+avm-rg-complete,failed in both
+avm-sa-datalake,failed in both
+avm-vnet-complete,failed in both
+az-naming-root,same plan
+cp-dynsubnets-complete,same plan
+cp-dynsubnets-nacls,same plan
+cp-vpc-complete,same plan
+cp-vpc-endpoints,same plan
+cp-eks-cluster,same plan
+cp-rds-complete,same plan
+cp-redis-complete,same plan
+cp-iam-role,same plan
+cp-sns-topic,same plan
+cp-tfstate-backend,same plan
+cp-ec2-instance,same plan
+cp-sg-complete,same plan
+bp-karpenter,failed in both
+bp-fargate,failed in both
+bp-ipv6,same plan
+check-conditions,same plan
+check-fail-warns,same plan
+check-pass,same plan
+check-scoped-data,planned with differences
+check-unknown,same plan
+count-and-splat,same plan
+data-terraform-remote-state,same plan
+dependencies,same plan
+ephemeral-as-null,planned with differences
+ephemeral-count,planned with differences
+ephemeral-module-input,same plan
+ephemeral-module-output,planned with differences
+ephemeral-random-password,planned with differences
+ephemeral-variable,same plan
+for-expressions,same plan
+import-for-each,same plan
+import-id-expression,same plan
+import-into-module,same plan
+import-random-id,same plan
+import-random-integer,same plan
+import-random-string,same plan
+import-random-uuid,same plan
+import-time-static,planned with differences
+import-with-replace,planned with differences
+local-files,same plan
+module-count,same plan
+module-for-each,same plan
+moved-across-modules,same plan
+moved-chain,same plan
+moved-count-to-for-each,same plan
+moved-in-child,same plan
+moved-into-module,same plan
+moved-module-instance,same plan
+moved-module-rename,same plan
+null-provisioner,same plan
+optional-attributes,same plan
+override-count,same plan
+override-in-module,same plan
+override-locals,same plan
+override-module-source,same plan
+override-output,same plan
+override-provider-version,same plan
+override-resource,same plan
+override-tf-json,same plan
+override-two-files,same plan
+override-variable,same plan
+provider-for-each,same plan
+provider-for-each-default,same plan
+provider-for-each-map,same plan
+provider-for-each-module,same plan
+provider-for-each-time,same plan
+random-resources,same plan
+removed-destroy,same plan
+removed-in-module,same plan
+removed-keep,same plan
+removed-module,same plan
+sensitive-values,same plan
+templatefile-render,same plan
+terraform-data-replace,same plan
+time-resources,same plan

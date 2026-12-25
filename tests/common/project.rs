@@ -13,10 +13,13 @@ pub enum Db {
 }
 
 impl Db {
-    /// A new PostgreSQL schema name on `OXID_TEST_PG_URL`; `None` (skipped) without it.
+    /// A new PostgreSQL schema name on `OXID_TEST_PG_URL` (prefixed `OXID_TEST_PG_SCHEMA_PREFIX`,
+    /// default `oxid_x_`, so a shared server's schemas can be told apart); `None` (skipped)
+    /// without it.
     pub fn pg() -> Option<Db> {
         let url = super::common::pg_url()?;
-        let schema = format!("oxid_x_{}", uuid::Uuid::new_v4().simple());
+        let prefix = std::env::var("OXID_TEST_PG_SCHEMA_PREFIX").unwrap_or("oxid_x_".into());
+        let schema = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
         Some(Db::Pg { url, schema })
     }
 

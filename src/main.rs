@@ -4165,6 +4165,7 @@ async fn begin_run(
     record_on_root(&id, provenance);
     telemetry::audit_run_started(provenance, &id, operation);
     *open_run() = Some((workspace_id.to_string(), id.clone()));
+    executor::kill_at(operation, "begun");
     Ok(Run {
         id,
         workspace_id: workspace_id.to_string(),
@@ -4195,6 +4196,7 @@ async fn finish_run(
     // A refusal's, as `record_refusal` records it, or a failed apply's errors (masked)
     error_message: Option<&str>,
 ) -> Result<()> {
+    executor::kill_at(run.operation, "written");
     let written = bounded_call(backend.complete_run(
         &run.id,
         status,
@@ -4224,6 +4226,7 @@ async fn finish_run(
         resources_failed,
         run.started,
     );
+    executor::kill_at(run.operation, "finished");
     written
 }
 

@@ -2,9 +2,8 @@
 //! is refused, what it allows runs, and no ephemeral value reaches state, a plan file, plan
 //! JSON, the errored file or history, also when a planted bug lets one through. Through the
 //! CLI with `terraform_data` (built in), on SQLite and, with `OXID_TEST_PG_URL`, PostgreSQL.
-//! Refusal texts are OpenTofu 1.11.5's for the same configurations.
-
-#![cfg(unix)]
+//! Refusal texts are OpenTofu 1.11.5's for the same configurations. The `local-exec` commands
+//! are for `/bin/sh -c`, or `cmd /C` on Windows (its default interpreter there).
 
 #[cfg(feature = "postgres")]
 mod common;
@@ -191,6 +190,21 @@ variable "e" {
 }
 "#;
 
+/// `n`'s command: `E` is the value in `want`, printed. On Windows without quotes: `cmd /C` does
+/// not undo the escaping Rust gives quotes in an argument.
+const MATCHES_WANT: &str = if cfg!(windows) {
+    "findstr /x /c:%E% want >nul && echo %E%"
+} else {
+    r#"test \"$E\" = \"$(cat want)\" && echo \"$E\""#
+};
+
+/// `PW` is set and not empty.
+const HAS_PW: &str = if cfg!(windows) {
+    "if not defined PW exit 1"
+} else {
+    r#"test -n \"$PW\""#
+};
+
 fn var() -> String {
     format!("e={SECRET}")
 }
@@ -205,7 +219,7 @@ resource "terraform_data" "n" {{
   count = length(var.e) > 0 ? 1 : 0
   input = ephemeralasnull(var.e)
   provisioner "local-exec" {{
-    command     = "test \"$E\" = \"$(cat want)\" && echo \"$E\""
+    command     = "{MATCHES_WANT}"
     environment = {{ E = var.e }}
   }}
 }}
@@ -214,7 +228,8 @@ output "plain" {{ value = "p" }}
         ),
     );
     let d = dir.path();
-    std::fs::write(d.join("want"), SECRET).unwrap();
+    // A line for findstr; `$(cat want)` drops the newline.
+    std::fs::write(d.join("want"), format!("{SECRET}\n")).unwrap();
     let v = var();
     let plan = ok(oxid(db, d, &["plan", "-out", "p.bin", "-var", &v], &[]));
     clean("the plan", plan.as_bytes());
@@ -252,7 +267,7 @@ variable "d" {
 }
 resource "terraform_data" "a" {
   provisioner "local-exec" {
-    command     = "true"
+    command     = "exit 0"
     environment = { D = var.d }
   }
 }
@@ -373,7 +388,7 @@ fn provider_answer(db: &Db) {
             r#"{VARIABLE}
 resource "terraform_data" "a" {{
   provisioner "local-exec" {{
-    command     = "true"
+    command     = "exit 0"
     environment = {{ E = var.e }}
   }}
 }}
@@ -406,18 +421,20 @@ fn stored_into_ephemeral_child(db: &Db) {
     std::fs::create_dir(d.join("m")).unwrap();
     std::fs::write(
         d.join("m/main.tf"),
-        r#"
-variable "pw" {
+        format!(
+            r#"
+variable "pw" {{
   type      = string
   ephemeral = true
-}
-resource "terraform_data" "user" {
-  provisioner "local-exec" {
-    command     = "test -n \"$PW\""
-    environment = { PW = var.pw }
-  }
-}
-"#,
+}}
+resource "terraform_data" "user" {{
+  provisioner "local-exec" {{
+    command     = "{HAS_PW}"
+    environment = {{ PW = var.pw }}
+  }}
+}}
+"#
+        ),
     )
     .unwrap();
     std::fs::write(
