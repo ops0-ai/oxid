@@ -27,6 +27,7 @@ fn config(rev: u32) -> String {
 }
 
 /// A resource whose create runs `sleep secs` (a run holding its locks that long).
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix tests use it
 fn slow_config(secs: u32) -> String {
     format!(
         "resource \"terraform_data\" \"slow\" {{\n  provisioner \"local-exec\" {{\n    command = \"sleep {secs}\"\n  }}\n}}\n"
