@@ -53,7 +53,8 @@ async fn pg_pool_max_from_env() {
     assert_eq!(b.max_connections(), 1);
     b.initialize().await.unwrap();
     let ws = b.create_workspace("w").await.unwrap();
-    let write = b.set_output(&ws, "", "pw", "\"secret\"", true, None);
+    b.lock_all(&ws).await;
+    let write = b.set_output(&ws, "", "pw", "\"secret\"", true, H);
     tokio::time::timeout(std::time::Duration::from_secs(10), write)
         .await
         .expect("a sensitive output write with one pooled connection finishes")
@@ -67,5 +68,73 @@ async fn pg_pool_max_from_env() {
             .execute(&pool)
             .await
             .unwrap();
+    }
+}
+
+/// The lock holder these tests write as: every state write is fenced by its holder's locks.
+#[allow(dead_code)]
+const H: &str = "test-writer";
+
+/// Writes that set a test up: each under a lock `H` takes on the address for it (none when it
+/// cannot, e.g. `H` holds the workspace's), at the row's current version.
+#[allow(dead_code)]
+#[async_trait::async_trait]
+trait TestWrites {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()>;
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()>;
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()>;
+    /// `H` takes the workspace's lock, with no expiry.
+    async fn lock_all(&self, ws: &str);
+}
+
+#[async_trait::async_trait]
+impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&r.address);
+        let lock = self
+            .acquire_locks(&r.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let version = self.get_resource_versions(&r.workspace_id, address).await?;
+        let done = (self.upsert_resource_checked(r, version.get(&r.address).copied(), H)).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done.map(drop)
+    }
+
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()> {
+        let addresses = [address.to_string()];
+        let lock = self.acquire_locks(ws, &addresses, H, 60).await.ok();
+        let version = self.get_resource_versions(ws, &addresses).await?;
+        let done = match version.get(address) {
+            Some(&v) => self.delete_resource_checked(ws, address, v, H).await,
+            None => Ok(()),
+        };
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&op.address);
+        let lock = self
+            .acquire_locks(&op.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let done = self.add_pending_op(op, H).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn lock_all(&self, ws: &str) {
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        self.acquire_locks(ws, &all, H, 0).await.unwrap();
     }
 }

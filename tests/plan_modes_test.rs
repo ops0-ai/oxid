@@ -181,6 +181,10 @@ fn engine_destroy_excluding() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let id = backend.get_workspace("default").await.unwrap().unwrap().id;
+        // The destroy writes under this process's locks.
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        let holder = oxid::state::lock::process_holder();
+        backend.acquire_locks(&id, &all, holder, 0).await.unwrap();
         let filter = oxid::state::models::ResourceFilter::default();
         let rows = backend.list_resources(&id, &filter).await.unwrap();
         let excludes = ["terraform_data.b".to_string()];

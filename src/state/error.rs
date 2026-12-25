@@ -75,6 +75,19 @@ impl Refused {
         }
         .into()
     }
+
+    /// The state of `lineage` is already imported as workspace `name` (design 0008, 10.3).
+    pub fn lineage_taken(lineage: &str, name: &str) -> anyhow::Error {
+        Refused::with_details(
+            "state_mismatch",
+            format!(
+                "This state (lineage {lineage}) is already imported as workspace \"{name}\": one \
+                 state belongs in one workspace. Use that workspace (`OXID_WORKSPACE={name}`), or \
+                 if this really is a copy that must live apart, import a copy with a new lineage."
+            ),
+            serde_json::json!({ "workspace": name, "lineage": lineage }),
+        )
+    }
 }
 
 /// A transaction's COMMIT failed, so whether its writes were saved is unknown: they must not

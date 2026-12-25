@@ -645,7 +645,7 @@ resource "null_resource" "a" {{}}
         use oxid::state::backend::StateBackend;
         let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
         let ws = b.get_workspace("default").await.unwrap().unwrap().id;
-        b.add_pending_op(&oxid::state::models::PendingOp {
+        b.journal(&oxid::state::models::PendingOp {
             id: "op1".into(),
             workspace_id: ws.clone(),
             run_id: Some("other".into()),
@@ -746,7 +746,7 @@ resource "null_resource" "a" {{}}
         use oxid::state::backend::StateBackend;
         let b = oxid::state::sqlite::SqliteBackend::open(db.to_str().unwrap()).unwrap();
         let ws = b.get_workspace("w1").await.unwrap().unwrap().id;
-        b.add_pending_op(&oxid::state::models::PendingOp {
+        b.journal(&oxid::state::models::PendingOp {
             id: "op1".into(),
             workspace_id: ws,
             run_id: None,
@@ -949,4 +949,134 @@ resource "null_resource" "r" {{
     );
     assert!(created.is_empty(), "{created:?}\n{out}");
     assert!(!out.contains("null_resource.r: Creation complete"), "{out}");
+}
+
+/// The selected workspace is read once per command: another terminal's `workspace select`
+/// meanwhile (`reselect:default` selects `default` right after the first read) cannot give the
+/// configuration one workspace's name and the state another's.
+#[test]
+fn the_selected_workspace_is_read_once() {
+    let dir = project("resource \"terraform_data\" \"w\" {\n  input = terraform.workspace\n}\n");
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["workspace", "new", "other"]));
+    ok(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "reselect:default")],
+    ));
+    let rows = query(
+        dir.path(),
+        "SELECT w.name, r.attributes_json FROM resources r JOIN workspaces w ON w.id = r.workspace_id",
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "other", "{rows:?}");
+    let input = &rows[0]["attributes_json"]["input"]["\u{0}oxid:typed"][1];
+    assert_eq!(input, "other", "{rows:?}");
+}
+
+/// A write before the walk (an `import` block's object) goes through the run's state writer: a
+/// failed one is the run's state write failure, its object in the errored file, which
+/// `state recover` saves.
+#[test]
+fn a_failed_import_block_write_goes_to_the_errored_file() {
+    let dir = project(
+        "import {\n  to = terraform_data.x\n  id = \"abc\"\n}\nresource \"terraform_data\" \"x\" {}\n",
+    );
+    ok(oxid(dir.path(), &["init"]));
+    let out = fails(oxid_env(
+        dir.path(),
+        &["apply", "--auto-approve"],
+        &[("OXID_TEST_FAULT", "fail-save:terraform_data.x")],
+    ));
+    assert!(out.contains("oxid state recover"), "{out}");
+    let runs = query(
+        dir.path(),
+        "SELECT error_code FROM runs WHERE operation = 'apply'",
+    );
+    assert_eq!(runs[0]["error_code"], "state_write_failed", "{out}");
+    let file = std::fs::read_dir(dir.path().join(".oxid"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("errored-"))
+        .unwrap_or_else(|| panic!("no errored file\n{out}"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved["objects"][0]["address"], "terraform_data.x",
+        "{saved:#}"
+    );
+    assert!(state_addresses(dir.path()).is_empty());
+    ok(oxid(
+        dir.path(),
+        &["state", "recover", &file.to_string_lossy()],
+    ));
+    assert_eq!(state_addresses(dir.path()), ["terraform_data.x"]);
+}
+
+/// The lock holder these tests write as: every state write is fenced by its holder's locks.
+#[allow(dead_code)]
+const H: &str = "test-writer";
+
+/// Writes that set a test up: each under a lock `H` takes on the address for it (none when it
+/// cannot, e.g. `H` holds the workspace's), at the row's current version.
+#[allow(dead_code)]
+#[async_trait::async_trait]
+trait TestWrites {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()>;
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()>;
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()>;
+    /// `H` takes the workspace's lock, with no expiry.
+    async fn lock_all(&self, ws: &str);
+}
+
+#[async_trait::async_trait]
+impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&r.address);
+        let lock = self
+            .acquire_locks(&r.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let version = self.get_resource_versions(&r.workspace_id, address).await?;
+        let done = (self.upsert_resource_checked(r, version.get(&r.address).copied(), H)).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done.map(drop)
+    }
+
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()> {
+        let addresses = [address.to_string()];
+        let lock = self.acquire_locks(ws, &addresses, H, 60).await.ok();
+        let version = self.get_resource_versions(ws, &addresses).await?;
+        let done = match version.get(address) {
+            Some(&v) => self.delete_resource_checked(ws, address, v, H).await,
+            None => Ok(()),
+        };
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&op.address);
+        let lock = self
+            .acquire_locks(&op.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let done = self.add_pending_op(op, H).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn lock_all(&self, ws: &str) {
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        self.acquire_locks(ws, &all, H, 0).await.unwrap();
+    }
 }

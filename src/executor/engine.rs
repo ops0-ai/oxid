@@ -1969,7 +1969,14 @@ impl ResourceEngine {
         }
         let versions = match moving.is_empty() {
             true => Vec::new(),
-            false => backend.move_resources(workspace_id, &moving).await?,
+            false => {
+                (backend.move_resources(
+                    workspace_id,
+                    &moving,
+                    crate::state::lock::process_holder(),
+                ))
+                .await?
+            }
         };
         let mut moved: Vec<(String, String, i64)> = (moving.iter().zip(versions))
             .map(|(m, v)| (m.from.clone(), m.to.clone(), v))
@@ -2015,7 +2022,7 @@ impl ResourceEngine {
                         change(&c.address, RowWrite::Upsert(&new_row, None)),
                         change(&row.address, RowWrite::Delete(row.version)),
                     ],
-                    None,
+                    crate::state::lock::process_holder(),
                 )
                 .await
                 .with_context(|| format!("{}: moving {} failed", c.address, row.address))?;
@@ -2034,7 +2041,11 @@ impl ResourceEngine {
                     row.updated_at = chrono::Utc::now().to_rfc3339();
                     // Its attributes are the stored ones: nothing new to scan.
                     version = backend
-                        .upsert_resource_checked(&row, Some(version))
+                        .upsert_resource_checked(
+                            &row,
+                            Some(version),
+                            crate::state::lock::process_holder(),
+                        )
                         .await
                         .with_context(|| format!("{to}: saving lifecycle.destroy failed"))?;
                 }
@@ -2051,73 +2062,100 @@ impl ResourceEngine {
             }
         }
 
-        // Forgotten (`removed` blocks): removed from state, never destroyed.
-        let mut forgotten = 0;
-        for c in plan
-            .changes
-            .iter()
-            .filter(|c| c.action == ResourceAction::Forget)
-        {
-            let Some(version) = stored_states.get(&c.address).map(|s| s.version) else {
-                continue;
-            };
-            StateWriter::new(Arc::clone(&backend), workspace_id, run_id)
-                .commit(&c.address, RowWrite::Delete(version), "forget", None, None)
-                .await?;
-            stored_states.remove(&c.address);
-            forgotten += 1;
-        }
-
-        // A refresh-only plan's objects as read (history `refresh`), and `import` blocks'
-        // objects (history `import`), saved before anything else is applied; each fenced by
-        // this run's lock and the row's version (none for an import).
-        let mut imported = 0;
-        for c in plan.changes.iter().filter(|c| writes_row(c)) {
-            use crate::state::models::action;
-            let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
-            let expected = stored_states.get(&c.address).map(|s| s.version);
-            let object = match c.importing {
-                Some(_) => c.prior_state.as_ref(),
-                None => c.planned_state.as_ref(),
-            };
-            // Gone outside oxid: its row goes, as OpenTofu drops it.
-            let Some(object) = object else {
-                if let Some(v) = expected {
-                    let write = RowWrite::Delete(v);
-                    writer
-                        .commit(&c.address, write, action::REFRESH, None, None)
-                        .await?;
-                }
+        // The run's state writer, from its first write here to the walk's last: a write that
+        // fails is the run's failure, with its object in the errored file.
+        let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
+        let (mut forgotten, mut imported) = (0, 0);
+        let before_walk = async {
+            // Forgotten (`removed` blocks): removed from state, never destroyed.
+            for c in plan
+                .changes
+                .iter()
+                .filter(|c| c.action == ResourceAction::Forget)
+            {
+                let Some(version) = stored_states.get(&c.address).map(|s| s.version) else {
+                    continue;
+                };
+                writer
+                    .commit(&c.address, RowWrite::Delete(version), "forget", None, None)
+                    .await?;
                 stored_states.remove(&c.address);
-                continue;
-            };
-            let history = match &c.importing {
-                Some(i) => {
-                    println!("{}: Importing... [id={}]", c.address, i.id);
-                    crate::output::json_ui::import_start(&c.address, &i.id);
-                    action::IMPORT
+                forgotten += 1;
+            }
+
+            // A refresh-only plan's objects as read (history `refresh`), and `import` blocks'
+            // objects (history `import`), saved before anything else is applied; each fenced by
+            // this run's lock and the row's version (none for an import).
+            for c in plan.changes.iter().filter(|c| writes_row(c)) {
+                use crate::state::models::action;
+                let expected = stored_states.get(&c.address).map(|s| s.version);
+                let object = match c.importing {
+                    Some(_) => c.prior_state.as_ref(),
+                    None => c.planned_state.as_ref(),
+                };
+                // Gone outside oxid: its row goes, as OpenTofu drops it.
+                let Some(object) = object else {
+                    if let Some(v) = expected {
+                        let write = RowWrite::Delete(v);
+                        writer
+                            .commit(&c.address, write, action::REFRESH, None, None)
+                            .await?;
+                    }
+                    stored_states.remove(&c.address);
+                    continue;
+                };
+                let history = match &c.importing {
+                    Some(i) => {
+                        println!("{}: Importing... [id={}]", c.address, i.id);
+                        crate::output::json_ui::import_start(&c.address, &i.id);
+                        action::IMPORT
+                    }
+                    None => action::REFRESH,
+                };
+                let stored_row = rows.iter().find(|r| r.address == c.address);
+                let pm = &self.provider_manager;
+                let mut row = object_row(pm, workspace_id, c, stored_row, object).await?;
+                // An import is written by this configuration; a refresh keeps the row's writer.
+                if stored_row.is_none() {
+                    row.revision = crate::revision::stamp(&c.address, run_id);
                 }
-                None => action::REFRESH,
+                let attrs = history_attributes(object, &row.sensitive_attrs)?;
+                let write = RowWrite::Upsert(&row, expected);
+                let version = writer
+                    .commit(&c.address, write, history, Some(&attrs), None)
+                    .await?;
+                row.version = version.unwrap_or(row.version);
+                stored_states.insert(c.address.clone(), StoredInstance::from_row(&row)?);
+                if let Some(i) = &c.importing {
+                    println!("{}: Import complete [id={}]", c.address, i.id);
+                    crate::output::json_ui::import_complete(&c.address, &i.id);
+                    imported += 1;
+                }
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(e) = before_walk {
+            let failure = writer.take_failure();
+            let Some(state_error) = failure.error else {
+                return Err(e);
             };
-            let stored_row = rows.iter().find(|r| r.address == c.address);
-            let pm = &self.provider_manager;
-            let mut row = object_row(pm, workspace_id, c, stored_row, object).await?;
-            // An import is written by this configuration; a refresh keeps the row's writer.
-            if stored_row.is_none() {
-                row.revision = crate::revision::stamp(&c.address, run_id);
-            }
-            let attrs = history_attributes(object, &row.sensitive_attrs)?;
-            let write = RowWrite::Upsert(&row, expected);
-            let version = writer
-                .commit(&c.address, write, history, Some(&attrs), None)
-                .await?;
-            row.version = version.unwrap_or(row.version);
-            stored_states.insert(c.address.clone(), StoredInstance::from_row(&row)?);
-            if let Some(i) = &c.importing {
-                println!("{}: Import complete [id={}]", c.address, i.id);
-                crate::output::json_ui::import_complete(&c.address, &i.id);
-                imported += 1;
-            }
+            return Ok(ApplySummary {
+                results: Vec::new(),
+                added: 0,
+                changed: 0,
+                destroyed: 0,
+                forgotten,
+                forgotten_by_lifecycle: 0,
+                failed: 0,
+                skipped: 0,
+                elapsed_secs: 0,
+                is_destroy: false,
+                state_error: Some(state_error),
+                unsaved: failure.unsaved,
+                imported,
+                checks: Vec::new(),
+            });
         }
 
         // Build a map of addresses that have actual changes (non-NoOp) with their action
@@ -2163,7 +2201,6 @@ impl ResourceEngine {
         );
         let first_nodes = Arc::new(add_destroy_first(&mut graph, &node_map, plan, &orphan_set)?);
         let stored_states = Arc::new(stored_states);
-        let writer = StateWriter::new(Arc::clone(&backend), workspace_id, run_id);
         // What each delete runs first: orphans, and replacements that destroy their old object.
         let prov = Arc::new(destroy_provisioners_of(
             workspace,
@@ -2338,8 +2375,9 @@ impl ResourceEngine {
                         // it stale values. Locks first: a run that locks one and commits after
                         // that is caught by the version check.
                         // shortcut: another run that locks one after these checks, while this
-                        // change is in flight, is not caught; lock read dependencies if that
-                        // ever matters.
+                        // change is in flight, is not caught (a targeted destroy of one locks
+                        // this address too, so it is); shared read locks would need a lock mode
+                        // in resource_locks, a schema change.
                         if let Some(deps) = read_deps.get(address) {
                             let deps: Vec<&(String, Option<i64>)> =
                                 deps.iter().flat_map(|r| r.iter()).collect();
@@ -2477,6 +2515,9 @@ impl ResourceEngine {
                         // unknown at plan may turn out unchanged.
                         let approved_replace =
                             approved.is_some_and(|a| a.action == ResourceAction::Replace);
+                        // A replacement's create plan checked against the approved one: the one
+                        // applied (not planned again, which a provider may answer otherwise).
+                        let mut checked_create = None;
                         // Apply only what was approved.
                         if let Some(approved) = approved {
                             let action = match determine_action(
@@ -2496,22 +2537,25 @@ impl ResourceEngine {
                             // A replacement is planned as a create, as plan does.
                             let planned = match action {
                                 ResourceAction::Replace => {
-                                    pm.plan_resource(
-                                        provider_source,
-                                        resource_type,
-                                        None,
-                                        Some(&config_json),
-                                        &config_json,
-                                        &[],
-                                    )
-                                    .await
-                                    .with_context(|| {
-                                        format!(
-                                            "{}: provider failed to plan the replacement",
-                                            address
+                                    let create = pm
+                                        .plan_resource(
+                                            provider_source,
+                                            resource_type,
+                                            None,
+                                            Some(&config_json),
+                                            &config_json,
+                                            &[],
                                         )
-                                    })?
-                                    .planned_state
+                                        .await
+                                        .with_context(|| {
+                                            format!(
+                                                "{}: provider failed to plan the replacement",
+                                                address
+                                            )
+                                        })?;
+                                    let planned = create.planned_state.clone();
+                                    checked_create = Some(create);
+                                    planned
                                 }
                                 _ => plan_result.planned_state.clone(),
                             };
@@ -2733,6 +2777,7 @@ impl ResourceEngine {
                                     provider_source,
                                     resource_type,
                                     &config_json,
+                                    checked_create.take(),
                                 )
                                 .await
                                 .with_context(|| {
@@ -4186,7 +4231,7 @@ async fn destroy_deposed(
             writer
                 .commit(&d.address, RowWrite::Keep, "replace-destroy", None, None)
                 .await?;
-            backend.remove_pending_op(&deposed.op).await?;
+            (backend.remove_pending_op(&deposed.op, crate::state::lock::process_holder())).await?;
             anyhow::Ok(())
         }
         .await;
@@ -9887,6 +9932,25 @@ pub fn destroy_addresses(
     Ok(out)
 }
 
+/// The instances the configuration has that depend on `targets` (`excludes` and what they
+/// depend on left out), in state or not: what a targeted destroy locks besides what it
+/// destroys, since an apply may be creating one of them from a target right now.
+pub fn destroy_dependents(
+    workspace: &WorkspaceConfig,
+    targets: &[String],
+    excludes: &[String],
+    rows: &[crate::state::models::ResourceState],
+) -> Result<Vec<String>> {
+    let graph = state_graph(workspace, rows, true)?.graph;
+    let configured: std::collections::HashSet<String> = (graph.node_weights())
+        .filter_map(|n| match n {
+            DagNode::Resource { address, .. } if !is_data_address(address) => Some(address.clone()),
+            _ => None,
+        })
+        .collect();
+    Ok(destroy_addresses_in(&graph, targets, excludes, &configured))
+}
+
 /// The stored objects a destroy only forgets (`removed` blocks without `destroy = true`,
 /// `lifecycle { destroy = false }`) among `rows` (with `targets`, the targeted ones), sorted.
 pub fn forgotten_addresses(
@@ -10700,7 +10764,8 @@ fn ensure_known(address: &str, what: &str, value: &serde_json::Value) -> Result<
     Ok(())
 }
 
-/// Create a new object (plan null -> config, then apply, journaled as `replace-create`).
+/// Create a new object (plan null -> config, then apply, journaled as `replace-create`), from
+/// `checked`, the create plan already checked against the approved plan, when there is one.
 async fn create_instance(
     pm: &ProviderManager,
     writer: &StateWriter,
@@ -10708,17 +10773,22 @@ async fn create_instance(
     provider_source: &str,
     resource_type: &str,
     config_json: &serde_json::Value,
+    checked: Option<crate::provider::protocol::PlanResult>,
 ) -> Result<crate::provider::protocol::ApplyResult> {
-    let create_plan = pm
-        .plan_resource(
-            provider_source,
-            resource_type,
-            None,
-            Some(config_json),
-            config_json,
-            &[],
-        )
-        .await?;
+    let create_plan = match checked {
+        Some(plan) => plan,
+        None => {
+            pm.plan_resource(
+                provider_source,
+                resource_type,
+                None,
+                Some(config_json),
+                config_json,
+                &[],
+            )
+            .await?
+        }
+    };
     let apply = pm.apply_resource(
         provider_source,
         resource_type,
@@ -10862,6 +10932,7 @@ pub async fn save_upgraded_states(
                 &change.address,
                 &row.provider_source,
                 to,
+                crate::state::lock::process_holder(),
             ))
             .await?;
         }
@@ -10907,7 +10978,13 @@ async fn save_unchanged_row(
     row.sensitive_attrs.dedup();
     row.updated_at = chrono::Utc::now().to_rfc3339();
     let stored_provider = row.provider_source.clone();
-    match backend.upsert_resource_checked(&row, Some(expected)).await {
+    match (backend.upsert_resource_checked(
+        &row,
+        Some(expected),
+        crate::state::lock::process_holder(),
+    ))
+    .await
+    {
         Ok(_) => {
             info!(address = %change.address, "Saved upgraded state or marks");
             if let Some(to) = change.save_provider.as_deref() {
@@ -10916,6 +10993,7 @@ async fn save_unchanged_row(
                     &change.address,
                     &stored_provider,
                     to,
+                    crate::state::lock::process_holder(),
                 ))
                 .await?;
             }

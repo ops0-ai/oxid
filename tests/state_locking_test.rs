@@ -459,15 +459,19 @@ async fn workspace_delete_waits_for_live_runs() {
         )
         .await
         .unwrap();
-    b.add_pending_op(&oxid::state::models::PendingOp {
-        id: "op1".into(),
-        workspace_id: dev.clone(),
-        run_id: None,
-        address: "null_resource.a".into(),
-        action: "create".into(),
-        planned_json: None,
-        created_at: chrono::Utc::now().to_rfc3339(),
-    })
+    b.add_pending_op(
+        &oxid::state::models::PendingOp {
+            id: "op1".into(),
+            workspace_id: dev.clone(),
+            run_id: None,
+            address: "null_resource.a".into(),
+            action: "create".into(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        },
+        // The live run journals it under its lock.
+        "someone@elsewhere",
+    )
     .await
     .unwrap();
     for args in [
@@ -523,15 +527,19 @@ async fn import_resource_leaves_a_live_runs_journal_alone() {
         )
         .await
         .unwrap();
-    b.add_pending_op(&oxid::state::models::PendingOp {
-        id: "op1".into(),
-        workspace_id: ws.clone(),
-        run_id: None,
-        address: "time_static.a".into(),
-        action: "create".into(),
-        planned_json: None,
-        created_at: chrono::Utc::now().to_rfc3339(),
-    })
+    b.add_pending_op(
+        &oxid::state::models::PendingOp {
+            id: "op1".into(),
+            workspace_id: ws.clone(),
+            run_id: None,
+            address: "time_static.a".into(),
+            action: "create".into(),
+            planned_json: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        },
+        // The live run journals it under its lock.
+        "someone@elsewhere",
+    )
     .await
     .unwrap();
     let import = [
@@ -687,4 +695,103 @@ async fn a_marks_only_save_is_fenced() {
         .query_row("SELECT sensitive_attrs FROM resources", [], |r| r.get(0))
         .unwrap();
     assert_eq!(marks, "[]");
+}
+
+/// A targeted destroy also locks what depends on its targets in the configuration, when not in
+/// state yet: an apply creating `terraform_data.subnet` from the target (holding its lock) makes
+/// the destroy of `terraform_data.vpc` wait, so state never records the subnet depending on a
+/// destroyed object.
+#[tokio::test]
+async fn targeted_destroy_locks_the_dependents_an_apply_creates() {
+    let dir = project(
+        "resource \"terraform_data\" \"vpc\" {}\n\
+         resource \"terraform_data\" \"subnet\" {\n  input = terraform_data.vpc.id\n}\n",
+    );
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(
+        dir.path(),
+        &["apply", "-auto-approve", "-target=terraform_data.vpc"],
+    ));
+    let creating = hold_lock(dir.path(), "terraform_data.subnet").await;
+    let out = fails(oxid(
+        dir.path(),
+        &["destroy", "-auto-approve", "-target=terraform_data.vpc"],
+    ));
+    assert!(out.contains("terraform_data.subnet"), "{out}");
+    assert_eq!(rows(dir.path()).len(), 1, "{out}");
+    let (b, _) = backend(dir.path()).await;
+    b.release_locks(&creating).await.unwrap();
+    ok(oxid(
+        dir.path(),
+        &["destroy", "-auto-approve", "-target=terraform_data.vpc"],
+    ));
+    assert!(rows(dir.path()).is_empty());
+}
+
+/// The lock holder these tests write as: every state write is fenced by its holder's locks.
+#[allow(dead_code)]
+const H: &str = "test-writer";
+
+/// Writes that set a test up: each under a lock `H` takes on the address for it (none when it
+/// cannot, e.g. `H` holds the workspace's), at the row's current version.
+#[allow(dead_code)]
+#[async_trait::async_trait]
+trait TestWrites {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()>;
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()>;
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()>;
+    /// `H` takes the workspace's lock, with no expiry.
+    async fn lock_all(&self, ws: &str);
+}
+
+#[async_trait::async_trait]
+impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&r.address);
+        let lock = self
+            .acquire_locks(&r.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let version = self.get_resource_versions(&r.workspace_id, address).await?;
+        let done = (self.upsert_resource_checked(r, version.get(&r.address).copied(), H)).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done.map(drop)
+    }
+
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()> {
+        let addresses = [address.to_string()];
+        let lock = self.acquire_locks(ws, &addresses, H, 60).await.ok();
+        let version = self.get_resource_versions(ws, &addresses).await?;
+        let done = match version.get(address) {
+            Some(&v) => self.delete_resource_checked(ws, address, v, H).await,
+            None => Ok(()),
+        };
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&op.address);
+        let lock = self
+            .acquire_locks(&op.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let done = self.add_pending_op(op, H).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn lock_all(&self, ws: &str) {
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        self.acquire_locks(ws, &all, H, 0).await.unwrap();
+    }
 }

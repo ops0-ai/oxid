@@ -566,3 +566,41 @@ fn saved_plans_need_ephemeral_variables_again() {
     ok(oxid_env(d, &["plan", "-out=p2", "-var=e=1"], &[]));
     ok(oxid_env(d, &["apply", "p2"], &[("TF_VAR_e", "2")]));
 }
+
+/// A replacement applies the create plan checked against the approved plan: it is not planned
+/// again, which a provider may answer otherwise (`plan-drift` answers every create plan of the
+/// apply process after its first with another `output`).
+#[test]
+fn a_replacement_applies_the_create_plan_it_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = |v: &str| {
+        format!("resource \"terraform_data\" \"a\" {{\n  input = \"in\"\n  triggers_replace = \"{v}\"\n}}\n")
+    };
+    std::fs::write(d.join("main.tf"), config("1")).unwrap();
+    ok(oxid_env(d, &["init"], &[]));
+    ok(oxid_env(d, &["apply", "-auto-approve"], &[]));
+    std::fs::write(d.join("main.tf"), config("2")).unwrap();
+    ok(oxid_env(d, &["plan", "-out=p"], &[]));
+    let out = ok(oxid_env(
+        d,
+        &["apply", "p"],
+        &[("OXID_TEST_FAULT", "plan-drift:terraform_data")],
+    ));
+    let o = oxid_env(
+        d,
+        &[
+            "query",
+            "SELECT attributes_json FROM resources",
+            "-f",
+            "json",
+        ],
+        &[],
+    );
+    let rows = String::from_utf8_lossy(&o.stdout).to_string();
+    ok(o);
+    let rows: serde_json::Value =
+        serde_json::from_str(rows[rows.find('[').unwrap()..].trim()).unwrap();
+    let output = &rows[0]["attributes_json"]["output"]["\u{0}oxid:typed"][1];
+    assert_eq!(output, "in", "{rows}\n{out}");
+}

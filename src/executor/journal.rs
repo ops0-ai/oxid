@@ -357,7 +357,7 @@ async fn save_queued(
     backend: Arc<dyn StateBackend>,
     ws_id: String,
     run_id: Option<String>,
-    fence: Option<&'static str>,
+    fence: &'static str,
     mut queue: tokio::sync::mpsc::UnboundedReceiver<(Queued, Reply)>,
 ) {
     let run_id = run_id.as_deref();
@@ -614,17 +614,17 @@ pub struct StateWriter {
 }
 
 impl StateWriter {
-    /// Starts the writer task, so it must be called within a Tokio runtime. A run's writes
-    /// (`run_id` given) are fenced by this process's locks (see `StateBackend::commit_change`):
-    /// once the run's lock on an address is gone, nothing more is written there, and its
-    /// journal writes fail, so no new operation is sent.
+    /// Starts the writer task, so it must be called within a Tokio runtime. Its writes are
+    /// fenced by this process's locks (see `StateBackend`): once the run's lock on an address
+    /// is gone, nothing more is written there, and its journal writes fail, so no new
+    /// operation is sent.
     pub fn new(backend: Arc<dyn StateBackend>, ws_id: &str, run_id: Option<&str>) -> Self {
         let (queue, queued) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(save_queued(
             Arc::clone(&backend),
             ws_id.to_string(),
             run_id.map(str::to_string),
-            run_id.map(|_| crate::state::lock::process_holder()),
+            crate::state::lock::process_holder(),
             queued,
         ));
         Self {
@@ -832,6 +832,7 @@ impl StateWriter {
                     "deposed",
                     Some(history_attributes),
                     self.run_id.as_deref(),
+                    crate::state::lock::process_holder(),
                 )
                 .await
         };
@@ -857,7 +858,11 @@ impl StateWriter {
         let Some((id, ..)) = self.ops().remove(address) else {
             return;
         };
-        if let Err(e) = self.backend.remove_pending_op(&id).await {
+        if let Err(e) = (self
+            .backend
+            .remove_pending_op(&id, crate::state::lock::process_holder()))
+        .await
+        {
             tracing::warn!(address, error = %format!("{e:#}"), "Failed to clear the intent journal");
         }
     }
@@ -893,7 +898,10 @@ impl StateWriter {
                 self.failed(&e, None);
                 // Its COMMIT may have landed anyway (`CommitUnknown`): nothing was sent, so
                 // the row would only block the next apply. Best effort.
-                if let Err(clear) = self.backend.remove_pending_op(&pending.id).await {
+                let cleared = self
+                    .backend
+                    .remove_pending_op(&pending.id, crate::state::lock::process_holder());
+                if let Err(clear) = cleared.await {
                     tracing::warn!(address, error = %format!("{clear:#}"), "Failed to clear the intent journal");
                 }
                 return Err(e.context(format!(

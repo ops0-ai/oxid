@@ -465,12 +465,12 @@ async fn test_function_reinstall_after_setup_roles_keeps_enforcement() {
                 clears: JournalClear::Nothing,
                 journal: None,
             },
-            Some(h),
+            h,
         )
         .await
         .unwrap();
     w.backend
-        .set_output(&ws, "", "o", "\"1\"", false, Some(h))
+        .set_output(&ws, "", "o", "\"1\"", false, h)
         .await
         .unwrap();
     let serial = w.backend.workspace_serial(&ws).await.unwrap();
@@ -482,7 +482,7 @@ async fn test_function_reinstall_after_setup_roles_keeps_enforcement() {
     )];
     assert!(w
         .backend
-        .set_outputs_if_serial(&ws, &out, Some(h), serial)
+        .set_outputs_if_serial(&ws, &out, h, serial)
         .await
         .unwrap());
     // The fenced reseal runs (as the owner) and refuses a scoped login, as the old one does.
@@ -520,7 +520,7 @@ async fn test_adopt_lineage_refuses_scoped_resets() {
     let Some(env) = Env::new().await else { return };
     let ws = env.admin.create_workspace("prod").await.unwrap();
     for a in ["terraform_data.a", "terraform_data.b"] {
-        env.admin.upsert_resource(&row(&ws, a)).await.unwrap();
+        env.admin.upsert(&row(&ws, a)).await.unwrap();
     }
     let w = env.writer("w", whole("prod*")).await;
     let run = w
@@ -577,7 +577,7 @@ async fn test_adopt_lineage_refuses_scoped_resets() {
         "provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[{"attributes":{"id":"q1"}}]}]}"#;
     assert_eq!(
         w.backend
-            .import_tfstate(&empty, tfstate)
+            .import_tfstate(&empty, tfstate, h())
             .await
             .unwrap()
             .imported,
@@ -657,7 +657,7 @@ async fn test_scoped_runs_history_and_results_follow_what_was_written() {
         "module.team_b.terraform_data.y",
     );
     for addr in [a, b] {
-        env.admin.upsert_resource(&row(&ws, addr)).await.unwrap();
+        env.admin.upsert(&row(&ws, addr)).await.unwrap();
     }
     let module = |m: &str| ScopeSpec {
         workspace: Some("prod".into()),
@@ -725,7 +725,7 @@ async fn test_scoped_runs_history_and_results_follow_what_was_written() {
                         clears: JournalClear::Nothing,
                         journal: None,
                     },
-                    Some(process_holder()),
+                    process_holder(),
                 )
                 .await
         }
@@ -948,6 +948,7 @@ async fn test_outputs_compare_and_set_sqlite() {
 
 async fn outputs_compare_and_set(b: &dyn StateBackend) {
     let ws = b.create_workspace("w").await.unwrap();
+    b.lock_all(&ws).await;
     let out = |v: &str| {
         vec![(
             "o".to_string(),
@@ -958,17 +959,15 @@ async fn outputs_compare_and_set(b: &dyn StateBackend) {
     };
     let serial = b.workspace_serial(&ws).await.unwrap();
     // Another run writes a row after the evaluation read the rows.
-    b.upsert_resource(&row(&ws, "terraform_data.a"))
-        .await
-        .unwrap();
+    b.upsert(&row(&ws, "terraform_data.a")).await.unwrap();
     assert!(!b
-        .set_outputs_if_serial(&ws, &out("\"stale\""), None, serial)
+        .set_outputs_if_serial(&ws, &out("\"stale\""), h(), serial)
         .await
         .unwrap());
     assert!(b.get_output(&ws, "", "o").await.unwrap().is_none());
     let serial = b.workspace_serial(&ws).await.unwrap();
     assert!(b
-        .set_outputs_if_serial(&ws, &out("\"fresh\""), None, serial)
+        .set_outputs_if_serial(&ws, &out("\"fresh\""), h(), serial)
         .await
         .unwrap());
     let o = b.get_output(&ws, "", "o").await.unwrap().unwrap();
@@ -1072,7 +1071,7 @@ async fn test_writes_work_for_a_serializable_default_role() {
     let w = env.login(&role).await;
     let ws = w.backend.create_workspace("ser").await.unwrap();
     w.backend
-        .upsert_resource(&row(&ws, "terraform_data.a"))
+        .upsert(&row(&ws, "terraform_data.a"))
         .await
         .unwrap();
     env.drop().await;
@@ -1157,6 +1156,7 @@ async fn test_migration_lock_timeout_names_the_blocker() {
 async fn test_lost_commit_reply_is_outcome_unknown() {
     let Some(env) = Env::new().await else { return };
     let ws = env.admin.create_workspace("w").await.unwrap();
+    env.admin.lock_all(&ws).await;
     let r = row(&ws, "terraform_data.a");
     let write = BatchWrite::Change(ChangeCommit {
         workspace_id: &ws,
@@ -1169,7 +1169,7 @@ async fn test_lost_commit_reply_is_outcome_unknown() {
         journal: None,
     });
     std::env::set_var("OXID_TEST_FAULT", "lose-commit-reply:batch");
-    let saved = env.admin.commit_batch(&[write], None).await;
+    let saved = env.admin.commit_batch(&[write], h()).await;
     std::env::remove_var("OXID_TEST_FAULT");
     let e = saved.unwrap_err();
     assert!(e.downcast_ref::<CommitUnknown>().is_some(), "{e:#}");
@@ -1240,4 +1240,75 @@ resource "terraform_data" "a" {
         vec![Some("{\"input\": \"two\"}".to_string())],
         "{err}"
     );
+}
+
+/// The lock holder these tests write as: every state write is fenced by its holder's locks
+/// (this process's, which the writers' locks here are taken as).
+#[allow(dead_code)]
+fn h() -> &'static str {
+    process_holder()
+}
+
+/// Writes that set a test up: each under a lock `h()` takes on the address for it (none when it
+/// cannot, e.g. `h()` holds the workspace's), at the row's current version.
+#[allow(dead_code)]
+#[async_trait::async_trait]
+trait TestWrites {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()>;
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()>;
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()>;
+    /// `h()` takes the workspace's lock, with no expiry.
+    async fn lock_all(&self, ws: &str);
+}
+
+#[async_trait::async_trait]
+impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&r.address);
+        let lock = self
+            .acquire_locks(&r.workspace_id, address, h(), 60)
+            .await
+            .ok();
+        let version = self.get_resource_versions(&r.workspace_id, address).await?;
+        let done = (self.upsert_resource_checked(r, version.get(&r.address).copied(), h())).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done.map(drop)
+    }
+
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()> {
+        let addresses = [address.to_string()];
+        let lock = self.acquire_locks(ws, &addresses, h(), 60).await.ok();
+        let version = self.get_resource_versions(ws, &addresses).await?;
+        let done = match version.get(address) {
+            Some(&v) => self.delete_resource_checked(ws, address, v, h()).await,
+            None => Ok(()),
+        };
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&op.address);
+        let lock = self
+            .acquire_locks(&op.workspace_id, address, h(), 60)
+            .await
+            .ok();
+        let done = self.add_pending_op(op, h()).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn lock_all(&self, ws: &str) {
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        self.acquire_locks(ws, &all, h(), 0).await.unwrap();
+    }
 }

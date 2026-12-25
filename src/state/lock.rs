@@ -1,7 +1,6 @@
-use anyhow::Result;
-
 use super::error::StateError;
 use super::models::WORKSPACE_LOCK_ADDRESS;
+use anyhow::Result;
 
 /// Sort and de-duplicate lock addresses (fixed order avoids lock-order surprises).
 pub(crate) fn normalize_lock_addresses(addresses: &[String]) -> Vec<String> {

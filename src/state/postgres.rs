@@ -725,12 +725,12 @@ impl PostgresBackend {
         }))
     }
 
-    /// `oxid_set_outputs` (design 0008, 22.5) on `conn`.
+    /// `oxid_set_outputs` (design 0008, 22.5) on `conn`, fenced by `fence` for every login.
     async fn set_outputs(
         &self,
         conn: &mut sqlx::PgConnection,
         workspace_id: &str,
-        fence: Option<&str>,
+        fence: &str,
         ops: Vec<serde_json::Value>,
     ) -> Result<()> {
         sqlx::query(&format!(
@@ -738,8 +738,8 @@ impl PostgresBackend {
             self.function("oxid_set_outputs")
         ))
         .bind(workspace_id)
-        .bind(fence.unwrap_or(super::lock::process_holder()))
-        .bind(fence.is_some())
+        .bind(fence)
+        .bind(true)
         .bind(serde_json::Value::Array(ops))
         .execute(conn)
         .await
@@ -748,7 +748,7 @@ impl PostgresBackend {
     }
 
     /// `oxid_adopt_lineage` on `conn`: the workspace's serial at least the state's, and with
-    /// `adopt` (it was empty) the state's lineage.
+    /// `adopt` (it was empty) the state's lineage; fenced by `fence`'s workspace lock.
     async fn adopt_lineage(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -756,15 +756,16 @@ impl PostgresBackend {
         run_id: Option<&str>,
         state: &TfState,
         adopt: bool,
+        fence: &str,
     ) -> Result<()> {
         let lineage = state.lineage.as_deref().filter(|l| adopt && !l.is_empty());
         sqlx::query(&format!(
-            "SELECT {}($1, $2, $3, $4, $5, $6)",
+            "SELECT {}($1, $2, $3, $4, $5, $6, true)",
             self.function("oxid_adopt_lineage")
         ))
         .bind(workspace_id)
         .bind(run_id)
-        .bind(super::lock::process_holder())
+        .bind(fence)
         .bind(lineage)
         .bind(state.serial.unwrap_or(0))
         // Never the function's `fresh` path: it set the serial to the state's even below the
@@ -784,15 +785,14 @@ impl PostgresBackend {
         format!("{}.{name}", self.schema)
     }
 
-    /// `oxid_commit` (design 0008, 22.5) on `ex`: the ops' results, one per op. The holder is
-    /// `fence` or this process's, which the database matches with its locks and run; only
-    /// with `fence` is an unscoped login fenced.
+    /// `oxid_commit` (design 0008, 22.5) on `ex`: the ops' results, one per op. Fenced by
+    /// `fence`, the holder, which the database matches with its locks and run, for every login.
     async fn commit<'e, E: sqlx::PgExecutor<'e>>(
         &self,
         ex: E,
         workspace_id: &str,
         run_id: Option<&str>,
-        fence: Option<&str>,
+        fence: &str,
         ops: Vec<serde_json::Value>,
     ) -> Result<Vec<serde_json::Value>> {
         let out: serde_json::Value = sqlx::query_scalar(&format!(
@@ -801,8 +801,8 @@ impl PostgresBackend {
         ))
         .bind(workspace_id)
         .bind(run_id)
-        .bind(fence.unwrap_or(super::lock::process_holder()))
-        .bind(fence.is_some())
+        .bind(fence)
+        .bind(true)
         .bind(serde_json::Value::Array(ops))
         .fetch_one(ex)
         .await
@@ -1871,9 +1871,10 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         pin: Option<&Pin>,
         only_if: Option<&str>,
+        fence: &str,
     ) -> Result<bool> {
         Ok(sqlx::query_scalar(&format!(
-            "SELECT {}($1, $2, $3, $4, $5)",
+            "SELECT {}($1, $2, $3, $4, $5, $6)",
             self.function("oxid_set_pin")
         ))
         .bind(workspace_id)
@@ -1881,6 +1882,7 @@ impl StateBackend for PostgresBackend {
         .bind(pin.and_then(|p| p.tree.as_ref()))
         .bind(pin.is_some_and(|p| p.advance))
         .bind(only_if)
+        .bind(fence)
         .fetch_one(&self.pool)
         .await
         .map_err(write_error)?)
@@ -2027,24 +2029,6 @@ impl StateBackend for PostgresBackend {
         Ok(rows.pop())
     }
 
-    async fn upsert_resource(&self, resource: &ResourceState) -> Result<()> {
-        let k = keys::write_keys(self, &resource.workspace_id).await?;
-        let resource = &*crypto::seal_resource(k.as_deref(), resource)?;
-        let op = row_op(resource, serde_json::json!("any"), None);
-        self.commit(&self.pool, &resource.workspace_id, None, None, vec![op])
-            .await?;
-        Ok(())
-    }
-
-    async fn delete_resource(&self, workspace_id: &str, address: &str) -> Result<()> {
-        let op = serde_json::json!({
-            "op": "change", "address": address, "write": "delete", "expected": "any",
-        });
-        self.commit(&self.pool, workspace_id, None, None, vec![op])
-            .await?;
-        Ok(())
-    }
-
     async fn list_resources(
         &self,
         workspace_id: &str,
@@ -2108,6 +2092,7 @@ impl StateBackend for PostgresBackend {
         &self,
         resource_id: &str,
         depends_on: &[(String, String)],
+        fence: &str,
     ) -> Result<()> {
         let ws: String = sqlx::query_scalar("SELECT workspace_id FROM resources WHERE id = $1")
             .bind(resource_id)
@@ -2117,7 +2102,7 @@ impl StateBackend for PostgresBackend {
         let op = serde_json::json!({
             "op": "deps", "resource_id": resource_id, "depends_on": depends_on,
         });
-        self.commit(&self.pool, &ws, None, None, vec![op]).await?;
+        self.commit(&self.pool, &ws, None, fence, vec![op]).await?;
         Ok(())
     }
 
@@ -2314,12 +2299,13 @@ impl StateBackend for PostgresBackend {
         &self,
         r: &ResourceState,
         expected_version: Option<i64>,
+        fence: &str,
     ) -> Result<i64> {
         let k = keys::write_keys(self, &r.workspace_id).await?;
         let r = &*crypto::seal_resource(k.as_deref(), r)?;
         let op = row_op(r, serde_json::json!(expected_version), None);
         let out = self
-            .commit(&self.pool, &r.workspace_id, None, None, vec![op])
+            .commit(&self.pool, &r.workspace_id, None, fence, vec![op])
             .await?;
         version_of(&out, 0)
     }
@@ -2329,16 +2315,22 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         address: &str,
         expected_version: i64,
+        fence: &str,
     ) -> Result<()> {
         let op = serde_json::json!({
             "op": "change", "address": address, "write": "delete", "expected": expected_version,
         });
-        self.commit(&self.pool, workspace_id, None, None, vec![op])
+        self.commit(&self.pool, workspace_id, None, fence, vec![op])
             .await?;
         Ok(())
     }
 
-    async fn move_resources(&self, workspace_id: &str, moves: &[Move]) -> Result<Vec<i64>> {
+    async fn move_resources(
+        &self,
+        workspace_id: &str,
+        moves: &[Move],
+        fence: &str,
+    ) -> Result<Vec<i64>> {
         let k = keys::write_keys(self, workspace_id).await?;
         let mut ops = Vec::with_capacity(moves.len());
         let mut rebound = Vec::new();
@@ -2396,7 +2388,7 @@ impl StateBackend for PostgresBackend {
         // History stays at the old address; the function appends a `move` row at the new one
         // (design 0008, 22.5 rule 8).
         let out = self
-            .commit(&self.pool, workspace_id, None, None, ops)
+            .commit(&self.pool, workspace_id, None, fence, ops)
             .await?;
         (0..moves.len())
             .map(|i| match rebound.iter().find(|(m, _)| *m == i) {
@@ -2408,16 +2400,16 @@ impl StateBackend for PostgresBackend {
 
     // ─── Intent journal ─────────────────────────────────────────────────────
 
-    async fn add_pending_op(&self, op: &PendingOp) -> Result<()> {
+    async fn add_pending_op(&self, op: &PendingOp, fence: &str) -> Result<()> {
         let k = keys::write_keys(self, &op.workspace_id).await?;
         let op = &*crypto::seal_op(k.as_deref(), op)?;
         let add = serde_json::json!({"op": "journal_add", "journal": journal_op(op)});
-        self.commit(&self.pool, &op.workspace_id, None, None, vec![add])
+        self.commit(&self.pool, &op.workspace_id, None, fence, vec![add])
             .await?;
         Ok(())
     }
 
-    async fn remove_pending_op(&self, id: &str) -> Result<()> {
+    async fn remove_pending_op(&self, id: &str, fence: &str) -> Result<()> {
         // Its workspace, for the function's checks (gone: nothing to remove).
         let ws: Option<String> =
             sqlx::query_scalar("SELECT workspace_id FROM pending_ops WHERE id = $1")
@@ -2426,7 +2418,7 @@ impl StateBackend for PostgresBackend {
                 .await?;
         if let Some(ws) = ws {
             let clear = serde_json::json!({"op": "journal_clear", "id": id});
-            self.commit(&self.pool, &ws, None, None, vec![clear])
+            self.commit(&self.pool, &ws, None, fence, vec![clear])
                 .await?;
         }
         Ok(())
@@ -2451,19 +2443,21 @@ impl StateBackend for PostgresBackend {
         Ok(rows)
     }
 
-    async fn clear_pending_ops(&self, workspace_id: &str, address: &str) -> Result<usize> {
-        let clear = serde_json::json!({"op": "journal_clear", "address": address});
+    async fn clear_pending_ops(
+        &self,
+        workspace_id: &str,
+        address: &str,
+        all: bool,
+        fence: &str,
+    ) -> Result<usize> {
+        let clear = serde_json::json!({"op": "journal_clear", "address": address, "all": all});
         let out = self
-            .commit(&self.pool, workspace_id, None, None, vec![clear])
+            .commit(&self.pool, workspace_id, None, fence, vec![clear])
             .await?;
         Ok(version_of(&out, 0).unwrap_or(0) as usize)
     }
 
-    async fn commit_change(
-        &self,
-        c: &ChangeCommit<'_>,
-        fence: Option<&str>,
-    ) -> Result<Option<i64>> {
+    async fn commit_change(&self, c: &ChangeCommit<'_>, fence: &str) -> Result<Option<i64>> {
         let sealed = keys::seal_batch(self, &[BatchWrite::Change(*c)]).await?;
         let c = &crypto::sealed_commit(&sealed[0], c);
         let out = self
@@ -2481,7 +2475,7 @@ impl StateBackend for PostgresBackend {
     async fn commit_batch(
         &self,
         writes: &[BatchWrite<'_>],
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<Vec<Option<i64>>> {
         let sealed = keys::seal_batch(self, writes).await?;
         let writes = &crypto::sealed_batch(&sealed, writes);
@@ -2534,7 +2528,7 @@ impl StateBackend for PostgresBackend {
         from: &str,
         to: &str,
         run_id: Option<&str>,
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<Vec<String>> {
         let (from, to) = provider_pair(from, to)?;
         // The rows are read under the caller's locks; each op checks the value read (an
@@ -2576,10 +2570,11 @@ impl StateBackend for PostgresBackend {
         address: &str,
         from: &str,
         to: &str,
+        fence: &str,
     ) -> Result<()> {
         // The write `replace_provider` makes, for one row.
         let op = serde_json::json!({"op": "provider", "address": address, "from": from, "to": to});
-        self.commit(&self.pool, workspace_id, None, None, vec![op])
+        self.commit(&self.pool, workspace_id, None, fence, vec![op])
             .await
             .map_err(|e| match e.downcast_ref::<StateError>() {
                 Some(StateError::StaleResource { address, .. }) => {
@@ -2600,7 +2595,7 @@ impl StateBackend for PostgresBackend {
         value: &str,
         sensitive: bool,
         output_type: Option<&str>,
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<()> {
         let k = keys::write_keys(self, workspace_id).await?;
         // Without one given, the type an import stored is kept while the value stays the
@@ -2689,7 +2684,7 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         module_path: &str,
         keep: &[String],
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<()> {
         let op = serde_json::json!({"op": "retain", "module_path": module_path, "keep": keep});
         self.set_outputs(
@@ -2714,7 +2709,7 @@ impl StateBackend for PostgresBackend {
         &self,
         workspace_id: &str,
         outputs: &[(String, String, bool, String)],
-        fence: Option<&str>,
+        fence: &str,
         serial: i64,
     ) -> Result<bool> {
         let k = keys::write_keys(self, workspace_id).await?;
@@ -2732,8 +2727,8 @@ impl StateBackend for PostgresBackend {
             self.function("oxid_set_outputs")
         ))
         .bind(workspace_id)
-        .bind(fence.unwrap_or(super::lock::process_holder()))
-        .bind(fence.is_some())
+        .bind(fence)
+        .bind(true)
         .bind(serde_json::Value::Array(ops))
         .bind(serial)
         .fetch_one(&mut *conn)
@@ -2741,12 +2736,17 @@ impl StateBackend for PostgresBackend {
         .map_err(write_error)?)
     }
 
-    async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()> {
+    async fn clear_outputs(
+        &self,
+        workspace_id: &str,
+        module_path: &str,
+        fence: &str,
+    ) -> Result<()> {
         let op = serde_json::json!({"op": "clear", "module_path": module_path});
         self.set_outputs(
             &mut *self.pool.acquire().await?,
             workspace_id,
-            None,
+            fence,
             vec![op],
         )
         .await
@@ -2938,6 +2938,7 @@ impl StateBackend for PostgresBackend {
         action: &str,
         attributes_json: Option<&str>,
         run_id: Option<&str>,
+        fence: &str,
     ) -> Result<()> {
         let k = keys::write_keys(self, workspace_id).await?;
         let attributes_json = crypto::seal_history(k.as_deref(), address, attributes_json, &[])?;
@@ -2946,7 +2947,7 @@ impl StateBackend for PostgresBackend {
             "op": "history", "address": address, "action": action,
             "attributes": attributes_json.as_deref().map(parse_json),
         });
-        self.commit(&self.pool, workspace_id, run_id, None, vec![op])
+        self.commit(&self.pool, workspace_id, run_id, fence, vec![op])
             .await?;
         Ok(())
     }
@@ -3145,7 +3146,12 @@ impl StateBackend for PostgresBackend {
 
     // ─── Import ─────────────────────────────────────────────────────────────
 
-    async fn import_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<ImportResult> {
+    async fn import_tfstate(
+        &self,
+        workspace_id: &str,
+        state_json: &str,
+        fence: &str,
+    ) -> Result<ImportResult> {
         let state = TfState::parse(state_json)?;
         let k = keys::write_keys(self, workspace_id).await?;
         // Also the workspace's stored secrets: an import evaluates no configuration.
@@ -3158,6 +3164,7 @@ impl StateBackend for PostgresBackend {
         let now = Self::now_dt().to_rfc3339();
         // One transaction: a row that fails fails the import, which then writes nothing.
         let mut tx = self.pool.begin().await?;
+        refuse_lineage_taken(&mut tx, workspace_id, &state).await?;
         let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
             "SELECT address, module_path, resource_type, provider_source, attributes_json::text
              FROM resources WHERE workspace_id = $1 AND resource_mode = 'managed'",
@@ -3233,19 +3240,26 @@ impl StateBackend for PostgresBackend {
             );
         }
         if !ops.is_empty() {
-            self.commit(&mut *tx, workspace_id, None, None, ops)
+            self.commit(&mut *tx, workspace_id, None, fence, ops)
                 .await
                 .context("Failed to import the state")?;
         }
         if !outputs.is_empty() {
-            self.set_outputs(&mut tx, workspace_id, None, outputs)
+            self.set_outputs(&mut tx, workspace_id, fence, outputs)
                 .await
                 .context("Failed to import the state's outputs")?;
         }
         // An empty workspace takes the state's lineage, and every one its serial at least
         // (design 0008, 10.3): `state export` then hands it back without `-force`.
-        self.adopt_lineage(&mut tx, workspace_id, None, &state, existing.is_empty())
-            .await?;
+        self.adopt_lineage(
+            &mut tx,
+            workspace_id,
+            None,
+            &state,
+            existing.is_empty(),
+            fence,
+        )
+        .await?;
         tx.commit().await?;
         Ok(ImportResult {
             imported,
@@ -3259,6 +3273,7 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         state_json: &str,
         run_id: Option<&str>,
+        fence: &str,
     ) -> Result<SyncResult> {
         let state = TfState::parse(state_json)?;
         let k = keys::write_keys(self, workspace_id).await?;
@@ -3272,6 +3287,7 @@ impl StateBackend for PostgresBackend {
         let mut seen = std::collections::HashSet::new();
         // One transaction: a row that fails fails the sync, which then writes nothing.
         let mut tx = self.pool.begin().await?;
+        refuse_lineage_taken(&mut tx, workspace_id, &state).await?;
         let adopt: bool = !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM resources WHERE workspace_id = $1)",
         )
@@ -3364,6 +3380,24 @@ impl StateBackend for PostgresBackend {
                 .with_context(|| format!("Failed to sync output \"{name}\""))?,
             );
         }
+        // Outputs and deposed objects no longer in the state file go too: the deposed set is
+        // the state's (journaled in this run), not added to.
+        let names: Vec<&String> = state.outputs.keys().collect();
+        outputs.push(serde_json::json!({"op": "retain", "module_path": "", "keep": names}));
+        let deposed: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM pending_ops WHERE workspace_id = $1 AND action = $2",
+        )
+        .bind(workspace_id)
+        .bind(DEPOSED_ACTION)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut journal: Vec<serde_json::Value> = (deposed.iter())
+            .map(|id| serde_json::json!({"op": "journal_clear", "id": id}))
+            .collect();
+        for op in state.deposed_ops(workspace_id, run_id) {
+            let op = crypto::seal_op(k, &op)?;
+            journal.push(serde_json::json!({"op": "journal_add", "journal": journal_op(&op)}));
+        }
         // Rows no longer in the state file are removed.
         let stored: Vec<String> =
             sqlx::query_scalar("SELECT address FROM resources WHERE workspace_id = $1")
@@ -3378,17 +3412,16 @@ impl StateBackend for PostgresBackend {
             }));
             removed += 1;
         }
+        ops.extend(journal);
         if !ops.is_empty() {
-            self.commit(&mut *tx, workspace_id, run_id, None, ops)
+            self.commit(&mut *tx, workspace_id, run_id, fence, ops)
                 .await
                 .context("Failed to sync the state")?;
         }
-        if !outputs.is_empty() {
-            self.set_outputs(&mut tx, workspace_id, None, outputs)
-                .await
-                .context("Failed to sync the state's outputs")?;
-        }
-        self.adopt_lineage(&mut tx, workspace_id, run_id, &state, adopt)
+        self.set_outputs(&mut tx, workspace_id, fence, outputs)
+            .await
+            .context("Failed to sync the state's outputs")?;
+        self.adopt_lineage(&mut tx, workspace_id, run_id, &state, adopt, fence)
             .await?;
         tx.commit().await?;
         Ok(SyncResult {
@@ -3440,14 +3473,15 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         lineage: &str,
         serial: i64,
+        fence: &str,
     ) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query(&format!(
-            "SELECT {}($1, NULL, $2, $3, $4, false)",
+            "SELECT {}($1, NULL, $2, $3, $4, false, true)",
             self.function("oxid_adopt_lineage")
         ))
         .bind(workspace_id)
-        .bind(super::lock::process_holder())
+        .bind(fence)
         .bind(lineage)
         .bind(serial)
         .execute(&mut *conn)
@@ -4201,7 +4235,7 @@ fn change_op(c: &ChangeCommit<'_>) -> serde_json::Value {
         "history_attributes": c.history_attributes.map(parse_json),
         "clears": match c.clears {
             JournalClear::Op(id) => serde_json::json!({ "op": id }),
-            JournalClear::Address => serde_json::json!("address"),
+            JournalClear::Address => serde_json::json!("operations"),
             JournalClear::Nothing => serde_json::Value::Null,
         },
         "journal": c.journal.map(journal_op),
@@ -4213,6 +4247,40 @@ fn version_of(out: &[serde_json::Value], i: usize) -> Result<i64> {
     out.get(i)
         .and_then(serde_json::Value::as_i64)
         .context("the state write returned no version")
+}
+
+/// Refuse, in an import's or sync's transaction, a state whose lineage another workspace took:
+/// one whose run imported it, or whose import of it committed while its run still runs. Under
+/// a transaction-scoped advisory lock on the lineage, which the other import holds until it
+/// commits (and with it the lineage it adopts): two imports of one state cannot both pass.
+async fn refuse_lineage_taken(
+    tx: &mut sqlx::PgConnection,
+    workspace_id: &str,
+    state: &TfState,
+) -> Result<()> {
+    let Some(lineage) = state.lineage.as_deref().filter(|l| !l.is_empty()) else {
+        return Ok(());
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oxid lineage ' || $1))")
+        .bind(lineage)
+        .execute(&mut *tx)
+        .await?;
+    let other: Option<String> = sqlx::query_scalar(
+        "SELECT w.name FROM workspaces w
+         WHERE w.id <> $2 AND EXISTS (
+           SELECT 1 FROM runs r WHERE r.workspace_id = w.id
+             AND r.provenance_json #>> '{state_source,lineage}' = $1
+             AND (r.status = 'succeeded' OR (r.status = 'running' AND w.lineage = $1)))
+         ORDER BY w.name LIMIT 1",
+    )
+    .bind(lineage)
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match other {
+        Some(name) => Err(super::error::Refused::lineage_taken(lineage, &name)),
+        None => Ok(()),
+    }
 }
 
 /// A Terraform state instance as a new row at `address`.
