@@ -335,6 +335,9 @@ resource "terraform_data" "a" {{
     destination = "{d}/copy.txt"
   }}
   provisioner "remote-exec" {{
+    inline = ["echo mode-$(stat -c %a \"$0\")"]
+  }}
+  provisioner "remote-exec" {{
     inline = ["cd {d} && find . | sort", "cat c.txt"]
   }}
 }}
@@ -361,6 +364,14 @@ resource "terraform_data" "a" {{
             "hello",
             "err",
         ],
+        "{out}"
+    );
+    // The uploaded script is owner-only, and the unpinned host is warned about once.
+    assert!(shown.iter().any(|l| l == "mode-700"), "{out}");
+    assert_eq!(
+        out.matches("warning: connection to 127.0.0.1: neither host_key nor bastion_host_key")
+            .count(),
+        1,
         "{out}"
     );
     for line in ["from-script", "second"] {
@@ -623,6 +634,7 @@ resource "terraform_data" "jump" {{
         out.contains("terraform_data.good (remote-exec):   Checking Host Key: true"),
         "{out}"
     );
+    assert!(!out.contains("neither host_key"), "{out}");
     assert!(
         out.contains(&format!(
             "terraform_data.bad: remote-exec provisioner error: timeout - last error: SSH \

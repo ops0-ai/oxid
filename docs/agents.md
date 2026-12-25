@@ -70,11 +70,19 @@ agent applies it. See [state and safety](state-and-safety.md#provisioners-run-wh
 
 oxid is in agent mode when `OXID_AGENT_ID` is set, or when it detects an agent runtime (the
 variables Claude Code, Gemini CLI, Cursor, Codex or `AI_AGENT` set; `OXID_AGENT_DETECT=0` turns
-detection off). In agent mode these are refused, for a person to run instead:
+detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
+`provenance_json`). In agent mode these are refused, for a person to run instead:
 
 - `-allow-stale` and `-allow-stale-for` (overriding the stale-config guard), `apply -take-over`,
   `-force` on `oxid state export` and `oxid apply` (overriding the `backend_changed` check),
   `oxid workspace pin` and `unpin`: `approval_required`;
+- from 0.11.2, also `approval_required`: `-adopt-lineage`, `-allow-empty-state`,
+  `-allow-shared-objects`, `oxid sync`, `oxid import tfstate`, `oxid workspace delete -force`,
+  `oxid state rm`, `mv`, `unlock -run`, `pending clear`, `export`, `recover`,
+  `replace-provider`, `setup-roles`, `setup-query-role`, `grant-writer` and `revoke-writer`,
+  `OXID_INSECURE_SKIP_PROVIDER_SIGNATURE`, a `dev_overrides` entry of the CLI configuration, and
+  installing a provider the lock file does not name from a local directory (`-plugin-dir`, a
+  `filesystem_mirror`);
 - `oxid state encryption rotate-key`, `rekey` and `disable`: `human_only_command`.
 
 A `stale_config` refusal tells the agent to rebase onto the commits that wrote the resources, or

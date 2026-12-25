@@ -1,0 +1,1 @@
+setproduct(toset([10, 9]), ["x"])

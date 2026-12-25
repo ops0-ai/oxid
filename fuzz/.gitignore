@@ -1,0 +1,4 @@
+target/
+artifacts/
+coverage/
+# libFuzzer adds what it finds to corpus/; only the committed seeds belong in git.

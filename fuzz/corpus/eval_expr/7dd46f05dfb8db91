@@ -1,0 +1,1 @@
+concat([var.s], [terraform_data.u.output])

@@ -80,8 +80,16 @@ change: they decrypt with the key.
   Use separate workspaces for teams that must not read each other's secrets.
 - Code running as the same user during a run (a provider, a provisioner) sees the plain values
   it is sent.
-- Rolling back or deleting rows is not detected. History values are bound to their resource's
-  address, not to the history row: one can be swapped with another of the same resource.
+- Rolling back or deleting rows is not detected. Values are bound to their slot (workspace,
+  row address, column, attribute), not to a row version: someone who can write the database can
+  put back an older ciphertext of the same attribute. History values are bound to their
+  resource's address, not to the history row: one can be swapped with another of the same
+  resource.
+- Someone who can write the database and may only **encrypt** with the KMS key (AWS `Encrypt`,
+  OpenBao transit `encrypt` or `datakey`, an external key provider's encrypt side) can add a key
+  row wrapping a data key they know and make it current: later writes are then sealed with it.
+  Grant encrypt rights on the key as carefully as decrypt rights. Passphrase mode is not
+  affected.
 - Backups, snapshots, replicas and WAL archives taken before a workspace was encrypted keep
   their plain text.
 - Run records (`runs`), lock rows and the attribution columns are not encrypted.
@@ -122,14 +130,17 @@ Nothing falls back to plain text, and nothing is written, when a key is wrong or
 | `encryption_key_missing` | the workspace is encrypted and no configured key opens it (also when its key row was deleted while encrypted values remain) |
 | `encryption_key_invalid` | the configured key is not the one it was encrypted with (a wrong passphrase) |
 | `encryption_key_mismatch` | the database's key table names another KMS key or mode than this runner's, or has a second current key |
-| `encryption_value_invalid` | a stored value was changed or copied to another row by hand; plain provider private data or a plain errored file in an encrypted workspace; in `full` mode, a plain value written over a ciphertext |
+| `encryption_value_invalid` | a stored value was changed or copied to another row by hand; plain provider private data or a plain errored file in an encrypted workspace; in `full` mode, a plain value written over a ciphertext, also in history or a pending operation (0.11.2) |
 | `encryption_enforced` | `enforced = true` and the workspace is not encrypted |
 
 A plain plan file for an encrypted workspace is refused as `plan_file_invalid`. In `sensitive`
 mode, a plain value written by hand over a ciphertext is not detected.
 
-Known gap: deleting the key row of a workspace that holds no encrypted value yet makes it a plain
-workspace (oxid warns). `enforced = true` refuses its writes.
+Known gap: deleting the key rows of a workspace and the encrypted values it holds (in its rows,
+history, journal and outputs) makes it a plain workspace: oxid warns and stores new secrets in
+plain text. Anyone who can write the database can remove any sign kept there, so set
+`enforced = true` (in the block, or `TF_ENCRYPTION`) on every runner of an encrypted
+workspace: its writes are then refused instead.
 
 ## Commands
 

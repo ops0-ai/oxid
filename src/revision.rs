@@ -180,7 +180,7 @@ pub fn is_object_id(s: &str) -> bool {
 }
 
 /// `git -C dir args`: its exit code and stdout, `None` when it could not run or timed out.
-async fn git(dir: &Path, args: &[&str]) -> Option<(i32, String)> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Option<(i32, String)> {
     let (code, out) = git_raw(dir, args, None).await?;
     Some((code, String::from_utf8_lossy(&out).into_owned()))
 }

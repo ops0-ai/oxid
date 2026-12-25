@@ -331,6 +331,10 @@ fn recover_compares_the_status(db: &Db) {
     // The same object and status now: already saved, nothing written.
     let out = ok(oxid(db, d, &["state", "recover", "errored.json"]));
     assert!(out.contains("Recovered 0 object change(s)"), "{out}");
+    // #168: only into the workspace the file names, which must be the selected one.
+    ok(oxid(db, d, &["workspace", "new", "other"]));
+    let out = fails(oxid(db, d, &["state", "recover", "errored.json"]));
+    assert!(out.contains("not of the selected workspace"), "{out}");
 }
 both!(
     recover_compares_the_status,

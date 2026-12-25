@@ -701,6 +701,11 @@ fn test_refused_source_forms() {
             "invalid git ref",
         ),
         ("git::ssh://-oProxyCommand=x/r", "invalid host"),
+        ("git::ssh://-oProxyCommand=x@h/r.git", "invalid user name"),
+        (
+            "git::ssh://a%20-oProxyCommand=x@h/r.git",
+            "invalid user name",
+        ),
         ("https://example.com/m.tar.bz2", "only .zip and .tar.gz"),
         ("https://example.com/m.tar.xz", "only .zip and .tar.gz"),
         (
@@ -805,6 +810,34 @@ fn test_git_sha_fallback_and_branch_pin() {
     assert!(p.path().join(".terraform/modules/g/third.tf").exists());
 }
 
+/// A `core.fsmonitor` command in the user's git config does not run when a module is fetched.
+#[cfg(unix)]
+#[test]
+fn test_git_fetch_runs_no_fsmonitor() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = git_repo(&[("main.tf", CHILD)]);
+    let p = Project::new(&format!(
+        "module \"g\" {{\n  source = \"git::{}\"\n}}\n",
+        file_url(repo.path())
+    ));
+    let marker = p.home.path().join("fsmonitor-ran");
+    let hook = p.home.path().join("hook.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        p.home.path().join(".gitconfig"),
+        format!("[core]\n\tfsmonitor = {}\n", hook.display()),
+    )
+    .unwrap();
+    p.init_ok(&[]);
+    assert!(p.path().join(".terraform/modules/g/main.tf").exists());
+    assert!(!marker.exists(), "the configured fsmonitor ran");
+}
+
 #[cfg(unix)]
 #[test]
 fn test_git_escaping_symlink_refused() {
@@ -840,6 +873,37 @@ fn test_terraform_get_subdir_through_escaping_symlink_refused() {
     ));
     let e = p.init_err();
     assert!(e.contains("outside"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(victim.path().join("target/keep.tf")).unwrap(),
+        CHILD
+    );
+    assert!(!p.path().join(".terraform/modules/m").exists());
+}
+
+/// #180: the same on Windows, with a directory symlink committed (a junction cannot be): the
+/// fetch fails and the directory it names survives, whether git checks it out as a link or as
+/// a file.
+#[cfg(windows)]
+#[test]
+fn test_terraform_get_subdir_through_escaping_link_refused_on_windows() {
+    let victim = tempfile::tempdir().unwrap();
+    std::fs::create_dir(victim.path().join("target")).unwrap();
+    std::fs::write(victim.path().join("target/keep.tf"), CHILD).unwrap();
+    let repo = git_repo(&[("main.tf", CHILD)]);
+    if std::os::windows::fs::symlink_dir(victim.path(), repo.path().join("a")).is_err() {
+        eprintln!("skipped: creating a directory symlink needs Developer Mode or admin");
+        return;
+    }
+    git(repo.path(), &["-c", "core.symlinks=true", "add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "evil"]);
+    let server = Server::start();
+    let location = format!("git::{}//a/target", file_url(repo.path()));
+    server.route("/m", 200, &[("X-Terraform-Get", &location)], b"");
+    let p = Project::new(&format!(
+        "module \"m\" {{\n  source = \"http://{}/m\"\n}}\n",
+        server.host()
+    ));
+    p.init_err();
     assert_eq!(
         std::fs::read_to_string(victim.path().join("target/keep.tf")).unwrap(),
         CHILD
@@ -1105,6 +1169,37 @@ fn test_netrc_login_sent_to_downloads_only() {
     assert!(!text.contains("pw-secret"), "{text}");
     for seen in server.seen() {
         let want = (seen.path == "/m.zip").then_some("Basic dXNlcjpwdy1zZWNyZXQ=");
+        assert_eq!(seen.auth.as_deref(), want, "{seen:?}");
+    }
+}
+
+/// netrc's `default` login goes only to the host the configuration names: not to one a
+/// registry's `X-Terraform-Get` answer names.
+#[test]
+fn test_netrc_default_login_only_for_configured_hosts() {
+    let server = Server::start();
+    server.registry("/v1/modules/", "acme/m/null", &["1.0.0"]);
+    let zip = zip_of(&[("main.tf", CHILD.as_bytes())]);
+    server.route("/m.zip", 200, &[], &zip);
+    server.route("/direct.zip", 200, &[], &zip);
+    server.route(
+        "/v1/modules/acme/m/null/1.0.0/download",
+        204,
+        &[("X-Terraform-Get", "/m.zip")],
+        b"",
+    );
+    let p = Project::new(&format!(
+        "{}module \"d\" {{\n  source = \"http://{}/direct.zip\"\n}}\n",
+        registry_main(&server.host(), "1.0.0"),
+        server.host()
+    ));
+    let netrc = p.home.path().join("netrc");
+    std::fs::write(&netrc, "default login user password pw-secret\n").unwrap();
+    let out = p.oxid(&["init"]).env("NETRC", &netrc).output().unwrap();
+    let text = output_text(&out);
+    assert!(out.status.success(), "{text}");
+    for seen in server.seen() {
+        let want = (seen.path == "/direct.zip").then_some("Basic dXNlcjpwdy1zZWNyZXQ=");
         assert_eq!(seen.auth.as_deref(), want, "{seen:?}");
     }
 }

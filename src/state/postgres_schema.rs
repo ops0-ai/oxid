@@ -311,7 +311,7 @@ pub const PG_FUNCTIONS_SQL: &str = include_str!("postgres_functions.sql");
 /// number, so older 0.11 binaries (bundle 1, no version recorded) keep opening the database;
 /// the bundle keeps every signature they call. Recorded as the comment of `oxid_commit`
 /// (`FUNCTIONS_COMMENT` and the version), which no older binary touches.
-pub const PG_FUNCTIONS_VERSION: i64 = 2;
+pub const PG_FUNCTIONS_VERSION: i64 = 3;
 
 /// The comment that records the bundle's version, before the number.
 pub const FUNCTIONS_COMMENT: &str = "oxid write functions ";

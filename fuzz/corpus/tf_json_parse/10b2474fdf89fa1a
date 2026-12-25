@@ -1,0 +1,9 @@
+{
+  "resource": {
+    "terraform_data": {
+      "j": { "input": { "k": "json" } },
+      "counted": { "count": 2 }
+    }
+  },
+  "output": { "o": { "value": "json-output" } }
+}

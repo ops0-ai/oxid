@@ -1,0 +1,14 @@
+key_provider "pbkdf2" "main" {
+  passphrase               = "another-long-passphrase"
+  hash_function            = "sha256"
+  iterations               = 200000
+  key_length               = 16
+  encrypted_metadata_alias = "custom"
+}
+method "aes_gcm" "main" {
+  keys = key_provider.pbkdf2.main
+  aad  = [1, 2, 3]
+}
+state {
+  method = method.aes_gcm.main
+}

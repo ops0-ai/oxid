@@ -1,0 +1,1 @@
+can(regex("^\\$2a\\$10\\$[./A-Za-z0-9]{53}$", bcrypt("hello")))

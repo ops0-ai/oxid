@@ -1,0 +1,1 @@
+zipmap(["a", terraform_data.u.output], ["x", "y"])

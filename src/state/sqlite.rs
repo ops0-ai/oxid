@@ -1567,7 +1567,25 @@ impl StateBackend for SqliteBackend {
             | AuthAction::Recursive => Authorization::Allow,
             _ => Authorization::Deny,
         }))?;
-        query_read_only(&isolated, sql)
+        // A runaway query (a recursive CTE without an end) is interrupted at its deadline.
+        let timeout = super::query::query_timeout()?;
+        let deadline = std::time::Instant::now().checked_add(timeout); // none: no limit
+        isolated.progress_handler(
+            10_000,
+            Some(move || deadline.is_some_and(|d| std::time::Instant::now() > d)),
+        )?;
+        query_read_only(&isolated, sql).map_err(|e| match e.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::SqliteFailure(f, _))
+                if f.code == rusqlite::ErrorCode::OperationInterrupted =>
+            {
+                anyhow::anyhow!(
+                    "the query ran longer than {timeout:?} and was stopped (set \
+                     {} to allow more)",
+                    super::query::QUERY_TIMEOUT_ENV
+                )
+            }
+            _ => e,
+        })
     }
 
     async fn query_schema(&self) -> Result<Vec<(String, Vec<String>)>> {
@@ -2450,8 +2468,14 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<ser
     })?;
 
     // A row that fails to step (e.g. a function error) fails the query, not drops the row.
-    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((column_names, rows))
+    let mut out = Vec::new();
+    let mut budget = super::query::ResultBudget::default();
+    for row in rows {
+        let row = row?;
+        budget.add(&row)?;
+        out.push(row);
+    }
+    Ok((column_names, out))
 }
 
 fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {

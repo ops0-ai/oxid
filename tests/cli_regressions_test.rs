@@ -4018,8 +4018,15 @@ fn workspace_names_must_be_url_safe() {
     let list = ok(oxid(dir.path(), &["workspace", "list"]));
     assert!(!list.contains("dev"), "{list}");
 
-    // What OpenTofu allows: letters, digits and - _ . ~ $ & + : = @
-    let allowed = "a-b_c.d~e$f&g+h:i=j@k";
+    // What OpenTofu allows: letters, digits and - _ . ~ $ & + : = @; oxid creates none with
+    // `:` (#179: a drive or stream on Windows).
+    let o = oxid(dir.path(), &["workspace", "new", "h:i"]);
+    assert!(
+        !o.status.success() && text(&o).contains("may not hold `:`"),
+        "{}",
+        text(&o)
+    );
+    let allowed = "a-b_c.d~e$f&g+h=j@k";
     ok(oxid(dir.path(), &["workspace", "new", allowed]));
     std::fs::write(dir.path().join(".oxid/.workspace"), format!("{allowed}\n")).unwrap();
     let list = ok(oxid(dir.path(), &["workspace", "list"]));
@@ -6494,6 +6501,39 @@ fn init_hints_at_gitignore_in_a_repository() {
     std::fs::write(dir.path().join(".gitignore"), ".oxid/\n").unwrap();
     let out = ok(oxid(dir.path(), &["init"]));
     assert!(!out.contains(".gitignore"), "{out}");
+}
+
+/// The gitignore hint's git runs no command the repository's config names (`core.fsmonitor`).
+#[cfg(unix)]
+#[test]
+fn gitignore_hint_does_not_run_the_repositorys_fsmonitor() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project(NULL_ONLY);
+    let marker = dir.path().join("fsmonitor-ran");
+    let hook = dir.path().join("hook.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if !git(&["init", "-q"]) {
+        common::skip("`git init` failed (no git?)");
+        return;
+    }
+    assert!(git(&["config", "core.fsmonitor", hook.to_str().unwrap()]));
+    assert!(git(&["add", "main.tf"]));
+    let _ = std::fs::remove_file(&marker);
+    let out = ok(oxid(dir.path(), &["init"]));
+    assert!(out.contains("to .gitignore"), "{out}");
+    assert!(!marker.exists(), "the repository's fsmonitor ran");
 }
 
 /// Refused runs are not runs where oxid asks whether a workspace has run: with one recorded,

@@ -47,7 +47,15 @@ pub fn load_workspace(path: &Path) -> Result<WorkspaceConfig> {
         let root = root_dir
             .canonicalize()
             .with_context(|| format!("reading {}", root_dir.display()))?;
-        load_children(&mut workspace, &root_dir, "", None, &mut vec![root])?;
+        let mut calls = 0;
+        load_children(
+            &mut workspace,
+            &root_dir,
+            "",
+            None,
+            &mut vec![root],
+            &mut calls,
+        )?;
     }
     refuse_unsupported(&workspace, "")?;
     warn_required_version(&workspace);
@@ -61,16 +69,25 @@ const MAX_MODULE_DEPTH: usize = 64;
 
 /// Load the child of every module call in `workspace` (the module at `dir` and
 /// `module_path`, in the remote package at `package_root` if any), recursively. `stack` holds
-/// the canonical directories being loaded, the root's first, to refuse a cycle.
+/// the canonical directories being loaded, the root's first, to refuse a cycle; `calls` counts
+/// the calls loaded, so a diamond of local calls cannot grow without bound.
 fn load_children(
     workspace: &mut WorkspaceConfig,
     dir: &Path,
     module_path: &str,
     package_root: Option<&Path>,
     stack: &mut Vec<PathBuf>,
+    calls: &mut usize,
 ) -> Result<()> {
     let root_dir = workspace.root_dir.clone();
     for m in &mut workspace.modules {
+        *calls += 1;
+        if *calls > super::module_install::MAX_CALLS {
+            anyhow::bail!(
+                "the configuration calls more than {} modules",
+                super::module_install::MAX_CALLS
+            );
+        }
         let addr = match module_path {
             "" => format!("module.{}", m.name),
             parent => format!("{parent}.module.{}", m.name),
@@ -110,7 +127,14 @@ fn load_children(
         check_arguments(m, &child).with_context(|| addr.clone())?;
         child.root_dir = root_dir.clone();
         stack.push(canonical);
-        load_children(&mut child, &m.dir, &addr, child_package.as_deref(), stack)?;
+        load_children(
+            &mut child,
+            &m.dir,
+            &addr,
+            child_package.as_deref(),
+            stack,
+            calls,
+        )?;
         stack.pop();
         m.child = Some(Box::new(child));
     }

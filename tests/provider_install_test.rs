@@ -33,6 +33,8 @@ struct Server {
     routes: Routes,
     seen: Arc<Mutex<Vec<Seen>>>,
     require: Arc<Mutex<Option<String>>>,
+    /// Statuses a path answers first, one per request, before its route.
+    failures: Arc<Mutex<HashMap<String, Vec<u16>>>>,
 }
 
 impl Server {
@@ -44,16 +46,23 @@ impl Server {
             routes: Default::default(),
             seen: Default::default(),
             require: Default::default(),
+            failures: Default::default(),
         };
-        let (routes, seen, require) = (
+        let (routes, seen, require, failures) = (
             server.routes.clone(),
             server.seen.clone(),
             server.require.clone(),
+            server.failures.clone(),
         );
         std::thread::spawn(move || {
             for sock in listener.incoming() {
                 let Ok(mut sock) = sock else { continue };
-                let (routes, seen, require) = (routes.clone(), seen.clone(), require.clone());
+                let (routes, seen, require, failures) = (
+                    routes.clone(),
+                    seen.clone(),
+                    require.clone(),
+                    failures.clone(),
+                );
                 std::thread::spawn(move || {
                     let mut req = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -75,7 +84,10 @@ impl Server {
                     });
                     let key = path.split('?').next().unwrap_or("").to_string();
                     let wanted = require.lock().unwrap().clone();
+                    let failure = (failures.lock().unwrap().get_mut(&key))
+                        .and_then(|f| (!f.is_empty()).then(|| f.remove(0)));
                     let (status, body) = match wanted {
+                        _ if failure.is_some() => (failure.unwrap(), b"try again".to_vec()),
                         Some(t) if auth.as_deref() != Some(&format!("Bearer {t}")) => {
                             (401, b"unauthorized".to_vec())
                         }
@@ -87,7 +99,7 @@ impl Server {
                             .unwrap_or((404, b"not found".to_vec())),
                     };
                     let head = format!(
-                        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        "HTTP/1.1 {status} X\r\nConnection: close\r\nRetry-After: 0\r\nContent-Length: {}\r\n\r\n",
                         body.len()
                     );
                     let _ = sock.write_all(head.as_bytes());
@@ -111,6 +123,11 @@ impl Server {
             .lock()
             .unwrap()
             .insert(path.to_string(), (200, body.to_vec()));
+    }
+
+    /// `path` answers `statuses` first, one per request.
+    fn fail_first(&self, path: &str, statuses: &[u16]) {
+        (self.failures.lock().unwrap()).insert(path.to_string(), statuses.to_vec());
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -548,8 +565,30 @@ fn test_network_mirror_installs_and_locks() {
     assert_eq!(m.hits("/dl/null-1.1.0.zip"), 1);
 }
 
+/// #94: a mirror answering 503, 502 or 429 (`Retry-After`) once or twice is asked again: init
+/// succeeds; a request failing 3 times fails init.
+#[test]
+fn test_transient_failures_are_retried() {
+    let (m, _) = mirror(None);
+    m.fail_first("/m/example.com/acme/null/index.json", &[502]);
+    m.fail_first("/dl/null-1.1.0.zip", &[503, 429]);
+    let p = Project::new(&requires("example.com/acme/null", "1.1.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    p.init_ok();
+    assert_eq!(m.hits("/dl/null-1.1.0.zip"), 3);
+    assert_eq!(m.hits("/m/example.com/acme/null/index.json"), 2);
+
+    let (m, _) = mirror(None);
+    m.fail_first("/dl/null-1.1.0.zip", &[503, 503, 503]);
+    let p = Project::new(&requires("example.com/acme/null", "1.1.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    let out = p.init_err();
+    assert!(out.contains("503"), "{out}");
+    assert_eq!(m.hits("/dl/null-1.1.0.zip"), 3);
+}
+
 /// An archive that matches none of the hashes the mirror lists, or none of the lock file's,
-/// is refused.
+/// is refused (and downloaded once: a mismatch is not retried).
 #[test]
 fn test_network_mirror_wrong_hash_is_refused() {
     let (m, _) = mirror(Some(vec![format!("h1:{}", "A".repeat(43) + "=")]));
@@ -561,6 +600,7 @@ fn test_network_mirror_wrong_hash_is_refused() {
         "{out}"
     );
     assert!(p.lock().providers.is_empty());
+    assert_eq!(m.hits("/dl/null-1.1.0.zip"), 1);
 
     let (m, _) = mirror(None);
     p.cli_config(&mirror_config(&m, ""));
@@ -691,6 +731,63 @@ fn test_shared_cache_between_working_directories() {
     .unwrap();
     let out = b.init_err();
     assert!(out.contains("holds another package"), "{out}");
+}
+
+/// #166: a package of a shared cache runs from a link in the working directory's private
+/// records (hashed through it), and a cache other users may write is reported.
+#[cfg(unix)]
+#[test]
+fn test_shared_cache_runs_a_private_link_and_reports_open_caches() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (m, _) = mirror(None);
+    let cache = tempfile::tempdir().unwrap();
+    let main = requires("example.com/acme/null", "1.1.0");
+    let p = Project::new(&main).env("TF_PLUGIN_CACHE_DIR", cache.path().to_str().unwrap());
+    p.cli_config(&mirror_config(&m, ""));
+    let out = p.init_ok();
+    assert!(
+        !out.contains("shared provider cache is not private"),
+        "{out}"
+    );
+    let pkg = format!("example.com/acme/null/1.1.0/{}", platform_dir());
+    let shared = cache
+        .path()
+        .join(&pkg)
+        .join("terraform-provider-null_v1.1.0");
+    let link = (p.path().join(".oxid/providers-meta").join(&pkg))
+        .join(".oxid-exec-terraform-provider-null_v1.1.0");
+    assert_eq!(
+        std::fs::metadata(&link).unwrap().ino(),
+        std::fs::metadata(&shared).unwrap().ino()
+    );
+    std::fs::set_permissions(cache.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let out = p.init_ok();
+    assert!(
+        out.contains("shared provider cache is not private"),
+        "{out}"
+    );
+    assert!(out.contains(&cache.path().display().to_string()), "{out}");
+}
+
+/// #160: an install removes the staging directories a killed install left (older than an
+/// hour), not a fresh one another install may be using.
+#[cfg(unix)]
+#[test]
+fn test_stale_staging_directories_are_swept() {
+    let (m, _) = mirror(None);
+    let p = Project::new(&requires("example.com/acme/null", "1.1.0"));
+    p.cli_config(&mirror_config(&m, ""));
+    let parent = p.path().join(".oxid/providers/example.com/acme/null");
+    std::fs::create_dir_all(parent.join(".oxid-tmpOLD/x")).unwrap();
+    std::fs::create_dir_all(parent.join(".oxid-tmpNEW")).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    std::fs::File::open(parent.join(".oxid-tmpOLD"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    p.init_ok();
+    assert!(!parent.join(".oxid-tmpOLD").exists());
+    assert!(parent.join(".oxid-tmpNEW").exists());
 }
 
 /// Packages installed in the working directory's own cache before a shared cache was set

@@ -226,6 +226,11 @@ fn parse_git(rest: &str, subdir: &str, allow_local: bool) -> Result<ModuleSource
              an ssh key"
         );
     }
+    // ssh takes a user starting with `-` as an option (`-oProxyCommand=...`); `%` hides one.
+    let user = parsed.username();
+    if user.starts_with('-') || user.contains('%') {
+        bail!("invalid user name in git URL: it may not start with - or hold %");
+    }
     if scheme != "file" {
         check_host_and_path(parsed.host_str().unwrap_or(""), parsed.path())?;
     }

@@ -303,6 +303,13 @@ pub fn capture(
         }
         None => (None, None, None),
     };
+    // Recorded on the run: agent mode turned off while an agent runtime is detected (#104).
+    if agent_id.is_none()
+        && agent.is_some()
+        && std::env::var("OXID_AGENT_DETECT").is_ok_and(|v| v == "0")
+    {
+        details.insert("agent_mode".into(), json!("off (OXID_AGENT_DETECT=0)"));
+    }
     if !cx.rejected.is_empty() {
         details.insert("rejected".into(), json!(cx.rejected));
     }

@@ -39,6 +39,10 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
 
 /// Read the state of `workspace` from files relative to `base`.
 pub async fn read_in(settings: &Settings, workspace: &str, base: &Path) -> Result<Read> {
+    // `..` would name the default state's directory, `C:` a drive-relative path on Windows.
+    if matches!(workspace, "" | "." | "..") || workspace.contains([':', '/', '\\']) {
+        anyhow::bail!("backend \"local\": no state file for a workspace named {workspace:?}");
+    }
     let path = base.join(state_path(settings, workspace));
     let source = path.display().to_string();
     let state = match path.is_file() {

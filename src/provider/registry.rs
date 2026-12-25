@@ -354,8 +354,7 @@ impl RegistryClient {
         let shown = crate::state::error::redact_url(url.as_str());
         let req =
             crate::svchost::with_token(self.http.get(url.clone()), &crate::svchost::host_port(url));
-        let resp = req
-            .send()
+        let resp = crate::svchost::send_retrying(req)
             .await
             .map_err(|e| e.without_url())
             .with_context(|| format!("Failed to query the provider mirror at {shown}"))?;
@@ -446,9 +445,7 @@ impl RegistryClient {
             provider_type
         );
 
-        let response = self
-            .api_get(&url)
-            .send()
+        let response = crate::svchost::send_retrying(self.api_get(&url))
             .await
             .map_err(|e| e.without_url())
             .with_context(|| format!("Failed to query provider registry at {url}"))?;
@@ -655,9 +652,7 @@ impl RegistryClient {
             arch
         );
 
-        let response = self
-            .api_get(&url)
-            .send()
+        let response = crate::svchost::send_retrying(self.api_get(&url))
             .await
             .map_err(|e| e.without_url())
             .with_context(|| format!("Failed to query download URL at {url}"))?;
@@ -731,10 +726,7 @@ impl RegistryClient {
         if !url.starts_with("https://") && !allow_local() && !loopback {
             bail!("Refusing to download {what} from {shown}: only https URLs are allowed");
         }
-        let resp = self
-            .http
-            .get(url)
-            .send()
+        let resp = crate::svchost::send_retrying(self.http.get(url))
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| e.without_url())
@@ -967,6 +959,11 @@ pub fn h1_hash(archive: &[u8]) -> Result<String> {
 /// oxid's own `.oxid*` files. Equals [`h1_hash`] of the zip it was extracted from, so a cached
 /// package can be checked against the lock file. Anything but regular files fails.
 pub fn package_h1(dir: &Path) -> Result<String> {
+    package_h1_via(dir, None)
+}
+
+/// [`package_h1`], reading the file named `via.0` from `via.1` instead (a private link of it).
+pub fn package_h1_via(dir: &Path, via: Option<(&str, &Path)>) -> Result<String> {
     let mut files = Vec::new();
     for entry in
         std::fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))?
@@ -983,7 +980,11 @@ pub fn package_h1(dir: &Path) -> Result<String> {
         if !entry.file_type()?.is_file() {
             bail!("{} is not a regular file", entry.path().display());
         }
-        files.push((name, sha256_file(&entry.path())?));
+        let read = match via {
+            Some((n, path)) if n == name => path.to_path_buf(),
+            _ => entry.path(),
+        };
+        files.push((name, sha256_file(&read)?));
     }
     h1_of_files(files)
 }

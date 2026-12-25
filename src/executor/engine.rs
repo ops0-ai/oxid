@@ -3758,6 +3758,13 @@ impl ResourceEngine {
     /// block (aliases included) plus an unconfigured one for providers used without a block.
     /// Instances install or re-verify their package (one at a time per provider), start, load
     /// schemas and configure concurrently.
+    /// Scan this run's writes for the root module's ephemeral inputs (see
+    /// [`super::journal::scan_for`]), as plan and apply do: for `import resource`.
+    pub fn scan_ephemeral_inputs(workspace: &WorkspaceConfig) -> Result<()> {
+        super::journal::scan_for(workspace, &build_variable_defaults(workspace)?);
+        Ok(())
+    }
+
     pub async fn initialize_providers(&self, workspace: &WorkspaceConfig) -> Result<()> {
         use crate::provider::manager::instance_source;
         use futures::{StreamExt, TryStreamExt};
@@ -6649,6 +6656,9 @@ async fn import_object(
              endpoint, or use \"oxid apply\" to create a new remote object for this resource."
         );
     };
+    // Not in state yet: one holding an ephemeral input is refused, never stored (#87).
+    super::journal::assert_no_ephemeral_json(&state)
+        .with_context(|| format!("{address}: import refused"))?;
     Ok((state, read.private))
 }
 
@@ -6721,13 +6731,13 @@ impl PlanImport {
         let ctx = ctx.clone().with_index(self.key.as_ref());
         let v = super::eval::eval(&self.block.id, &ctx)
             .with_context(|| format!("{at}in the import block's `id`"))?;
-        if v.has_marks()
-            && v.clone()
-                .unmark_deep()
-                .1
-                .contains(crate::cty::Marks::SENSITIVE)
-        {
+        let marks = v.has_marks().then(|| v.clone().unmark_deep().1);
+        if marks.is_some_and(|m| m.contains(crate::cty::Marks::SENSITIVE)) {
             return Err(invalid("The import ID cannot be sensitive."));
+        }
+        // It becomes the object's `id`, stored in state: never an ephemeral value (#87).
+        if marks.is_some_and(|m| m.contains(crate::cty::Marks::EPHEMERAL)) {
+            return Err(invalid("The import ID cannot be ephemeral."));
         }
         let v = v.unmark_deep().0;
         if !v.is_wholly_known() {

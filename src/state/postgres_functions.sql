@@ -329,7 +329,7 @@ BEGIN
   END IF;
   INSERT INTO @S@.resource_history (id, workspace_id, address, action, attributes_json, run_id,
       captured_at, stored_masked, db_user, moved_from)
-  VALUES (md5(random()::text || clock_timestamp()::text || address)::uuid::text, ws, address,
+  VALUES (gen_random_uuid()::text, ws, address,
       action, NULLIF(attributes, 'null'::jsonb), run, clock_timestamp(), 1, session_user::text,
       moved_from);
 END $f$;
@@ -398,10 +398,11 @@ BEGIN
       IF p.resource_type IS NULL OR p.module_path IS DISTINCT FROM r.module_path
          OR p.resource_type IS DISTINCT FROM r.resource_type
          OR p.resource_mode IS DISTINCT FROM r.resource_mode
-         OR p.resource_name IS DISTINCT FROM r.resource_name THEN
+         OR p.resource_name IS DISTINCT FROM r.resource_name
+         OR (r.index_key IS NOT NULL AND r.index_key IS DISTINCT FROM p.index_key) THEN
         RAISE EXCEPTION USING ERRCODE = 'OXW04',
-          MESSAGE = format('row %s: its module path, mode, type or name is not its address''s',
-                           addr);
+          MESSAGE = format('row %s: its module path, mode, type, name or key is not its '
+                           'address''s', addr);
       END IF;
       PERFORM @S@.oxid__check_revision(ws, addr, r);
     END IF;
@@ -817,7 +818,7 @@ BEGIN
     WHEN 'set' THEN
       INSERT INTO @S@.resource_outputs AS t (id, workspace_id, module_path, output_name,
           output_value, sensitive, output_type)
-      VALUES (md5(random()::text || clock_timestamp()::text)::uuid::text, ws, mp, op->>'name',
+      VALUES (gen_random_uuid()::text, ws, mp, op->>'name',
           op->>'value', (op->>'sensitive')::boolean, op->>'output_type')
       ON CONFLICT (workspace_id, module_path, output_name) DO UPDATE SET
           output_value = EXCLUDED.output_value, sensitive = EXCLUDED.sensitive,
@@ -927,7 +928,7 @@ BEGIN
   RETURN QUERY
   INSERT INTO @S@.resource_locks AS l (resource_address, workspace_id, locked_at, locked_by,
       lock_id, operation, expires_at, info, db_role)
-  SELECT a, ws, ts, holder, md5(random()::text || clock_timestamp()::text || a)::uuid::text,
+  SELECT a, ws, ts, holder, gen_random_uuid()::text,
       oxid_lock.operation, exp, oxid_lock.info, session_user::text
   FROM unnest(addrs) a
   RETURNING l.resource_address, l.lock_id, l.locked_at, l.expires_at;

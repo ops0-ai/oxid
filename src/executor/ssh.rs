@@ -379,6 +379,25 @@ pub async fn connect(c: &Conn, say: Option<&(dyn Fn(&str) + Sync)>) -> Result<Se
             .await
             .context("SSH agent")?;
     }
+    // `bastion_host_key` defaults to `host_key`, so the bastion's key empty means neither is set.
+    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let unpinned =
+        c.target.host_key.is_empty() && c.bastion.as_ref().is_none_or(|b| b.host_key.is_empty());
+    let first = unpinned && {
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !warned.contains(&c.target.host);
+        if first {
+            warned.push(c.target.host.clone());
+        }
+        first
+    };
+    if first {
+        eprintln!(
+            "warning: connection to {}: neither host_key nor bastion_host_key is set, so any \
+             host key is accepted and the connection may be intercepted",
+            ip_format(&c.target.host)
+        );
+    }
     let deadline = tokio::time::Instant::now() + c.timeout;
     let mut delay = Duration::ZERO;
     let mut last: Option<anyhow::Error> = None;
@@ -804,10 +823,11 @@ impl Session {
         self.upload(c, path, script.as_slice(), size).await?;
         if !c.windows {
             let mut output = String::new();
-            let cmd = format!("chmod 0777 {}", c.quote(path)?);
+            // 0700, not OpenTofu's 0777: another user on the host could rewrite it before it runs.
+            let cmd = format!("chmod 0700 {}", c.quote(path)?);
             if let Some(why) = self.exec(c, &cmd, true, |l| output.push_str(l)).await? {
                 bail!(
-                    "Error chmodding script file to 0777 in remote machine {why}: {}",
+                    "Error chmodding script file to 0700 in remote machine {why}: {}",
                     output.trim_end()
                 );
             }

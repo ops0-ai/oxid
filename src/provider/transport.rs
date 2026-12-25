@@ -149,8 +149,12 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
         handshake.address,
         if tls.is_some() { " (mutual TLS)" } else { "" }
     );
+    // A provider that never accepts fails, as one that never answers its handshake does. No
+    // HTTP/2 keepalive: go-plugin's gRPC server closes a connection pinged more often than
+    // every 5 minutes, and every RPC has a deadline (`OXID_PROVIDER_RPC_TIMEOUT`).
     let endpoint = Channel::from_shared(endpoint)
         .context("Invalid provider endpoint")?
+        .connect_timeout(std::time::Duration::from_secs(60))
         .initial_stream_window_size((1 << 31) - 1)
         .initial_connection_window_size((1 << 31) - 1);
     let address = handshake.address.clone();

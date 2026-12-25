@@ -1,0 +1,1 @@
+setproduct(toset(["b", "a"]), toset([2, 1]))

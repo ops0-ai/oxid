@@ -1,0 +1,1 @@
+textencodebase64("Hello", "SHIFT_JIS")

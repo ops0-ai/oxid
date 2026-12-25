@@ -1,0 +1,1 @@
+setproduct([{a = true}, {a = true, b = false}], toset(["x"]))

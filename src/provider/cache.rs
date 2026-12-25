@@ -71,6 +71,7 @@ pub fn staging(target: &Target) -> Result<tempfile::TempDir> {
         false => crate::private_fs::create_dir(parent),
     };
     created.with_context(|| format!("Failed to create {}", parent.display()))?;
+    sweep_stale_staging(parent);
     tempfile::Builder::new()
         .prefix(&format!("{}-tmp", OXID_FILE_PREFIX))
         .tempdir_in(parent)
@@ -80,6 +81,75 @@ pub fn staging(target: &Target) -> Result<tempfile::TempDir> {
                 parent.display()
             )
         })
+}
+
+/// How old a staging directory must be before an install removes it as left by a killed one.
+const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the staging directories (`.oxid-tmp*`) in `parent` older than [`STALE_STAGING`]:
+/// left by an install that was killed (they are removed on drop otherwise). Best effort.
+pub fn sweep_stale_staging(parent: &Path) {
+    let prefix = format!("{}-tmp", OXID_FILE_PREFIX);
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let old = (entry.metadata().ok())
+            .filter(|m| m.is_dir())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_STAGING);
+        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => debug!("Removed stale staging directory {}", entry.path().display()),
+                Err(e) => debug!("Cannot remove {}: {e}", entry.path().display()),
+            }
+        }
+    }
+}
+
+/// A package of a shared plugin cache is started from a hard link (else a copy) of its binary
+/// in this working directory's private `meta` directory, and hashed again reading the binary
+/// through it: another user who can write the cache cannot swap the binary between its check
+/// and its start. A cache that others may write is reported. Other packages are returned as
+/// they are.
+pub fn private_exec(mut p: VerifiedProvider) -> Result<VerifiedProvider> {
+    let (Some(dir), Some(name)) = (p.binary.parent(), p.binary.file_name()) else {
+        return Ok(p);
+    };
+    if p.meta == dir || p.h1.is_empty() {
+        return Ok(p);
+    }
+    let name = name.to_string_lossy().into_owned();
+    // The package directory and the levels of OpenTofu's layout above it, up to the cache.
+    if let Some(open) = std::iter::once(p.binary.as_path())
+        .chain(dir.ancestors().take(6))
+        .find(|d| !crate::private_fs::writable_only_by_me(d))
+    {
+        warn!(
+            "The shared provider cache is not private: {} belongs to another user or other \
+             users may write it, so they could replace the providers oxid runs; make it \
+             writable by you only (chmod go-w)",
+            open.display()
+        );
+    }
+    crate::private_fs::create_dir(&p.meta)
+        .with_context(|| format!("Failed to create {}", p.meta.display()))?;
+    let private = p.meta.join(format!("{OXID_FILE_PREFIX}-exec-{name}"));
+    // Still there when it cannot be removed (running, on Windows): the hash below checks it.
+    let _ = std::fs::remove_file(&private);
+    if !private.exists() && std::fs::hard_link(&p.binary, &private).is_err() {
+        std::fs::copy(&p.binary, &private)
+            .with_context(|| format!("Failed to copy {} to run it", p.binary.display()))?;
+    }
+    let h1 = super::registry::package_h1_via(dir, Some((&name, &private)))?;
+    if h1 != p.h1 {
+        let _ = std::fs::remove_file(&private);
+        bail!(
+            "{} changed in the shared provider cache while oxid checked it ({h1}, expected {})",
+            dir.display(),
+            p.h1
+        );
+    }
+    p.binary = private;
+    Ok(p)
 }
 
 /// Move the verified package unpacked in `staging` (whose `h1:` hash is `h1`) into place, with
@@ -551,6 +621,18 @@ pub fn load_schema(
     }
     let header = schema_cache_header(provider, protocol);
     let path = schema_cache_path(provider, protocol);
+    // Every header field is public: a file someone else could have written (or one in a
+    // directory they may write) could drop `sensitive` flags, so it is not used.
+    let private = |p: &Path| crate::private_fs::writable_only_by_me(p);
+    if !private(&path) || !private(&provider.meta) {
+        if path.exists() {
+            debug!(
+                "Schema cache {} is not private to this user, ignoring",
+                path.display()
+            );
+        }
+        return None;
+    }
     let bytes = std::fs::read(&path).ok()?;
     let Some(payload) = bytes.strip_prefix(header.as_bytes()) else {
         debug!("Schema cache {} is stale, ignoring", path.display());

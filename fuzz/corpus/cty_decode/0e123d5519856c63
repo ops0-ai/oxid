@@ -1,0 +1,2 @@
+"string"
+list(object({ a = optional(string, "x") }))

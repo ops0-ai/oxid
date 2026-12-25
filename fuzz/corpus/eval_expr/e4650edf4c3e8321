@@ -1,0 +1,1 @@
+setproduct(["a", "b"], ["x"], [true])

@@ -1,0 +1,88 @@
+# cargo-fuzz targets for oxid's untrusted-input parsers (see README.md). Its own workspace and
+# lock file: nightly builds only this crate, never the main build.
+[package]
+name = "oxid-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+anyhow = "1"
+oxid = { path = ".." }
+
+# Not part of the main workspace.
+[workspace]
+members = ["."]
+
+# As the main crate: sqlx's SQLite driver is never built.
+[patch.crates-io]
+sqlx-sqlite = { path = "../vendor/sqlx-sqlite-unused" }
+
+[[bin]]
+name = "hcl_parse"
+path = "fuzz_targets/hcl_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tf_json_parse"
+path = "fuzz_targets/tf_json_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "eval_config"
+path = "fuzz_targets/eval_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "eval_expr"
+path = "fuzz_targets/eval_expr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "functions"
+path = "fuzz_targets/functions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cty_decode"
+path = "fuzz_targets/cty_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tfstate"
+path = "fuzz_targets/tfstate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plan_file"
+path = "fuzz_targets/plan_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "small_configs"
+path = "fuzz_targets/small_configs.rs"
+test = false
+doc = false
+bench = false

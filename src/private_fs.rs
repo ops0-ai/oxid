@@ -292,6 +292,26 @@ mod windows {
 /// Warn when the file at `path` exists and is group- or world-readable.
 // shortcut: Windows does not warn about a DACL readable by others (only files oxid creates
 // get the owner-only DACL); reading the DACL's entries is the upgrade.
+/// Unix: `path` itself (not followed) belongs to this user and other users may not write it:
+/// no world write bit, and a group write bit only for this user's own group (a umask of 002
+/// with a group per user). Elsewhere: true (Windows ACLs are not read here).
+pub fn writable_only_by_me(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            m.uid() == uid && m.mode() & 0o002 == 0 && (m.mode() & 0o020 == 0 || m.gid() == gid)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 pub fn warn_if_readable_by_others(path: &Path) {
     #[cfg(unix)]
     {

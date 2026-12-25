@@ -366,17 +366,26 @@ fn backup_before_upgrade(conn: &Connection) {
         return;
     }
     let copy = format!("{path}.pre-0.11");
-    if std::path::Path::new(&copy).exists() {
-        return;
+    // Created empty, new and owner-only first (never through a symlink planted there): VACUUM
+    // INTO fills an empty file, and WAL pages not yet checkpointed are in the copy.
+    match crate::private_fs::create_new(std::path::Path::new(&copy)) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(&copy).is_ok_and(|m| !m.is_file()) {
+                eprintln!("warning: {copy} is not a regular file, so no copy was saved there");
+            }
+            return; // a copy from an earlier attempt
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: could not save a copy of the state database before upgrading it ({e:#})"
+            );
+            return;
+        }
+        Ok(_) => {}
     }
-    // Created empty and owner-only first: VACUUM INTO fills an empty file, and WAL pages
-    // not yet checkpointed are in the copy.
-    let made = crate::private_fs::open_append(std::path::Path::new(&copy))
-        .map_err(anyhow::Error::from)
-        .and_then(|_| {
-            conn.execute("VACUUM INTO ?1", [&copy])
-                .map_err(anyhow::Error::from)
-        });
+    let made = conn
+        .execute("VACUUM INTO ?1", [&copy])
+        .map_err(anyhow::Error::from);
     match made {
         Ok(_) => eprintln!("note: saved a copy of the state database before upgrading it: {copy}"),
         Err(e) => {

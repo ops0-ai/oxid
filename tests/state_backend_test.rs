@@ -4359,6 +4359,62 @@ mod pg {
         t.drop().await;
     }
 
+    /// #103: the query role's own login is limited by role settings a plain SQL client gets
+    /// too (statement and idle timeouts, read-only sessions, a connection limit), and
+    /// `oxid query` runs with that login alone; oxid's own login is refused there.
+    #[tokio::test]
+    async fn pg_query_role_login_is_limited_and_used_alone() {
+        use sqlx::Connection;
+        let t = pg_or_skip!();
+        let role = format!("oxid_ql_{}", uuid::Uuid::new_v4().simple());
+        let b = t.backend().await.with_query_role(&role).unwrap();
+        let ws = b.create_workspace("w").await.unwrap();
+        b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+            .await
+            .unwrap();
+        b.setup_query_role(Some("pw")).await.unwrap();
+        let (_, host) = t.url.split_once('@').unwrap();
+        let login = format!("postgres://{role}:pw@{host}");
+        let mut c = sqlx::PgConnection::connect(&login).await.unwrap();
+        for (name, want) in [
+            ("statement_timeout", "30s"),
+            ("idle_in_transaction_session_timeout", "30s"),
+            ("default_transaction_read_only", "on"),
+        ] {
+            let got: String = sqlx::query_scalar(&format!("SHOW {name}"))
+                .fetch_one(&mut c)
+                .await
+                .unwrap();
+            assert_eq!(got, want, "{name}");
+        }
+        let limit: i32 = sqlx::query_scalar("SELECT rolconnlimit FROM pg_roles WHERE rolname = $1")
+            .bind(&role)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(limit, 10);
+        let _ = c.close().await;
+        let (_, rows) = oxid::state::postgres::query_alone(
+            &login,
+            &t.name,
+            "SELECT count(*) AS n, current_user::text AS u FROM resources",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0]["n"], 1);
+        assert_eq!(rows[0]["u"], role.as_str());
+        let e = oxid::state::postgres::query_alone(&t.url, &t.name, "SELECT 1 AS one")
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("owns oxid's tables"), "{e:#}");
+
+        let pool = t.raw().await;
+        for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+            sqlx::query(&sql).execute(&pool).await.unwrap();
+        }
+        t.drop().await;
+    }
+
     #[tokio::test]
     async fn pg_query_session_state_does_not_leak() {
         let t = pg_or_skip!();

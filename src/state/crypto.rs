@@ -686,6 +686,13 @@ pub fn open_history(
     address: &str,
     attributes: Option<&str>,
 ) -> Result<Option<String>> {
+    // Mode full seals history as it seals rows (#168).
+    if let (Some(k), Some(a)) = (
+        k.filter(|k| k.mode == Mode::Full && strict_reads()),
+        attributes,
+    ) {
+        refuse_plain(k, address, a)?;
+    }
     attributes
         .map(|a| open_object(k, ws, HISTORY, address, a, None, None))
         .transpose()
@@ -742,13 +749,29 @@ pub fn open_op(k: Option<&WorkspaceKeys>, op: &mut PendingOp) -> Result<()> {
     let Some(planned) = &op.planned_json else {
         return Ok(());
     };
-    let Ok(serde_json::Value::String(s)) = serde_json::from_str::<serde_json::Value>(planned)
-    else {
+    let sealed = match serde_json::from_str::<serde_json::Value>(planned) {
+        Ok(serde_json::Value::String(s)) if is_sealed(&s) => Some(s),
+        Ok(serde_json::Value::Null) => None,
+        _ => {
+            // Every journal object of an encrypted workspace is sealed: a plain one was
+            // written by hand (#168).
+            if k.is_some_and(|k| k.mode == Mode::Full) && strict_reads() {
+                return Err(Refused::error(
+                    "encryption_value_invalid",
+                    format!(
+                        "the pending operation at {} is stored in plain text in workspace {}, \
+                         which is encrypted in mode full: it was changed by hand. Nothing was \
+                         written.",
+                        op.address, op.workspace_id
+                    ),
+                ));
+            }
+            None
+        }
+    };
+    let Some(s) = sealed else {
         return Ok(());
     };
-    if !is_sealed(&s) {
-        return Ok(());
-    }
     let plain = match k {
         Some(k) => k.open(&["pending_ops", &op.id, "planned_json", ""], &s)?,
         None => return Err(missing(&op.workspace_id, &s)),

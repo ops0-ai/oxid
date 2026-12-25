@@ -769,6 +769,13 @@ async fn scopes_are_enforced() {
         m.commit(&m.w_a, Some(&run), "ha", json!([lying])).await,
         "OXW04"
     );
+    // #173: or a key its address does not have.
+    let mut lying = upsert(&ra, json!("any"));
+    lying["row"]["index_key"] = json!("7");
+    assert_eq!(
+        m.commit(&m.w_a, Some(&run), "ha", json!([lying])).await,
+        "OXW04"
+    );
     // Row 23: a dependency on another workspace's row; a standalone `delete` history row.
     let dev_row = m.env.rows("SELECT id FROM resources WHERE workspace_id IN (SELECT id FROM workspaces WHERE name = 'dev')").await;
     let deps = json!([{"op": "deps", "resource_id": ra.id, "depends_on": [[dev_row[0]["id"], "explicit"]]}]);
@@ -2968,5 +2975,51 @@ async fn plan_only_refuses_a_planted_group() {
         ))
         .await;
     assert!(granted.is_empty(), "{granted:?}");
+    env.drop().await;
+}
+
+/// #173: after setup-roles, `oxid query` runs as the query role (granted EXECUTE on the views'
+/// redaction function); a query role that can read `encryption_keys` is refused; an
+/// enforcement row naming a role oxid does not make is refused before it reaches SQL.
+#[tokio::test]
+async fn query_role_and_enforcement_names_are_checked() {
+    let Some(env) = Env::new().await else { return };
+    env.enforce().await;
+    env.admin.setup_query_role(None).await.unwrap();
+    let q = env.admin.query_role().to_string();
+    let rows = env
+        .admin
+        .query_raw("SELECT count(*) AS n FROM resources")
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["n"], 0);
+    env.exec(&format!(
+        "GRANT SELECT ON {}.encryption_keys TO {q}",
+        env.schema
+    ))
+    .await;
+    let e = env.admin.query_raw("SELECT 1 AS one").await.unwrap_err();
+    assert!(format!("{e:#}").contains("cannot use yet"), "{e:#}");
+    env.exec(&format!(
+        "REVOKE SELECT ON {}.encryption_keys FROM {q}",
+        env.schema
+    ))
+    .await;
+    env.exec(&format!(
+        "UPDATE {}.enforcement SET writers_role = 'oxid_writers_x; DROP TABLE runs'",
+        env.schema
+    ))
+    .await;
+    let e = env.admin.setup_query_role(None).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("names roles oxid does not make"),
+        "{e:#}"
+    );
+    env.exec(&format!(
+        "UPDATE {}.enforcement SET writers_role = '{}'",
+        env.schema,
+        env.writers()
+    ))
+    .await;
     env.drop().await;
 }

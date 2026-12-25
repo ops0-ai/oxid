@@ -1432,6 +1432,7 @@ async fn main() -> Result<()> {
     };
     // A panic prints no document (design 0004's panic hook comes with the 0.11 envelope).
     let result = async {
+        refuse_human_only(&cli)?;
         let result = match cli.command {
             Commands::Init {
                 upgrade,
@@ -1925,14 +1926,24 @@ fn selected_workspace_name(cli: &Cli) -> Result<String> {
 
 /// As in OpenTofu, a workspace name must be one `url.PathEscape` leaves as it is: ASCII
 /// letters, digits and `-_.~$&+:=@`. The empty name is refused too: an empty `.workspace`
-/// selects `default`.
+/// selects `default`. So are `.` and `..`, which name directories in the local backend's layout.
 fn check_workspace_name(name: &str) -> Result<()> {
     let safe = |c: char| c.is_ascii_alphanumeric() || "-_.~$&+:=@".contains(c);
-    if name.is_empty() || !name.chars().all(safe) {
+    if name.is_empty() || !name.chars().all(safe) || name == "." || name == ".." {
         bail!(
             "The workspace name {name:?} is not allowed. The name must contain only URL safe\n\
              characters, and no path separators."
         );
+    }
+    Ok(())
+}
+
+/// [`check_workspace_name`] for a workspace about to be created: no `:` either (`C:` is a
+/// drive on Windows, `a:b` a stream). Existing workspaces with one stay usable.
+fn check_new_workspace_name(name: &str) -> Result<()> {
+    check_workspace_name(name)?;
+    if name.contains(':') {
+        bail!("The workspace name {name:?} is not allowed: a new workspace name may not hold `:`.");
     }
     Ok(())
 }
@@ -2549,7 +2560,7 @@ async fn cmd_init(
     }
 
     output::formatter::print_success("Project initialized successfully.");
-    hint_gitignore(working_dir);
+    hint_gitignore(working_dir).await;
     cli_json::emit(cli_json::Init {
         providers: installed_providers,
         imported_state,
@@ -2559,20 +2570,19 @@ async fn cmd_init(
 
 /// In a git repository where the working directory is not ignored: a one-line hint, since
 /// the state database and saved plans hold secrets in plain text. Writes nothing.
-fn hint_gitignore(working_dir: &str) {
+async fn hint_gitignore(working_dir: &str) {
     // Only inside a repository: elsewhere `git` may not be installed (on macOS its stub would
     // offer to install it).
-    let in_repository =
-        std::env::current_dir().is_ok_and(|d| d.ancestors().any(|a| a.join(".git").exists()));
-    // 1: not ignored (0: ignored; 128 or no git: nothing to say).
-    let not_ignored = in_repository
-        && std::process::Command::new("git")
-            .envs_remove_oxid_secrets()
-            .args(["check-ignore", "-q", "--", working_dir])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.code() == Some(1));
+    let Some(cwd) = std::env::current_dir()
+        .ok()
+        .filter(|d| d.ancestors().any(|a| a.join(".git").exists()))
+    else {
+        return;
+    };
+    // 1: not ignored (0: ignored; 128 or no git: nothing to say). Through the guard's hardened
+    // git: the repository's config must not run a command (`core.fsmonitor`, hooks).
+    let not_ignored = (revision::git(&cwd, &["check-ignore", "-q", "--", working_dir]).await)
+        .is_some_and(|(code, _)| code == 1);
     if not_ignored {
         let dir = working_dir.trim_start_matches("./");
         println!(
@@ -8086,6 +8096,9 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                         .unwrap_or(Path::new("."));
                     let mut tmp = tempfile::NamedTempFile::new_in(dir)
                         .with_context(|| format!("Failed to create a file in {}", dir.display()))?;
+                    // tempfile's 0600 means nothing on Windows: the directory's ACL would apply.
+                    #[cfg(windows)]
+                    private_fs::owner_only(tmp.path());
                     tmp.write_all(&json)
                         .and_then(|()| tmp.as_file().sync_all())
                         .with_context(|| format!("Failed to write {path}"))?;
@@ -8951,6 +8964,17 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
         );
     }
     let ws_id = &data.workspace_id;
+    // Only into the selected workspace: the file (plain, of an unencrypted one) names its own.
+    let selected = selected_workspace(cli, backend).await?;
+    if selected.id != *ws_id {
+        bail!(
+            "{file} holds objects of workspace {:?}, not of the selected workspace {:?}: select \
+             it first (`oxid workspace select {}`). Nothing was saved.",
+            data.workspace,
+            selected.name,
+            data.workspace
+        );
+    }
     // Recover evaluates no configuration: the workspace's stored secrets are what an unmarked
     // copy is looked for. An encrypted workspace's errored files are sealed: a plain
     // one was not written by oxid here.
@@ -9583,6 +9607,14 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             engine.shutdown().await?;
             let (state, private, schema) =
                 imported.with_context(|| format!("{}: import failed", address))?;
+            // Nothing exists in state yet: an object holding an ephemeral input is refused, not
+            // stored (#87), as a plan's objects are.
+            ResourceEngine::scan_ephemeral_inputs(&workspace)?;
+            executor::journal::assert_no_ephemeral_json(&state)
+                .and_then(|()| {
+                    executor::journal::assert_no_ephemeral_bytes(&String::from_utf8_lossy(&private))
+                })
+                .with_context(|| format!("{address}: import refused"))?;
 
             let mut resource = ResourceState::new(&ws.id, resource_type, &config.name, address);
             resource.provider_source = provider_source.clone();
@@ -9660,6 +9692,19 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
 }
 
 async fn cmd_query(cli: &Cli, sql: &str, format: &str) -> Result<()> {
+    // Only the query role's login: no privileged connection at all.
+    #[cfg(feature = "postgres")]
+    if let (Err(_), Ok(url)) = (
+        std::env::var("OXID_DATABASE_URL"),
+        std::env::var("OXID_QUERY_DATABASE_URL"),
+    ) {
+        state::query::check_select(sql)?;
+        let schema = std::env::var("OXID_DATABASE_SCHEMA").unwrap_or_else(|_| "public".into());
+        let (columns, rows) = state::postgres::query_alone(&url, &schema, sql).await?;
+        let fmt = QueryFormat::parse(format);
+        println!("{}", state::query::format_rows(&columns, &rows, fmt)?);
+        return Ok(());
+    }
     let backend = open_backend(&cli.working_dir).await?;
     backend.initialize().await?;
 
@@ -9773,7 +9818,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
         }
 
         WorkspaceCommands::New { name, .. } => {
-            check_workspace_name(name)?;
+            check_new_workspace_name(name)?;
             if let Some((var, current)) = workspace_override()? {
                 if current != *name {
                     bail!(
@@ -9819,6 +9864,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             let created = match backend.get_workspace(name).await? {
                 Some(_) => false,
                 None if *or_create => {
+                    check_new_workspace_name(name)?;
                     backend.create_workspace(name).await?;
                     true
                 }
@@ -9952,12 +9998,96 @@ async fn set_pin(
     }
 }
 
+/// Agent mode's policy table (#104): commands and flags for a human to run, refused with
+/// `approval_required` before the command starts. Those refused where they are used: `-force`
+/// of a backend change, `-allow-stale*`, `-take-over`, pin and unpin, the key commands,
+/// `OXID_INSECURE_SKIP_PROVIDER_SIGNATURE`, `dev_overrides` and filesystem mirror installs of
+/// providers not in the lock file. Not a security boundary (see `agent::mode`).
+fn refuse_human_only(cli: &Cli) -> Result<()> {
+    use ImportCommands as I;
+    use StateCommands as S;
+    let state = |f: fn(&StateCommands) -> bool| match &cli.command {
+        Commands::State { command } => f(command),
+        _ => false,
+    };
+    let table: [(&str, bool); 17] = [
+        ("-adopt-lineage", cli.adopt_lineage),
+        ("-allow-empty-state", cli.allow_empty_state),
+        ("-allow-shared-objects", cli.allow_shared_objects),
+        ("`oxid sync`", matches!(cli.command, Commands::Sync { .. })),
+        (
+            "`oxid import tfstate`",
+            matches!(
+                cli.command,
+                Commands::Import {
+                    command: Some(I::Tfstate { .. }),
+                    ..
+                }
+            ),
+        ),
+        (
+            "`oxid workspace delete -force`",
+            matches!(
+                cli.command,
+                Commands::Workspace {
+                    command: WorkspaceCommands::Delete { force: true, .. }
+                }
+            ),
+        ),
+        ("`oxid state rm`", state(|c| matches!(c, S::Rm { .. }))),
+        ("`oxid state mv`", state(|c| matches!(c, S::Mv { .. }))),
+        (
+            "`oxid state unlock -run`",
+            state(|c| matches!(c, S::Unlock { run: Some(_), .. })),
+        ),
+        (
+            "`oxid state pending clear`",
+            state(|c| matches!(c, S::Pending { .. })),
+        ),
+        (
+            "`oxid state export` (state with its secrets)",
+            state(|c| matches!(c, S::Export { .. })),
+        ),
+        (
+            "`oxid state recover`",
+            state(|c| matches!(c, S::Recover { .. })),
+        ),
+        (
+            "`oxid state replace-provider`",
+            state(|c| matches!(c, S::ReplaceProvider { .. })),
+        ),
+        (
+            "`oxid state setup-roles`",
+            state(|c| matches!(c, S::SetupRoles { .. })),
+        ),
+        (
+            "`oxid state setup-query-role`",
+            state(|c| matches!(c, S::SetupQueryRole)),
+        ),
+        (
+            "`oxid state grant-writer`",
+            state(|c| matches!(c, S::GrantWriter { .. })),
+        ),
+        (
+            "`oxid state revoke-writer`",
+            state(|c| matches!(c, S::RevokeWriter { .. })),
+        ),
+    ];
+    for (what, used) in table {
+        if used {
+            agent::mode::refuse_in_agent_mode(what)?;
+        }
+    }
+    Ok(())
+}
+
 /// Select workspace `name` (`<working dir>/.workspace`), creating the working directory, which a
 /// PostgreSQL state never needed (workflows F-11).
 fn write_selected_workspace(cli: &Cli, name: &str) -> Result<()> {
     let dir = Path::new(&cli.working_dir);
-    private_fs::create_dir(dir)
-        .and_then(|()| std::fs::write(dir.join(".workspace"), name))
+    // Replaced whole: a process stopped midway leaves the old selection, not an empty one.
+    (private_fs::create_dir(dir).map_err(anyhow::Error::from))
+        .and_then(|()| write_private_file(&dir.join(".workspace"), name.as_bytes()))
         .with_context(|| format!("Failed to select workspace \"{name}\" in {}", dir.display()))
 }
 
