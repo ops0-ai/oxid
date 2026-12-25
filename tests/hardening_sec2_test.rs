@@ -571,7 +571,8 @@ fn agent_mode_provider_refusals_are_approval_required_in_json() {
         &rc,
         format!(
             "provider_installation {{\n  dev_overrides {{\n    \"hashicorp/null\" = \"{}\"\n  }}\n  direct {{}}\n}}\n",
-            d.display()
+            // Forward slashes: a Windows path's backslashes are escapes in an HCL string.
+            d.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
