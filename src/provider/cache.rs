@@ -116,40 +116,45 @@ pub fn sweep_stale_staging(parent: &Path) {
 }
 
 /// The private copies of shared-cache binaries in a `meta` directory:
-/// `.oxid-exec-<pid>-<call>-<name>`.
+/// `.oxid-exec-<hash>-<name>`, `<hash>` the first 16 hex digits of SHA-256 of the package's
+/// `h1:` hash.
 const EXEC_PREFIX: &str = ".oxid-exec-";
 
-/// Remove the private copies (see [`private_exec`]) of processes that are gone. Windows: of
-/// other processes, which it refuses while one still runs. Best effort.
-fn sweep_exec_copies(meta: &Path) {
-    let me = std::process::id();
+/// The private copy's file name for package `h1` and binary `name`.
+fn exec_name(h1: &str, name: &str) -> String {
+    use sha2::Digest;
+    let hash = hex::encode(sha2::Sha256::digest(h1.as_bytes()));
+    format!("{EXEC_PREFIX}{}-{name}", &hash[..16])
+}
+
+/// Remove the private copies in `meta` but `keep`: of packages no longer in the cache (a
+/// `meta` directory holds one package version), temporary files of a killed run, and 0.11.2
+/// per-process names. Windows refuses to remove one that runs. Best effort.
+fn sweep_exec_copies(meta: &Path, keep: &str) {
     for entry in std::fs::read_dir(meta).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(pid) = (name.strip_prefix(EXEC_PREFIX))
-            .and_then(|r| r.split('-').next())
-            .and_then(|p| p.parse::<u32>().ok())
-        else {
-            continue;
+        let partial = name.ends_with(".partial");
+        // A temporary file of a run that may still be copying: only once it is an hour old.
+        let old = || {
+            (entry.metadata().ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE_STAGING)
         };
-        #[cfg(unix)]
-        // SAFETY: signal 0 only checks that the process exists.
-        let gone = pid != me
-            && unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        #[cfg(not(unix))]
-        let gone = pid != me;
-        if gone {
+        if name.starts_with(EXEC_PREFIX) && name != keep && (!partial || old()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
-/// A package of a shared plugin cache is started from a hard link of its binary (a copy when
-/// another user may write the binary, or no link can be made) in this working directory's
-/// private `meta` directory, under a name of this process, and hashed again reading the binary
-/// through it: another user who can write the cache cannot swap the binary between its check
-/// and its start. A cache that others may write is reported. Other packages are returned as
-/// they are.
+/// A package of a shared plugin cache is started from a private copy of its binary in this
+/// working directory's private `meta` directory: a hard link (a copy when another user may
+/// write the binary, or no link can be made), one per package hash, made once and published
+/// without replacing anything (concurrent runs see none or a whole one), and hashed again
+/// through it each time it is used. Another user who can write the cache cannot swap the binary
+/// between its check and its start, and later runs start the same file (macOS checks a new
+/// executable on its first start, which a busy host can fail). A cache that others may write is
+/// reported. Other packages are returned as they are.
 pub fn private_exec(mut p: VerifiedProvider) -> Result<VerifiedProvider> {
     let (Some(dir), Some(name)) = (p.binary.parent(), p.binary.file_name()) else {
         return Ok(p);
@@ -172,42 +177,72 @@ pub fn private_exec(mut p: VerifiedProvider) -> Result<VerifiedProvider> {
     }
     crate::private_fs::create_dir(&p.meta)
         .with_context(|| format!("Failed to create {}", p.meta.display()))?;
-    sweep_exec_copies(&p.meta);
-    // A name of this process and call: concurrent runs (and starts) never share one.
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
-    let private = p.meta.join(format!("{EXEC_PREFIX}{pid}-{n}-{name}"));
-    // A hard link shares the inode: only when no other user may rewrite it in place after the
-    // hash below. Otherwise a copy, written under a temporary name and renamed when whole.
-    let linked = crate::private_fs::writable_only_by_me(&p.binary)
-        && std::fs::hard_link(&p.binary, &private).is_ok()
-        // Checked again on the link (the inode it now shares): the path may have been swapped
-        // for another user's file between the check above and the link.
-        && (crate::private_fs::writable_only_by_me(&private) || {
+    let file = exec_name(&p.h1, &name);
+    sweep_exec_copies(&p.meta, &file);
+    let private = p.meta.join(&file);
+    // Its own file, hashing as the package: reused. Anything else there goes (a later run, or
+    // a concurrent one, makes it again).
+    let usable = |path: &Path| {
+        crate::private_fs::writable_only_by_me(path)
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && super::registry::package_h1_via(dir, Some((&name, path))).is_ok_and(|h| h == p.h1)
+    };
+    if !usable(&private) {
+        if private.exists() || private.is_symlink() {
             let _ = std::fs::remove_file(&private);
-            false
-        });
-    if !linked {
-        let partial = p.meta.join(format!("{EXEC_PREFIX}{pid}-{n}-partial"));
-        (std::fs::copy(&p.binary, &partial))
-            .and_then(|_| std::fs::rename(&partial, &private))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&partial);
-            })
-            .with_context(|| format!("Failed to copy {} to run it", p.binary.display()))?;
-    }
-    let h1 = super::registry::package_h1_via(dir, Some((&name, &private)))?;
-    if h1 != p.h1 {
-        let _ = std::fs::remove_file(&private);
-        bail!(
-            "{} changed in the shared provider cache while oxid checked it ({h1}, expected {})",
-            dir.display(),
-            p.h1
-        );
+        }
+        publish_exec(&p.binary, &private, &p.meta)?;
+        if !usable(&private) {
+            let _ = std::fs::remove_file(&private);
+            bail!(
+                "{} changed in the shared provider cache while oxid checked it (expected {})",
+                dir.display(),
+                p.h1
+            );
+        }
     }
     p.cached_binary = Some(std::mem::replace(&mut p.binary, private));
     Ok(p)
+}
+
+/// Make `to` the private copy of `binary`, never replacing a file there: a hard link when no
+/// other user may rewrite `binary` in place (checked again on the link, the inode it shares),
+/// else a copy (owner-only) written under a temporary name and linked into place whole. One a
+/// concurrent run published first is kept.
+fn publish_exec(binary: &Path, to: &Path, meta: &Path) -> Result<()> {
+    let exists = |r: std::io::Result<()>| match r {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        r => r,
+    };
+    if crate::private_fs::writable_only_by_me(binary) {
+        match std::fs::hard_link(binary, to) {
+            // The path may have been swapped for another user's file before the link.
+            Ok(()) if !crate::private_fs::writable_only_by_me(to) => {
+                let _ = std::fs::remove_file(to);
+            }
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => {} // another file system: a copy
+        }
+    }
+    let partial = meta.join(format!(
+        "{EXEC_PREFIX}{}-{}.partial",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let copied = (|| {
+        std::fs::copy(binary, &partial)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(windows)]
+        crate::private_fs::owner_only(&partial);
+        exists(std::fs::hard_link(&partial, to))
+    })();
+    let _ = std::fs::remove_file(&partial);
+    copied.with_context(|| format!("Failed to copy {} to run it", binary.display()))
 }
 
 /// Move the verified package unpacked in `staging` (whose `h1:` hash is `h1`) into place, with

@@ -751,21 +751,35 @@ fn test_shared_cache_runs_a_private_link_and_reports_open_caches() {
     );
     let pkg = format!("example.com/acme/null/1.1.0/{}", platform_dir());
     let shared = (cache.path().join(&pkg)).join("terraform-provider-null_v1.1.0");
-    // The provider is shown where it is kept, not as the private copy removed after the run.
+    // The provider is shown where it is kept, not as its private copy.
     assert!(!out.contains(".oxid-exec-"), "{out}");
     assert!(out.contains(shared.to_str().unwrap()), "{out}");
     let meta = p.path().join(".oxid/providers-meta").join(&pkg);
-    // The private copies of this binary, by inode (the processes that made them are gone).
-    let copies = || -> Vec<u64> {
+    // The private copies of this binary: names and inodes.
+    let copies = || -> Vec<(String, u64)> {
         (std::fs::read_dir(&meta).unwrap().flatten())
             .filter(|e| e.file_name().to_string_lossy().starts_with(".oxid-exec-"))
-            .map(|e| e.metadata().unwrap().ino())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().unwrap().ino(),
+                )
+            })
             .collect()
     };
     let ino = std::fs::metadata(&shared).unwrap().ino();
-    assert_eq!(copies(), [ino], "a hard link");
+    let first = copies();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].1, ino, "a hard link");
+    // One name per package hash (`.oxid-exec-<16 hex>-<binary>`), none per process.
+    let (hash, rest) = first[0].0.strip_prefix(".oxid-exec-").unwrap().split_at(16);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{first:?}");
+    assert_eq!(rest, "-terraform-provider-null_v1.1.0", "{first:?}");
+    // A later run starts the same file: no new one.
+    p.init_ok();
+    assert_eq!(copies(), first, "reused");
 
-    // M5: two runs at once each start their own copy; a later run sweeps those of runs gone.
+    // M5: two runs at once share the one copy.
     let runs: Vec<_> = (0..2)
         .map(|_| {
             p.command(&["init"])
@@ -779,8 +793,21 @@ fn test_shared_cache_runs_a_private_link_and_reports_open_caches() {
         let o = r.wait_with_output().unwrap();
         assert!(o.status.success(), "{}", text(&o));
     }
+    assert_eq!(copies(), first, "shared by concurrent runs");
+    // A copy of a package no longer in the cache (another hash) and an old per-process name
+    // are swept; the current one is kept.
+    std::fs::write(
+        meta.join(".oxid-exec-0123456789abcdef-terraform-provider-null_v1.1.0"),
+        "x",
+    )
+    .unwrap();
+    std::fs::write(
+        meta.join(".oxid-exec-99999-0-terraform-provider-null_v1.1.0"),
+        "x",
+    )
+    .unwrap();
     p.init_ok();
-    assert_eq!(copies(), [ino], "stale copies swept");
+    assert_eq!(copies(), first, "stale copies swept");
 
     // M6: a binary another user may rewrite in place is copied, not linked.
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o757)).unwrap();
@@ -791,7 +818,12 @@ fn test_shared_cache_runs_a_private_link_and_reports_open_caches() {
     );
     let now = copies();
     assert_eq!(now.len(), 1, "{now:?}");
-    assert_ne!(now[0], ino, "a copy, not a link to the shared inode");
+    assert_ne!(now[0].1, ino, "a copy, not a link to the shared inode");
+    let mode = std::fs::metadata(meta.join(&now[0].0))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "owner-only");
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     std::fs::set_permissions(cache.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
