@@ -8303,8 +8303,13 @@ fn secrets_of(state: &serde_json::Value, marks: &[String], keys: bool) -> Result
     if keys {
         marked.iter().for_each(|v| object_keys(v, &mut strings));
     }
+    let mut found = Vec::new();
+    marked.iter().for_each(|v| scalars(v, &mut found));
+    // A number or boolean shows in a string too (`"port-${nonsensitive(var.n)}"`): as its text,
+    // matched as a string secret is.
+    strings.extend(found.iter().map(scalar_text));
     let mut secrets = Secrets::new(&strings)?;
-    marked.iter().for_each(|v| scalars(v, &mut secrets.scalars));
+    secrets.scalars = found;
     Ok(secrets)
 }
 
@@ -8332,6 +8337,26 @@ fn object_keys(v: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// The number and boolean leaves of `v`.
+/// A number or boolean as cty prints it in a string: a whole number without a fraction or an
+/// exponent (`48213.0` and `4.8213e4` are `48213`), others in decimal.
+fn scalar_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => i.to_string(),
+            (_, Some(u), _) => u.to_string(),
+            (_, _, Some(f)) if f.fract() == 0.0 && f.abs() < 1e15 => (f as i64).to_string(),
+            (_, _, Some(f)) => f.to_string(),
+            _ => n.to_string(),
+        },
+        v => v.to_string(),
+    }
+}
+
+/// Whether two numbers are the same value, however written (`48213`, `48213.0`).
+fn same_number(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    a == b || a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| x == y)
+}
+
 fn scalars(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
     match v {
         serde_json::Value::Number(_) | serde_json::Value::Bool(_) => out.push(v.clone()),
@@ -8387,7 +8412,9 @@ pub fn masks_copies(version: Option<&str>) -> bool {
 
 /// Secret values to mask, matched in one pass however many there are: a string shows one when
 /// it equals it or, for secrets of 4+ characters, contains it, also as JSON escapes it (a copy
-/// inside a JSON document); a number or boolean when it equals one of `scalars`.
+/// inside a JSON document); a number or boolean when it equals one of `scalars` (numbers by
+/// value) or its text shows a string secret. Number and boolean secrets are string secrets too,
+/// as their text ([`scalar_text`]), under the same 4-character rule.
 pub struct Secrets {
     exact: std::collections::HashSet<String>,
     contained: Option<aho_corasick::AhoCorasick>,
@@ -8430,7 +8457,18 @@ pub fn reveals(value: &serde_json::Value, secrets: &Secrets) -> bool {
         }
         serde_json::Value::Array(items) => items.iter().any(|v| reveals(v, secrets)),
         serde_json::Value::Object(m) => m.values().any(|v| reveals(v, secrets)),
-        v => secrets.scalars.contains(v),
+        // A number equal to one, or whose text shows a secret (a string of digits).
+        serde_json::Value::Number(n) => {
+            secrets
+                .scalars
+                .iter()
+                .any(|s| s.as_number().is_some_and(|s| same_number(s, n)))
+                || reveals(&scalar_text(value).into(), secrets)
+        }
+        v @ serde_json::Value::Bool(_) => {
+            secrets.scalars.contains(v) || reveals(&scalar_text(v).into(), secrets)
+        }
+        serde_json::Value::Null => false,
     }
 }
 

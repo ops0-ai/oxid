@@ -144,6 +144,48 @@ async fn check_query_redacts_secrets(
         s(&["input"]),
         "output",
     ));
+    // Number and boolean secrets in strings (`"port-${nonsensitive(var.n)}"`), numbers
+    // written another way, a negative one, a number showing a string of digits, a boolean.
+    let n_obj = serde_json::json!(["object", {"n": "number", "name": "string", "s": "string"}]);
+    let n_input = typed(
+        n_obj,
+        serde_json::json!({"n": 4821377, "s": "port-4821377", "name": "visible"}),
+    );
+    copied.extend([
+        (
+            "terraform_data.nb".to_string(),
+            serde_json::json!({"id": "nb", "input": n_input, "output": n_input}),
+            s(&[r#"input["n"]"#]),
+            "output",
+        ),
+        (
+            "aws_num.f".into(),
+            serde_json::json!({
+                "id": "f", "port": 4821377, "a": 4821377.0, "b": 4.821377e6,
+                "c": "x-4821377.0",
+            }),
+            s(&["port"]),
+            "a",
+        ),
+        (
+            "aws_neg.n".into(),
+            serde_json::json!({"id": "n", "off": -61937, "label": "shift-61937"}),
+            s(&["off"]),
+            "label",
+        ),
+        (
+            "aws_code.c".into(),
+            serde_json::json!({"id": "c", "code": "5550123", "num": 5550123}),
+            s(&["code"]),
+            "num",
+        ),
+        (
+            "aws_flag.g".into(),
+            serde_json::json!({"id": "g", "flag": true, "remark": "flag-is-true", "other": true}),
+            s(&["flag"]),
+            "remark",
+        ),
+    ]);
     // Only the marked key of a dynamic value is masked; the value shows without its type
     // wrapper, as `show -json` gives it.
     let both = serde_json::json!(["object", {"name": "string", "pw": "string"}]);
@@ -259,6 +301,17 @@ async fn check_query_redacts_secrets(
         a("terraform_data.m")["output"],
         json!({"k": "(sensitive value)", "o": "plain"})
     );
+    let nb = a("terraform_data.nb");
+    for attr in ["input", "output"] {
+        let shown = &nb[attr];
+        assert_eq!(shown["s"], "(sensitive value)", "{nb}");
+        assert_eq!(shown["name"], "visible", "{nb}");
+    }
+    let f = a("aws_num.f");
+    for attr in ["a", "b", "c"] {
+        assert_eq!(f[attr], "(sensitive value)", "{f}");
+    }
+    assert_eq!(a("aws_flag.g")["other"], "(sensitive value)");
     let masked_pw = json!({"pw": "(sensitive value)", "name": "visible-name"});
     assert_eq!(a("terraform_data.s")["input"], masked_pw);
     assert_eq!(a("terraform_data.s")["output"], masked_pw);
@@ -378,6 +431,9 @@ async fn check_query_redacts_secrets(
             !text.contains("hunter2") && !text.contains(&private_hex),
             "{table}: {text}"
         );
+        for secret in ["4821377", "61937", "5550123", "flag-is-true"] {
+            assert!(!text.contains(secret), "{table}: {secret}: {text}");
+        }
     }
     for sql in bypasses {
         let text = match b.query_raw(sql).await {
@@ -4303,8 +4359,8 @@ mod pg {
             .fetch_one(&raw)
         };
         let now = body().await.unwrap();
-        assert!(now.contains("oxid query redaction body 3"), "{now}");
-        let old = now.replace("oxid query redaction body 3", "an earlier body");
+        assert!(now.contains("oxid query redaction body 4"), "{now}");
+        let old = now.replace("oxid query redaction body 4", "an earlier body");
         sqlx::raw_sql(&format!(
             "CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb, \
              source jsonb, source_marks jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE \
@@ -4315,7 +4371,7 @@ mod pg {
         .unwrap();
         b.initialize().await.unwrap();
         let again = body().await.unwrap();
-        assert!(again.contains("oxid query redaction body 3"), "{again}");
+        assert!(again.contains("oxid query redaction body 4"), "{again}");
         b.query_raw("SELECT attributes_json FROM resources")
             .await
             .unwrap();
