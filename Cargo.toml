@@ -59,7 +59,7 @@ colored = "2"
 indicatif = "0.17"
 
 # gRPC for provider communication
-tonic = "0.12"
+tonic = "0.14"
 prost = "0.13"
 prost-types = "0.13"
 tower = "0.4"
