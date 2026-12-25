@@ -599,8 +599,28 @@ impl ProviderConnection {
         }
     }
 
-    /// Start a provider binary and establish a gRPC connection.
+    /// Start a provider binary and establish a gRPC connection. On macOS, a provider SIGKILL
+    /// ended before its handshake is started once more (see
+    /// [`super::transport::KilledBeforeHandshake`]).
     pub async fn start(binary_path: &Path) -> Result<Self> {
+        match Self::start_once(binary_path).await {
+            Err(e)
+                if cfg!(target_os = "macos")
+                    && e.downcast_ref::<super::transport::KilledBeforeHandshake>()
+                        .is_some() =>
+            {
+                debug!(
+                    "{}: {e}; starting it again (macOS can kill a new executable while it \
+                     checks it)",
+                    binary_path.display()
+                );
+                Self::start_once(binary_path).await
+            }
+            r => r,
+        }
+    }
+
+    async fn start_once(binary_path: &Path) -> Result<Self> {
         let super::transport::Spawned {
             mut child,
             watchdog,

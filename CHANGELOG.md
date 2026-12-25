@@ -164,6 +164,7 @@
 - The external key command and the YAML runner's `terraform_binary` are started as `local-exec` is: in their own process group (a Job Object on Windows), killed whole when their run is dropped or times out and, on Unix, when oxid is killed; the YAML runner's command gets no stdin. (part of #177)
 - `docs/state-and-safety.md` has a backup, restore and recovery runbook and a "Limits and sizing" section. (#96, #162)
 - SQLite lock renewals run on a connection of their own, so a long call on the shared one (a slow re-encryption batch, VACUUM, a busy wait) no longer delays the renewal until the lease lapses. (follow-up to #123)
+- A shared-cache provider runs from one private copy per package hash, reused by later and concurrent runs (a new executable on every start could be stopped by macOS' first-run check on a busy host), and on macOS a provider killed before its handshake is started once more. (#166)
 
 ## v0.11.1 (2026-12-24)
 

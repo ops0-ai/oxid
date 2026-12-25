@@ -73,6 +73,29 @@ pub fn spawn(binary_path: &Path) -> Result<Spawned> {
     Ok(Spawned { child, watchdog })
 }
 
+/// A provider that SIGKILL ended before its handshake: on macOS the kernel's first check of an
+/// executable it has not seen can kill it on a busy host ("load code signature error"), so its
+/// start is tried once more.
+#[derive(Debug)]
+pub struct KilledBeforeHandshake(pub std::process::ExitStatus);
+
+impl std::fmt::Display for KilledBeforeHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Provider exited before handshake ({})", self.0)
+    }
+}
+
+impl std::error::Error for KilledBeforeHandshake {}
+
+/// "Provider exited before handshake" with `status`, as [`KilledBeforeHandshake`] for SIGKILL.
+fn exited(status: std::process::ExitStatus) -> anyhow::Error {
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL) {
+        return KilledBeforeHandshake(status).into();
+    }
+    anyhow::anyhow!("Provider exited before handshake ({status})")
+}
+
 /// Read the handshake line from `child`'s stdout and dial the provider: its protocol version
 /// and gRPC channel.
 pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
@@ -99,12 +122,12 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
         // Its output ended: how it ended (an exit status, a signal) says why.
         Ok(Ok(Ok(0))) => {
             match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-                Ok(Ok(status)) => bail!("Provider exited before handshake ({status})"),
+                Ok(Ok(status)) => return Err(exited(status)),
                 _ => bail!("Provider exited before handshake"),
             }
         }
         Ok(Ok(Err(e))) => bail!("Failed to read provider handshake: {}", e),
-        Ok(Err(Ok(status))) => bail!("Provider exited before handshake ({status})"),
+        Ok(Err(Ok(status))) => return Err(exited(status)),
         Ok(Err(Err(e))) => bail!("Failed to wait for the provider: {e}"),
         Err(_) => bail!("Provider handshake timed out after 60 seconds"),
         Ok(Ok(Ok(_))) => {}
