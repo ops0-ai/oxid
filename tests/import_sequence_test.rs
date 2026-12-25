@@ -398,6 +398,45 @@ fn sqlite_inits_adopting_one_lineage_refuse_clearly() {
     inits_adopting_one_lineage(|| Some(Db::Sqlite), true);
 }
 
+/// An `init` of workspace `a` that another `init` (of `b`) overtakes between its lineage and
+/// shared-objects checks: refused clearly, naming `b`, and `b` alone holds the state.
+#[test]
+fn sqlite_init_overtaken_between_its_checks_refuses_clearly() {
+    let p = project(&Db::Sqlite);
+    p.write("terraform.tfstate", &tfstate(3, false, false, rev_output()));
+    let pause = p.path().join("go");
+    let a = p
+        .cmd(
+            &["init"],
+            &[
+                ("OXID_WORKSPACE", "a"),
+                ("TF_WORKSPACE", "default"),
+                ("OXID_TEST_FAULT", "pause-between-checks:init"),
+                ("OXID_TEST_PAUSE_FILE", pause.to_str().unwrap()),
+            ],
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !pause.with_extension("ready").exists() {
+        assert!(
+            start.elapsed().as_secs() < 60,
+            "init of a never got to its checks"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    project::ok(spawn_init(&p, "b").wait_with_output().unwrap());
+    std::fs::write(&pause, "").unwrap();
+    let out = project::text(&a.wait_with_output().unwrap());
+    assert!(clear_refusal(&out, "a"), "{out}");
+    let holders = p.query(
+        "SELECT DISTINCT w.name FROM resources r JOIN workspaces w ON w.id = r.workspace_id",
+    );
+    assert_eq!(holders, vec![Some("b".to_string())]);
+}
+
 /// Two first `init`s at once of one workspace adopting the state: one workspace, the object
 /// once, and the plan clean; one may be refused (`strict`: clearly, the lock held), and then
 /// succeeds when run again.

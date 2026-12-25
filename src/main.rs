@@ -2372,14 +2372,23 @@ async fn cmd_init(
         }
     };
     if let Some((source, Some(json), _)) = &found {
-        // Read again: another first `init` of this workspace may have created (and imported
-        // into) it since, and it is not another workspace holding this state.
-        let own = backend.get_workspace(&dest).await?;
-        let except = own.as_ref().map(|w| w.id.as_str());
+        // By name: another first `init` of this workspace may create (and import into) it
+        // at any time, and it is not another workspace holding this state.
         if let Some(lineage) = &source.lineage {
-            refuse_lineage_elsewhere(&*backend, lineage, except).await?;
+            refuse_lineage_elsewhere(&*backend, lineage, Some(&dest)).await?;
         }
-        refuse_shared_objects(cli, &*backend, json, except).await?;
+        // Debug builds: another `init` imports while this one is between its checks, until the
+        // file `OXID_TEST_PAUSE_FILE` names exists (`<file>.ready` says this one got here).
+        if let Some(file) = std::env::var_os("OXID_TEST_PAUSE_FILE")
+            .filter(|_| executor::test_fault("pause-between-checks", "init"))
+        {
+            let file = std::path::PathBuf::from(file);
+            std::fs::write(file.with_extension("ready"), "")?;
+            while !file.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        refuse_shared_objects(cli, &*backend, json, Some(&dest)).await?;
     }
     // Create default workspace
     if backend.get_workspace(DEFAULT_WORKSPACE).await?.is_none() {
@@ -2603,8 +2612,13 @@ async fn cmd_init(
                 eprintln!("  {} {note}", "!".yellow());
             }
             let result = with_workspace_lock(cli, &*backend, &ws.id, async {
-                // Another first `init` may have imported and written to it meanwhile.
+                // Checked again under the lock: another `init` may have imported meanwhile,
+                // into this workspace (and written to it since) or another one.
                 refuse_reimport(&*backend, &ws, false).await?;
+                if let Some(lineage) = &source.lineage {
+                    refuse_lineage_elsewhere(&*backend, lineage, Some(&ws.name)).await?;
+                }
+                refuse_shared_objects(cli, &*backend, &state_json, Some(&ws.name)).await?;
                 import_in_run(&*backend, &ws.id, &state_json, Some(&source)).await
             })
             .await?;
@@ -2976,9 +2990,10 @@ async fn objects_in(backend: &dyn StateBackend, ws_id: &str, json: &str) -> Resu
     Ok((matching, objects.len()))
 }
 
-/// Refuse importing a state into workspace `except` when another workspace already holds at
-/// least half of its managed objects (design 0008, 10.3): two workspaces would manage the
-/// same objects. `-allow-shared-objects` imports anyway.
+/// Refuse importing a state into the workspace named `except` when another workspace already
+/// holds at least half of its managed objects (design 0008, 10.3): two workspaces would manage
+/// the same objects. `-allow-shared-objects` imports anyway. One that holds the state's lineage
+/// too is refused as `refuse_lineage_elsewhere` does: it imported this very state.
 async fn refuse_shared_objects(
     cli: &Cli,
     backend: &dyn StateBackend,
@@ -2988,12 +3003,23 @@ async fn refuse_shared_objects(
     if cli.allow_shared_objects {
         return Ok(());
     }
+    let lineage = serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["lineage"].as_str().map(str::to_string));
     for w in backend.list_workspaces().await? {
-        if Some(w.id.as_str()) == except {
+        if Some(w.name.as_str()) == except {
             continue;
         }
         let (matching, total) = objects_in(backend, &w.id, json).await?;
         if total > 0 && matching * 2 >= total {
+            // Read again, after its rows: the list may predate the import that wrote both.
+            let now = backend.get_workspace(&w.name).await?;
+            if let Some(l) = lineage
+                .as_deref()
+                .filter(|l| now.is_some_and(|n| n.lineage == *l))
+            {
+                return Err(state::error::Refused::lineage_taken(l, &w.name));
+            }
             return Err(state::error::Refused::with_details(
                 "state_mismatch",
                 format!(
@@ -3030,7 +3056,7 @@ async fn adopt_backend_lineage(
             source.label
         );
     };
-    refuse_lineage_elsewhere(backend, &lineage, Some(&ws.id)).await?;
+    refuse_lineage_elsewhere(backend, &lineage, Some(&ws.name)).await?;
     let (matching, total) = objects_in(backend, &ws.id, &json).await?;
     if matching * 2 < total {
         bail!(
@@ -3067,21 +3093,31 @@ async fn adopt_backend_lineage(
     Ok(())
 }
 
-/// Refuse importing a state whose lineage another workspace already holds (design 0008, 10.3).
+/// Refuse importing a state whose lineage a workspace other than the one named `except`
+/// already holds (design 0008, 10.3).
 async fn refuse_lineage_elsewhere(
     backend: &dyn StateBackend,
     lineage: &str,
     except: Option<&str>,
 ) -> Result<()> {
+    let own = match except {
+        Some(name) => backend.get_workspace(name).await?.map(|w| w.id),
+        None => None,
+    };
     let Some(id) = backend
-        .workspace_with_lineage(lineage, except.unwrap_or(""))
+        .workspace_with_lineage(lineage, own.as_deref().unwrap_or(""))
         .await?
     else {
         return Ok(());
     };
+    // Listed after the lookup, so a workspace created since (maybe the one named `except`, by
+    // another `init`) is in it.
     let name = (backend.list_workspaces().await?.into_iter())
         .find(|w| w.id == id)
         .map_or(id, |w| w.name);
+    if Some(name.as_str()) == except {
+        return Ok(());
+    }
     Err(state::error::Refused::lineage_taken(lineage, &name))
 }
 
@@ -7165,7 +7201,7 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>) -> Result<()> {
     // As `init`: a missing workspace is created, once nothing refuses it.
     let Some(ws) = backend.get_workspace(&dest).await? else {
         if let Some(lineage) = &source.lineage {
-            refuse_lineage_elsewhere(&*backend, lineage, None).await?;
+            refuse_lineage_elsewhere(&*backend, lineage, Some(&dest)).await?;
         }
         for name in [DEFAULT_WORKSPACE, dest.as_str()] {
             if backend.get_workspace(name).await?.is_none() {
@@ -7220,7 +7256,7 @@ async fn sync_allowed(
     checked?;
     if stored.is_none() {
         if let Some(lineage) = &source.lineage {
-            refuse_lineage_elsewhere(backend, lineage, Some(&ws.id)).await?;
+            refuse_lineage_elsewhere(backend, lineage, Some(&ws.name)).await?;
         }
     }
     Ok(())
@@ -9802,9 +9838,9 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
         let dest = selected_workspace_name(cli)?;
         if backend.get_workspace(&dest).await?.is_none() {
             if let Some(lineage) = &source.lineage {
-                refuse_lineage_elsewhere(&*backend, lineage, None).await?;
+                refuse_lineage_elsewhere(&*backend, lineage, Some(&dest)).await?;
             }
-            refuse_shared_objects(cli, &*backend, json, None).await?;
+            refuse_shared_objects(cli, &*backend, json, Some(&dest)).await?;
             for name in [DEFAULT_WORKSPACE, dest.as_str()] {
                 if backend.get_workspace(name).await?.is_none() {
                     backend.create_workspace(name).await?;
@@ -9828,10 +9864,10 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             let (_, stored) = stored_source(&*backend, &ws).await?;
             let mut checked = check_lineage(cli, &ws, stored.as_ref(), &source);
             if let (Ok(()), None, Some(lineage)) = (&checked, &stored, &source.lineage) {
-                checked = refuse_lineage_elsewhere(&*backend, lineage, Some(&ws.id)).await;
+                checked = refuse_lineage_elsewhere(&*backend, lineage, Some(&ws.name)).await;
             }
             if let (Ok(()), None) = (&checked, &stored) {
-                checked = refuse_shared_objects(cli, &*backend, &state_json, Some(&ws.id)).await;
+                checked = refuse_shared_objects(cli, &*backend, &state_json, Some(&ws.name)).await;
             }
             // The same state again: an older copy is refused, a newer one only adds.
             let stored_serial = stored.as_ref().and_then(|s| s.serial);
