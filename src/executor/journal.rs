@@ -262,6 +262,19 @@ fn unreachable(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Set once a state write found the database unreachable (see [`unreachable`]).
+static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_down() {
+    DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether this run's state writes found the database unreachable: later calls (the lock
+/// release, the run's record) then wait only briefly.
+pub fn database_down() -> bool {
+    DOWN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// `write` bounded by [`write_deadline`].
 async fn bounded<T>(write: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     match tokio::time::timeout(write_deadline(), write).await {
@@ -401,6 +414,7 @@ async fn save_queued(
                     drop(writes);
                     if unreachable(&e) {
                         down = Some(format!("{e:#}"));
+                        note_down();
                     }
                     for (_, reply) in batch {
                         let _ = reply.send(Err(anyhow::anyhow!("{e:#}")));
@@ -414,6 +428,7 @@ async fn save_queued(
                         let _ = reply.send(Err(anyhow::anyhow!("{e:#}")));
                     }
                     down = Some(format!("{e:#}"));
+                    note_down();
                     continue;
                 }
                 Err(e) => tracing::debug!(
@@ -445,6 +460,7 @@ async fn save_queued(
             if let Err(e) = &saved {
                 if unreachable(e) {
                     down = Some(format!("{e:#}"));
+                    note_down();
                 }
             }
             let _ = reply.send(saved);

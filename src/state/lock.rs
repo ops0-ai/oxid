@@ -369,6 +369,28 @@ fn note_console_events() {
     });
 }
 
+/// Set by a second interrupt: the run stops now, and its last state calls (the lock release,
+/// its run record) wait only briefly (see [`stopping_now`]).
+static STOPPING_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a second interrupt asked to stop at once.
+pub fn stopping_now() -> bool {
+    STOPPING_NOW.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// After a second interrupt: a third one exits (130) at once, providers killed.
+fn exit_on_next(mut interrupts: Interrupts) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
+        interrupts.next().await;
+        crate::provider::transport::kill_live_providers();
+        #[allow(clippy::disallowed_methods)] // as `ephemeral::close_on_interrupt`'s exit
+        std::process::exit(130);
+    });
+}
+
 /// Start no new resource operations (those in progress finish): state could not be saved.
 pub fn request_stop() {
     STOP.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -423,6 +445,8 @@ async fn hold<T>(
                             // The locks' expiry is at most a TTL after the last renewal that succeeded (or after
                             // they were taken, just before this).
         let mut renewed = tokio::time::Instant::now();
+        // The wall clock too: the monotonic one may not count a machine's sleep.
+        let mut renewed_at = std::time::SystemTime::now();
         loop {
             every.tick().await;
             // A renewal may take until three quarters of the TTL have passed since the last one
@@ -448,6 +472,7 @@ async fn hold<T>(
                     Ok(Ok(())) => {
                         // The database's new expiry is at least a TTL after this was sent.
                         renewed = sent;
+                        renewed_at = std::time::SystemTime::now();
                         break None;
                     }
                     Ok(Err(e)) if e.downcast_ref::<super::error::StateError>().is_some() => {
@@ -458,7 +483,21 @@ async fn hold<T>(
                         tokio::time::sleep(retry).await;
                     }
                     Ok(Err(e)) => break Some(e),
-                    Err(_) => break Some(anyhow::anyhow!("renewing them timed out")),
+                    Err(_) => {
+                        // Past the whole lease (this process was stopped, or the machine
+                        // slept): not a slow database.
+                        let since = renewed
+                            .elapsed()
+                            .max(renewed_at.elapsed().unwrap_or_default());
+                        break Some(match since.as_secs() >= ttl_secs {
+                            true => anyhow::anyhow!(
+                                "their lease expired: no renewal for {}s, more than the {ttl_secs}s \
+                                 lease (was this process stopped, or the machine asleep?)",
+                                since.as_secs()
+                            ),
+                            false => anyhow::anyhow!("renewing them timed out"),
+                        });
+                    }
                 }
             };
             if let Some(e) = failed {
@@ -520,6 +559,10 @@ async fn hold<T>(
             _ = &mut heartbeat, if !lock_ids.is_empty() && ttl_secs > 0 => {}
             now = interrupts.next() => {
                 if interrupted || now {
+                    STOPPING_NOW.store(true, Ordering::SeqCst);
+                    // From here a further interrupt exits at once, whatever is still waited
+                    // for (the database, when it is gone).
+                    exit_on_next(interrupts);
                     return Err(Interrupted.into());
                 }
                 interrupted = true;

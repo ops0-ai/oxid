@@ -916,7 +916,7 @@ impl<'a> Checker<'a> {
     pub async fn writer(&mut self, w: &Revision, written: Option<i64>) -> Option<Verdict> {
         let commit = w.commit.as_deref()?;
         if self.current.revision.commit.is_none() {
-            return Some(Verdict::Unknown("unknown_commit"));
+            return Some(Verdict::Unknown(no_commit(self.current)));
         }
         let own = w.worktree.is_some() && w.worktree == self.current.revision.worktree;
         if w.dirty != Some(false) && !own {
@@ -973,7 +973,7 @@ async fn contains(
     w_hash: Option<&str>,
 ) -> Verdict {
     let (Some(c), Some(h)) = (current.revision.commit.as_deref(), history) else {
-        return Verdict::Unknown("unknown_commit");
+        return Verdict::Unknown(no_commit(current));
     };
     // Only ids reach git: C may come from a plan file.
     if !is_object_id(w) || !is_object_id(c) {
@@ -1379,14 +1379,27 @@ fn tree_entries(data: &[u8], oid_len: usize) -> Vec<(String, String, String)> {
     out
 }
 
+/// Why this run has no commit to check against: git failed inside a repository (`git_failed`),
+/// or there is none (`unknown_commit`).
+fn no_commit(current: &Current) -> &'static str {
+    match current.git_error {
+        Some(_) => "git_failed",
+        None => "unknown_commit",
+    }
+}
+
 /// Why `pin` is not satisfied by this run (`None`: it is). An `apply` also needs a clean tree.
 pub async fn check_pin(current: &Current, pin: &Pin, apply: bool) -> Option<String> {
     let Some(c) = current.revision.commit.as_deref() else {
-        return Some(
-            ", and this configuration is not in a git repository with a commit: run from a git \
-             checkout that contains it"
+        return Some(match &current.git_error {
+            Some(e) => format!(
+                ", and git failed in this configuration's repository ({e}): fix git, then run \
+                 again"
+            ),
+            None => ", and this configuration is not in a git repository with a commit: run \
+                     from a git checkout that contains it"
                 .into(),
-        );
+        });
     };
     if apply && current.revision.dirty != Some(false) {
         return Some(" and applies only committed configuration: commit your changes first".into());
@@ -1698,7 +1711,10 @@ pub fn reason_text(reason: &str) -> &'static str {
 pub fn describe(current: &Current, findings: &[Finding]) -> String {
     let here = match current.revision.commit.as_deref() {
         Some(c) => format!("this configuration is at {}", short(c)),
-        None => "this configuration is not in a git repository".to_string(),
+        None => match &current.git_error {
+            Some(e) => format!("git failed in this configuration's repository ({e})"),
+            None => "this configuration is not in a git repository".to_string(),
+        },
     };
     findings
         .iter()

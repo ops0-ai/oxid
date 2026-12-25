@@ -4043,6 +4043,11 @@ fn stale_hint(
     creates: &[String],
 ) -> String {
     let mut hint = match current.revision.commit {
+        None if current.git_error.is_some() => "Fix git in this repository (for \"dubious \
+                 ownership\", `git config --global --add safe.directory <path>`, or run as the \
+                 checkout's owner) and plan again: oxid then checks that it contains the commits \
+                 that wrote these resources."
+            .to_string(),
         None => "Run from a git checkout of this configuration: oxid then checks that it contains \
                  the commits that wrote these resources."
             .to_string(),
@@ -4082,8 +4087,12 @@ fn stale_hint(
 /// so a database gone silent does not hang the run's start or exit.
 async fn bounded_call<T>(call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     // The pool's wait for a connection (PostgreSQL, `OXID_PG_ACQUIRE_TIMEOUT_SECS`), then 30 s
-    // for the statement itself.
-    let deadline = executor::journal::acquire_wait() + std::time::Duration::from_secs(30);
+    // for the statement itself; 2 s once the database is known gone or a second interrupt
+    // asked to stop now (the errored file is written already).
+    let deadline = match executor::journal::database_down() || state::lock::stopping_now() {
+        true => std::time::Duration::from_secs(2),
+        false => executor::journal::acquire_wait() + std::time::Duration::from_secs(30),
+    };
     match tokio::time::timeout(deadline, call).await {
         Ok(done) => done,
         Err(_) => bail!("the state database did not answer within {deadline:?}"),
@@ -5158,11 +5167,22 @@ fn saved_plan_for(
         )
     };
     if saved.workspace_id != ws.id {
-        bail!(
-            "{path} is a plan for workspace \"{}\", but workspace \"{}\" is selected.",
-            saved.workspace,
-            ws.name
-        );
+        // Same name: another state (another state directory or database).
+        match saved.workspace == ws.name {
+            true => bail!(
+                "{path} is a plan for workspace \"{}\" of another state (workspace id {}), not \
+                 the state selected here (workspace id {}): apply it with the state it was made \
+                 against, or plan again.",
+                saved.workspace,
+                saved.workspace_id,
+                ws.id
+            ),
+            false => bail!(
+                "{path} is a plan for workspace \"{}\", but workspace \"{}\" is selected.",
+                saved.workspace,
+                ws.name
+            ),
+        }
     }
     if saved.destroy {
         bail!("{path} is a destroy plan: applying saved destroy plans is not supported yet. Run `oxid destroy`.");
@@ -6549,10 +6569,35 @@ async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Resul
             false => backend.release_holder(workspace_id, holder).await?,
         };
         total += released;
-        eprintln!(
-            "{} the oxid process `{holder}` is gone (killed or crashed): released its {released} state lock(s) and marked its run crashed.",
-            "warning:".yellow().bold()
-        );
+        if released > 0 {
+            eprintln!(
+                "{} the oxid process `{holder}` is gone (killed or crashed): released its {released} state lock(s) and marked its run crashed.",
+                "warning:".yellow().bold()
+            );
+            continue;
+        }
+        // Nothing released while it still holds a lock: not this login's (another scoped
+        // PostgreSQL writer's run). Said once per holder, however often the lock wait reaps.
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let held = backend.lock_holders(workspace_id).await?.contains(holder);
+        let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+        if said.contains(holder) {
+            continue;
+        }
+        said.push(holder.clone());
+        match held {
+            true => eprintln!(
+                "{} the oxid process `{holder}` is gone (killed or crashed), but this login may \
+                 not release its state locks or finish its run: the run's own database login, \
+                 or an administrator, must run `oxid state unlock --run <id>` (`oxid history` \
+                 lists runs).",
+                "warning:".yellow().bold()
+            ),
+            false => eprintln!(
+                "{} the oxid process `{holder}` is gone (killed or crashed): marked its run crashed.",
+                "warning:".yellow().bold()
+            ),
+        }
     }
     Ok(total)
 }
