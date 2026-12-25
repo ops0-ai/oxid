@@ -309,7 +309,13 @@ impl ProviderManager {
     /// does: one the configuration and state no longer use (an imported row moved to the
     /// configured registry host) leaves.
     pub fn prune_lock(&self, keep: &std::collections::BTreeSet<String>) -> Result<()> {
-        super::lockfile::update(self.cache.lock_file(), self.readonly, |l| {
+        // Written only when an entry leaves: no lock file is made, and none is rewritten.
+        let path = self.cache.lock_file();
+        let lock = super::lockfile::LockFile::load(path)?;
+        if lock.providers.keys().all(|address| keep.contains(address)) {
+            return Ok(());
+        }
+        super::lockfile::update(path, self.readonly, |l| {
             l.providers.retain(|address, _| keep.contains(address));
             Ok(())
         })

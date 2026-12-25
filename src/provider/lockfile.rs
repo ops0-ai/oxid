@@ -131,9 +131,28 @@ impl LockFile {
                 .set_permissions(std::fs::Permissions::from_mode(0o644))
                 .context("Failed to set lock file permissions")?;
         }
-        tmp.persist(path)
-            .with_context(|| format!("Failed to write {}", path.display()))?;
-        Ok(())
+        let text = self.to_hcl_string();
+        // Windows refuses to rename over a file another process has open (a concurrent `init`
+        // reading it): retried briefly, and the same content already there is a success.
+        let mut tries = 0;
+        loop {
+            match tmp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(e) if cfg!(windows) && tries < 5 => {
+                    tries += 1;
+                    tmp = e.file;
+                    std::thread::sleep(std::time::Duration::from_millis(20 << tries));
+                }
+                Err(e) if std::fs::read_to_string(path).is_ok_and(|t| t == text) => {
+                    drop(e.file);
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e.error))
+                        .with_context(|| format!("Failed to write {}", path.display()))
+                }
+            }
+        }
     }
 
     /// Refuse if the lock file pins another version of this provider (changing it needs
@@ -196,6 +215,10 @@ pub fn update(
     let before = LockFile::load(path)?;
     let mut lock = before.clone();
     change(&mut lock)?;
+    // Unchanged: not written (nor made, when there is none).
+    if lock == before {
+        return Ok(());
+    }
     if !readonly {
         return lock.save(path);
     }

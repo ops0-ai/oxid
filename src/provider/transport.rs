@@ -96,7 +96,13 @@ pub async fn connect(child: &mut Child) -> Result<(ProtocolVersion, Channel)> {
     .await;
 
     match read_result {
-        Ok(Ok(Ok(0))) => bail!("Provider exited before handshake"),
+        // Its output ended: how it ended (an exit status, a signal) says why.
+        Ok(Ok(Ok(0))) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+                Ok(Ok(status)) => bail!("Provider exited before handshake ({status})"),
+                _ => bail!("Provider exited before handshake"),
+            }
+        }
         Ok(Ok(Err(e))) => bail!("Failed to read provider handshake: {}", e),
         Ok(Err(Ok(status))) => bail!("Provider exited before handshake ({status})"),
         Ok(Err(Err(e))) => bail!("Failed to wait for the provider: {e}"),
