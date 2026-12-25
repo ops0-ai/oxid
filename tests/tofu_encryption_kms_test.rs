@@ -210,7 +210,12 @@ const BAO_TOKEN: &str = "stub-bao-token";
 /// `decrypt/<key>`, token `BAO_TOKEN` only. A ciphertext is `vault:v1:` and the key name and
 /// plaintext as JSON.
 fn bao_stub() -> String {
-    fn handle(r: &Req) -> (u16, Value) {
+    stub("application/json", bao_handle)
+}
+
+/// OpenBao's transit API, as [`bao_stub`] answers it.
+fn bao_handle(r: &Req) -> (u16, Value) {
+    {
         if r.token != BAO_TOKEN {
             return (403, json!({"errors": ["permission denied"]}));
         }
@@ -252,7 +257,6 @@ fn bao_stub() -> String {
             _ => (404, json!({"errors": ["no handler"]})),
         }
     }
-    stub("application/json", handle)
 }
 
 const GCP_KEY: &str = "projects/p/locations/europe-west3/keyRings/r/cryptoKeys/k";
@@ -603,13 +607,27 @@ fn a_bad_key_setup_on_a_plain_workspace_with_state_is_warned_about() {
     assert!(out.contains("valid"), "{out}");
 }
 
-/// A standby OpenBao node that redirects every request to the active one (307).
+/// A standby OpenBao node that redirects every request to the active one (307), at its own
+/// scheme, host and port (`/active/...`): over plain http only such a redirect is followed.
 fn bao_standby() -> String {
-    static ACTIVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    fn handle(_: &Req) -> (u16, Value) {
-        (307, json!({ "location": ACTIVE.get_or_init(bao_stub) }))
+    static SELF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    fn handle(r: &Req) -> (u16, Value) {
+        match r.path.strip_prefix("/active") {
+            Some(path) => bao_handle(&Req {
+                path: path.to_string(),
+                target: r.target.clone(),
+                token: r.token.clone(),
+                namespace: r.namespace.clone(),
+                body: r.body.clone(),
+            }),
+            None => (
+                307,
+                json!({ "location": format!("{}/active", SELF.get().unwrap()) }),
+            ),
+        }
     }
-    stub("application/json", handle)
+    SELF.get_or_init(|| stub("application/json", handle))
+        .clone()
 }
 
 /// OpenBao as OpenTofu's client reaches it: a standby's redirect followed, BAO_NAMESPACE
@@ -648,6 +666,7 @@ fn openbao_redirect_namespace_and_tls_settings() {
 fn openbao_redirect_to_another_http_host_is_refused() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SEEN: AtomicBool = AtomicBool::new(false);
+    static SAME_HOST: AtomicBool = AtomicBool::new(false);
     static OTHER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     fn other(r: &Req) -> (u16, Value) {
         if !r.token.is_empty() {
@@ -655,22 +674,27 @@ fn openbao_redirect_to_another_http_host_is_refused() {
         }
         (403, json!({"errors": ["no"]}))
     }
+    // To another host, or (the security review's case) to the same host on another port.
     fn standby(_: &Req) -> (u16, Value) {
         let to = OTHER.get_or_init(|| stub("application/json", other));
-        (
-            307,
-            json!({ "location": to.replace("127.0.0.1", "localhost") }),
-        )
+        let to = match SAME_HOST.load(Ordering::SeqCst) {
+            true => to.clone(),
+            false => to.replace("127.0.0.1", "localhost"),
+        };
+        (307, json!({ "location": to }))
     }
-    let mut p = Project::new(&Db::Sqlite, MAIN);
     let addr = stub("application/json", standby);
-    let kp = format!("      key_name = \"k\"\n      address = \"{addr}\"");
-    p.write("enc.tf", &block("openbao", &kp));
-    p.set_env("BAO_TOKEN", BAO_TOKEN);
-    p.ok(&["init"]);
-    let out = p.fails(&["apply", "-auto-approve"]);
-    assert!(out.contains("not followed"), "{out}");
-    assert!(!SEEN.load(Ordering::SeqCst));
+    for same_host in [false, true] {
+        SAME_HOST.store(same_host, Ordering::SeqCst);
+        let mut p = Project::new(&Db::Sqlite, MAIN);
+        let kp = format!("      key_name = \"k\"\n      address = \"{addr}\"");
+        p.write("enc.tf", &block("openbao", &kp));
+        p.set_env("BAO_TOKEN", BAO_TOKEN);
+        p.ok(&["init"]);
+        let out = p.fails(&["apply", "-auto-approve"]);
+        assert!(out.contains("not followed"), "{same_host}: {out}");
+        assert!(!SEEN.load(Ordering::SeqCst), "{same_host}");
+    }
 }
 
 /// The external command gets the environment providers get: none of oxid's own secrets.

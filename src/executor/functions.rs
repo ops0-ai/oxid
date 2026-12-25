@@ -1770,8 +1770,22 @@ fn read_file(path: &str, env: &FnEnv) -> Result<Vec<u8>> {
         ),
         _ => anyhow!("failed to read {path}: {e}"),
     };
-    let file = std::fs::File::open(&p).map_err(failed)?;
     // A device or a FIFO (`/dev/zero`) may never end; a directory fails to read, as before.
+    // Checked before opening too: opening a FIFO waits for a writer. Unix opens without
+    // blocking, so one swapped in after the check fails the check below instead of hanging.
+    let special = |m: &std::fs::Metadata| !m.is_file() && !m.is_dir();
+    if std::fs::metadata(&p)
+        .map_err(failed)
+        .as_ref()
+        .is_ok_and(special)
+    {
+        bail!("failed to read {path}: not a regular file");
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(&p).map_err(failed)?;
     let meta = file.metadata().map_err(failed)?;
     if !meta.is_file() && !meta.is_dir() {
         bail!("failed to read {path}: not a regular file");

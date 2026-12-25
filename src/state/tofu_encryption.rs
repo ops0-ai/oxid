@@ -936,18 +936,17 @@ impl Kp {
         let unreachable = |e: reqwest::Error| anyhow!("openbao: {address} is not reachable: {e}");
         let mut resp = send(url.clone()).await.map_err(unreachable)?;
         // A standby node redirects to the active one, once (as OpenBao's client follows it).
-        // The token goes with it: only over https, or in the configured scheme to the same
-        // host as configured (#168).
+        // The token goes with it: only over https (another node of the cluster), or else to the
+        // configured address's own scheme, host and port; never over a scheme downgrade (#168).
         if resp.status() == reqwest::StatusCode::TEMPORARY_REDIRECT {
             let to = (resp.headers().get(reqwest::header::LOCATION))
                 .and_then(|l| l.to_str().ok())
                 .and_then(|l| url.join(l).ok())
                 .context("openbao: a redirect without a location")?;
-            let same_host = to.scheme() == url.scheme() && to.host_str() == url.host_str();
-            if to.scheme() != "https" && !same_host {
+            if to.scheme() != "https" && to.origin() != url.origin() {
                 bail!(
-                    "openbao: {address} redirected to a URL that is not https on another host: \
-                     not followed (the token is not sent there)"
+                    "openbao: {address} redirected to a URL that is neither https nor its own \
+                     scheme, host and port: not followed (the token is not sent there)"
                 );
             }
             resp = send(to).await.map_err(unreachable)?;

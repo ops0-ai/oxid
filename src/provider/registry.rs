@@ -210,12 +210,14 @@ pub(crate) fn skip_signature() -> Result<bool> {
     if std::env::var(SKIP_SIGNATURE_ENV).as_deref() != Ok("1") {
         return Ok(false);
     }
+    // Agent mode's policy table refusal (`approval_required`), as the others.
+    crate::agent::mode::refuse_in_agent_mode(&format!("{SKIP_SIGNATURE_ENV}=1"))?;
     let ci = crate::provenance::current().provenance.ci_system.is_some()
         || std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false");
-    if ci || crate::agent::mode::agent_mode() {
+    if ci {
         bail!(
-            "{SKIP_SIGNATURE_ENV}=1 is refused in CI and in agent mode: provider signatures \
-             are always checked there. Unset it, or install the provider from a local directory \
+            "{SKIP_SIGNATURE_ENV}=1 is refused in CI: provider signatures are always checked \
+             there. Unset it, or install the provider from a local directory \
              (`oxid init -plugin-dir`)."
         );
     }

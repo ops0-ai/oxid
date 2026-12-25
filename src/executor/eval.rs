@@ -1097,11 +1097,43 @@ fn eval_expr(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
     })
 }
 
+/// The references and locals an error passed through on its way out, innermost first: one
+/// context for a whole chain of them, shortened when long (a chain of thousands of locals
+/// would otherwise print two lines for each).
+#[derive(Debug)]
+struct Frames(Vec<String>);
+
+impl std::fmt::Display for Frames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 4;
+        let outward: Vec<&String> = self.0.iter().rev().collect();
+        let n = outward.len();
+        for (i, frame) in outward.iter().enumerate() {
+            if n > 2 * SHOWN && i == SHOWN {
+                write!(f, "\n... {} more references and locals ...", n - 2 * SHOWN)?;
+            }
+            if n <= 2 * SHOWN || i < SHOWN || i >= n - SHOWN {
+                write!(f, "{}{frame}", if i == 0 { "" } else { "\n" })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `e` with `frame` (`in reference ...`, `in local...`) added to its [`Frames`].
+fn with_frame(mut e: anyhow::Error, frame: impl FnOnce() -> String) -> anyhow::Error {
+    if let Some(frames) = e.downcast_mut::<Frames>() {
+        frames.0.push(frame());
+        return e;
+    }
+    e.context(Frames(vec![frame()]))
+}
+
 fn eval_node(expr: &Expression, ctx: &EvalContext) -> Result<Value> {
     match expr {
         Expression::Literal(val) => literal(val, ctx),
         Expression::Reference(parts) => resolve_reference(parts, ctx)
-            .with_context(|| format!("in reference `{}`", join_ref(parts))),
+            .map_err(|e| with_frame(e, || format!("in reference `{}`", join_ref(parts)))),
         Expression::Template(parts) => eval_template(parts, ctx),
         Expression::FunctionCall {
             name,
@@ -2057,7 +2089,7 @@ fn eval_local(name: &str, expr: &Expression, ctx: &EvalContext) -> Result<Value>
         true => on_fresh_stack(|| eval_expr(expr, &child)),
         false => eval_expr(expr, &child),
     };
-    let v = v.with_context(|| format!("in local.{}", name))?;
+    let v = v.map_err(|e| with_frame(e, || format!("in local.{name}")))?;
     cache(ctx, name, &v);
     Ok(v)
 }
