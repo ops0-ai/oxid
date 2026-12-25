@@ -3422,6 +3422,27 @@ fn an_orphan_recorded_under_the_other_registry_host_is_destroyed() {
 /// State OpenTofu applied, then a configuration naming the provider on the other default
 /// registry: one provider is installed, nothing changes, and the rows (so the export) move to
 /// the registry the configuration names.
+/// `init` with no provider to install makes no lock file, and one with nothing to change is
+/// not rewritten, as `tofu init`: a `git merge` into the directory is never blocked by a lock
+/// file `init` made (before, the lock pruning wrote one every time).
+#[test]
+fn init_leaves_the_lock_file_alone_when_nothing_changes() {
+    let dir = project("resource \"terraform_data\" \"a\" { input = 1 }\n");
+    ok(oxid(dir.path(), &["init"]));
+    assert!(!dir.path().join(".terraform.lock.hcl").exists());
+    let config = "terraform {\n  required_providers {\n    null = { source = \"hashicorp/null\", version = \"3.2.4\" }\n  }\n}\nresource \"null_resource\" \"a\" {}\n";
+    std::fs::write(dir.path().join("main.tf"), config).unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let lock = dir.path().join(".terraform.lock.hcl");
+    let written = std::fs::metadata(&lock).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    ok(oxid(dir.path(), &["init"]));
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().modified().unwrap(),
+        written
+    );
+}
+
 #[test]
 fn naming_the_other_registry_keeps_one_provider() {
     let config = |extra: &str| {
