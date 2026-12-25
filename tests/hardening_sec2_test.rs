@@ -372,7 +372,8 @@ fn agent_mode_refuses_dev_overrides() {
         &rc,
         format!(
             "provider_installation {{\n  dev_overrides {{\n    \"hashicorp/null\" = \"{}\"\n  }}\n  direct {{}}\n}}\n",
-            dir.path().display()
+            // Forward slashes: a Windows path's backslashes are escapes in an HCL string.
+            dir.path().display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
