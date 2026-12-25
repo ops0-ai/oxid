@@ -2064,11 +2064,8 @@ async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Opti
         .await;
     let after = provenance_row(b, &run).await;
     check(&after);
-    // PostgreSQL finishes only a running run: a crashed one stays crashed.
-    match db_user {
-        Some(_) => assert!(finished.is_err() && after["status"] == "crashed", "{after}"),
-        None => assert!(finished.is_ok() && after["status"] == "failed", "{after}"),
-    }
+    // Only a running run is finished: a crashed one stays crashed.
+    assert!(finished.is_err() && after["status"] == "crashed", "{after}");
     let runs = b.list_runs(&ws, 50).await.unwrap();
     assert_eq!(
         runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),

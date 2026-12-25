@@ -169,7 +169,6 @@ fn sqlite_lock_expiry_is_utc_in_every_time_zone() {
 /// (refused `newer_writer` in a shallow clone), and its rows sort as the newest. Run times were
 /// moved to the database's clock (#66); this time was not.
 #[test]
-#[ignore = "open (#83): resources.updated_at is the client's clock on PostgreSQL"]
 fn pg_row_write_time_follows_the_database_clock() {
     use oxid::state::backend::StateBackend;
     let Some(db) = pg() else { return };

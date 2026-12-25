@@ -692,8 +692,6 @@ struct Side {
     /// Whether the last step raised the serial, and the versions at the last dump.
     bumped: bool,
     dumped: BTreeMap<String, i64>,
-    /// Runs ended after their lease was gone (see `sqlite_keeps_a_crashed_run_crashed`).
-    lost_end: std::collections::HashSet<String>,
     moved_away: std::collections::HashSet<String>,
 }
 
@@ -722,7 +720,6 @@ impl Side {
             versions: BTreeMap::new(),
             bumped: false,
             dumped: BTreeMap::new(),
-            lost_end: Default::default(),
             moved_away: Default::default(),
         }
     }
@@ -932,9 +929,6 @@ impl Side {
                 if let Some(ids) = ids {
                     b.release_locks(&ids).await.unwrap();
                 }
-                if !run.live {
-                    self.lost_end.insert(run.label.clone());
-                }
                 if let Some(id) = id {
                     let done = match run.live {
                         true => b.complete_run(&id, "succeeded", 0, 0, None, None).await,
@@ -1111,15 +1105,10 @@ impl Side {
                 .await
                 .unwrap();
             for h in rows {
-                // SQLite records no run on an import's history
-                // (`sqlite_import_history_names_its_run`, ignored until fixed).
-                let run = match h.action.as_str() {
-                    "import" => "-".to_string(),
-                    _ => label(&h.run_id),
-                };
                 more.push(format!(
-                    "history {address} {} {run} {}",
+                    "history {address} {} {} {}",
                     h.action,
+                    label(&h.run_id),
                     h.attributes_json.as_deref().unwrap_or("-")
                 ));
             }
@@ -1129,15 +1118,6 @@ impl Side {
              LEFT JOIN runs r ON r.id = p.run_id WHERE p.workspace_id = '{ws}'"
         );
         for r in self.raw.rows(&q).await {
-            // Not those of crashed runs, which a later write at the address ends (#118): on
-            // PostgreSQL a sync's and a move's too, on SQLite only a commit's
-            // (`sqlite_sync_ends_crashed_runs_journal_rows`, ignored until fixed). Nor those of a
-            // run completed after its lease went, which PostgreSQL keeps crashed and SQLite
-            // records failed.
-            let crashed = r[3].as_deref() == Some("crashed");
-            if crashed || self.lost_end.contains(&label(&r[2])) {
-                continue;
-            }
             more.push(format!(
                 "journal {} {} {}",
                 r[0].as_deref().unwrap_or("-"),
@@ -1155,17 +1135,7 @@ impl Side {
                 r[1].as_deref().unwrap_or("-"),
                 r[2].as_deref().unwrap_or("-"),
             );
-            // A crashed run completed after all: SQLite records the completion, PostgreSQL
-            // keeps it crashed (`sqlite_keeps_a_crashed_run_crashed`, ignored until fixed).
-            let ended = self.lost_end.contains(&run)
-                && matches!(
-                    (status, code),
-                    ("failed", "locks_lost") | ("crashed", "unlocked")
-                );
-            match ended {
-                true => more.push(format!("run {run} ended after its lease")),
-                false => more.push(format!("run {run} {status} {code} open={open}")),
-            }
+            more.push(format!("run {run} {status} {code} open={open}"));
         }
         let q = format!(
             "SELECT resource_address, locked_by FROM resource_locks WHERE workspace_id = '{ws}'"
@@ -1675,7 +1645,6 @@ async fn interleaving(seed: u64, schema: &PgSchema, pool: &sqlx::PgPool) -> Resu
         versions: side.versions.clone(),
         bumped: false,
         dumped: BTreeMap::new(),
-        lost_end: Default::default(),
         moved_away: Default::default(),
     };
     // The key change, paused between its first batch's read and write. On a thread and
@@ -1767,7 +1736,6 @@ async fn interleaving(seed: u64, schema: &PgSchema, pool: &sqlx::PgPool) -> Resu
         versions: side.versions.clone(),
         bumped: false,
         dumped: BTreeMap::new(),
-        lost_end: Default::default(),
         moved_away: Default::default(),
     };
     let mut reader = fresh(&side);
@@ -1803,14 +1771,13 @@ async fn interleaving(seed: u64, schema: &PgSchema, pool: &sqlx::PgPool) -> Resu
     Ok(())
 }
 
-// ─── New bugs the differential found (ignored until fixed) ────────────────────
+// ─── Bugs the differential found ──────────────────────────────────────────────
 
 /// SQLite lets a crashed run be completed, and the crash disappears from run history:
 /// `complete_run` updates the row whatever its status. PostgreSQL completes only a running run
 /// (#120). Found by `state_backends_keep_the_model` (seed 9): a run whose lease expired and was
 /// reclaimed ends `failed` on SQLite and stays `crashed` on PostgreSQL.
 #[tokio::test]
-#[ignore = "new bug: SQLite complete_run overwrites a crashed run (PostgreSQL refuses, #120)"]
 async fn sqlite_keeps_a_crashed_run_crashed() {
     let dir = tempfile::tempdir().unwrap();
     let (b, _) = sqlite(dir.path()).await;
@@ -1830,7 +1797,6 @@ async fn sqlite_keeps_a_crashed_run_crashed() {
 /// None)` in `import_tfstate`); PostgreSQL records the run, as both do for sync. Found by
 /// `state_backends_keep_the_model` (seed 1).
 #[tokio::test]
-#[ignore = "new bug: SQLite import_tfstate drops run_id from its history rows"]
 async fn sqlite_import_history_names_its_run() {
     let dir = tempfile::tempdir().unwrap();
     let (b, raw) = sqlite(dir.path()).await;
@@ -1858,7 +1824,6 @@ async fn sqlite_import_history_names_its_run() {
 /// stop reporting a pending update the sync reconciled. (A move, `move_resources`, differs the
 /// same way.) Found by `state_backends_keep_the_model` (seed 1126).
 #[tokio::test]
-#[ignore = "new bug: SQLite sync_tfstate and move_resources keep crashed runs' journal rows"]
 async fn sqlite_sync_ends_crashed_runs_journal_rows() {
     let dir = tempfile::tempdir().unwrap();
     let (b, raw) = sqlite(dir.path()).await;

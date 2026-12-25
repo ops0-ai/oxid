@@ -394,7 +394,6 @@ fn pg_inits_adopting_one_lineage() {
 /// failed: workspaces.name` (`create_workspace` is not idempotent there, as PostgreSQL's is
 /// since #134) or `database is locked`.
 #[test]
-#[ignore = "new bug: concurrent SQLite inits fail with a raw UNIQUE or busy error"]
 fn sqlite_inits_adopting_one_lineage_refuse_clearly() {
     inits_adopting_one_lineage(|| Some(Db::Sqlite), true);
 }
@@ -430,7 +429,7 @@ fn sqlite_first_inits_of_one_workspace() {
 
 #[test]
 fn pg_first_inits_of_one_workspace() {
-    first_inits_of_one_workspace(pg, false);
+    first_inits_of_one_workspace(pg, true);
 }
 
 /// New bug: of two first `init`s of one workspace adopting a state, the one that comes second
@@ -439,7 +438,6 @@ fn pg_first_inits_of_one_workspace() {
 /// runs with no workspace to except, read before the other created it), or on SQLite with a
 /// raw `database is locked`.
 #[test]
-#[ignore = "new bug: a concurrent first init is refused as if its own workspace were another"]
 fn sqlite_first_inits_of_one_workspace_refuse_clearly() {
     first_inits_of_one_workspace(|| Some(Db::Sqlite), true);
 }

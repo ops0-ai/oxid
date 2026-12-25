@@ -383,6 +383,9 @@ DECLARE
 BEGIN
   IF write = 'upsert' THEN
     r := jsonb_populate_record(NULL::@S@.resources, op->'row');
+    -- The database's clock for every login, as run times: the stale-branch guard compares a
+    -- row's write time with commit times, and runners' clocks differ (bundle 3 on).
+    r.updated_at := clock_timestamp();
     IF r.address IS DISTINCT FROM addr OR r.workspace_id IS DISTINCT FROM ws THEN
       RAISE EXCEPTION USING ERRCODE = 'OXW04',
         MESSAGE = format('row %s is not the address it is written at (%s)', r.address, addr);
@@ -710,6 +713,13 @@ BEGIN
       -- History stays where it was written; the move is appended at the new address.
       PERFORM @S@.oxid__history(ws, op->>'to', 'move'::text, NULL::jsonb, run, op->>'from',
           scoped);
+      -- Both addresses are written under this run's lock: as a commit there, the updates and
+      -- deletes runs that crashed (and are known to be gone) left are reconciled (bundle 3 on).
+      DELETE FROM @S@.pending_ops o WHERE o.workspace_id = ws
+        AND o.address IN (op->>'from', op->>'to')
+        AND o.action IN ('update', 'delete') AND o.run_id IS DISTINCT FROM run
+        AND EXISTS (SELECT 1 FROM @S@.runs x WHERE x.id = o.run_id AND x.status = 'crashed'
+                    AND x.error_code IS DISTINCT FROM 'lease_expired');
       moved := true;
       out := out || COALESCE(to_jsonb(v), 'null'::jsonb);
     WHEN 'provider' THEN

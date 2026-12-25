@@ -2373,7 +2373,10 @@ async fn cmd_init(
         }
     };
     if let Some((source, Some(json), _)) = &found {
-        let except = ws_now.as_ref().map(|w| w.id.as_str());
+        // Read again: another first `init` of this workspace may have created (and imported
+        // into) it since, and it is not another workspace holding this state.
+        let own = backend.get_workspace(&dest).await?;
+        let except = own.as_ref().map(|w| w.id.as_str());
         if let Some(lineage) = &source.lineage {
             refuse_lineage_elsewhere(&*backend, lineage, except).await?;
         }
@@ -2583,12 +2586,11 @@ async fn cmd_init(
             for note in &notes {
                 eprintln!("  {} {note}", "!".yellow());
             }
-            let result = with_workspace_lock(
-                cli,
-                &*backend,
-                &ws.id,
-                import_in_run(&*backend, &ws.id, &state_json, Some(&source)),
-            )
+            let result = with_workspace_lock(cli, &*backend, &ws.id, async {
+                // Another first `init` may have imported and written to it meanwhile.
+                refuse_reimport(&*backend, &ws, false).await?;
+                import_in_run(&*backend, &ws.id, &state_json, Some(&source)).await
+            })
             .await?;
             println!(
                 "  {} Imported {} resource(s) from {}",
