@@ -117,7 +117,7 @@ pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
 # already in Cargo.lock through aes-gcm.
 zeroize = "1"
 # Azure Shared Key signatures (src/cloud_auth/azure.rs); already in Cargo.lock through pbkdf2.
-hmac = "0.12"
+hmac = "0.13"
 
 # Built-in functions (src/executor/functions.rs). All but bcrypt were already in Cargo.lock as
 # dependencies of pgp, rsa and serde_yaml.
