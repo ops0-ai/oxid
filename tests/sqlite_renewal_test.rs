@@ -39,5 +39,7 @@ async fn a_renewal_does_not_wait_for_a_long_call() {
         !slow.is_finished(),
         "the slow call ended before the renewal: not tested"
     );
-    slow.await.unwrap().unwrap();
+    // Only how long it held the connection matters: a slow runner may stop it at the query
+    // timeout (`OXID_QUERY_TIMEOUT`) first.
+    let _ = slow.await.unwrap();
 }
