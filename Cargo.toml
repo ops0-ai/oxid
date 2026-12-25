@@ -23,6 +23,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # HCL parsing
 hcl-rs = "0.20.2"
+# hcl-edit's identifier rules, for heredoc markers in the nesting check (already in the build)
+hcl-primitives = "0.2"
 
 # Dependency graph
 petgraph = "0.6"

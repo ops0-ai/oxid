@@ -182,15 +182,35 @@ fn yamldecode_bounds_alias_expansion() {
     assert_eq!(v, expanded);
 }
 
+/// The error of HCL refused by the operand nesting check (see `nesting_refused`).
+const NESTING: &str = "inside operators, which oxid does not parse";
+
+/// `src` (a body, or a template) is refused by the nesting check, within a second.
+#[track_caller]
+fn nesting_refused(src: &str, template: bool) {
+    let start = std::time::Instant::now();
+    let e = oxid::hcl::parser::check_operand_nesting(src, template).unwrap_err();
+    assert!(format!("{e:#}").contains(NESTING), "{e:#}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+}
+
 /// Brackets nested deep inside operators are refused quickly: hcl-edit parses an operand that
 /// fails twice, so each level doubled the time (the fuzzed `encryption` block took minutes).
-/// Nesting without operators, and a little within them, still parses.
+/// So is much text a little less deep. Nesting without operators, a little within them, and a
+/// large file at the depth real configurations reach still parse.
 #[test]
 fn operand_nesting_is_bounded() {
     let fuzzed = include_bytes!("../fuzz/corpus/small_configs/5782b46a7ac5ad23");
     let fuzzed = std::str::from_utf8(&fuzzed[1..]).unwrap();
+    nesting_refused(fuzzed, false);
     let start = std::time::Instant::now();
     assert!(oxid::state::tofu_encryption::parse(fuzzed).is_err());
+    // A fuzzed lock file (first byte 0) of the same shape.
+    let lock = include_bytes!("../fuzz/corpus/small_configs/b2b1274f394f70d4");
+    let lock = std::str::from_utf8(&lock[1..]).unwrap();
+    nesting_refused(lock, false);
+    let e = oxid::provider::lockfile::LockFile::parse(lock).unwrap_err();
+    assert!(format!("{e:#}").contains(NESTING), "{e:#}");
     let path = Path::new("main.tf");
     let deep = format!("a = {}", "c % c % {".repeat(40));
     let e = oxid::hcl::parser::parse_hcl(&deep, path).unwrap_err();
@@ -199,6 +219,36 @@ fn operand_nesting_is_bounded() {
         "{e:#}"
     );
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    // 16 levels (allowed alone), then 100 KB that each level would parse twice.
+    nesting_refused(
+        &format!("a = {}{}", "c % c % {".repeat(16), "k = 1\n".repeat(17_000)),
+        false,
+    );
+    let deep = "c % c % {".repeat(40);
+    // A template, and a heredoc's.
+    nesting_refused(&format!("x ${{{deep}"), true);
+    nesting_refused(&format!("a = <<EOT\n${{{deep}\nEOT\n"), false);
+    // A quoted string may hold a line end; heredoc markers and their end follow HCL's
+    // identifiers, not ASCII.
+    nesting_refused(&format!("a = \"\n#${{{deep}"), false);
+    nesting_refused(&format!("a = <<\u{c9}OT\n#${{{deep}\n\u{c9}OT\n"), false);
+    nesting_refused(&format!("a = <<EOT\nEOT\u{e9}\n#${{{deep}\nEOT\n"), false);
+    // The lock file, the CLI configuration and a quoted variable type.
+    assert!(format!(
+        "{:#}",
+        oxid::provider::lockfile::LockFile::parse(&format!("a = {deep}")).unwrap_err()
+    )
+    .contains(NESTING));
+    assert!(format!(
+        "{:#}",
+        oxid::svchost::parse_cli_config_hcl(&format!("a = {deep}")).unwrap_err()
+    )
+    .contains(NESTING));
+    let ty = format!("object({{a = {deep}");
+    let e = oxid::cty::typeexpr::parse(&ty, &|_| unreachable!()).unwrap_err();
+    assert!(format!("{e:#}").contains(NESTING), "{e:#}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+
     let objects = format!(
         "locals {{\n  a = {}1{}\n}}\n",
         "{ b = ".repeat(40),
@@ -211,6 +261,32 @@ fn operand_nesting_is_bounded() {
         ")".repeat(16)
     );
     oxid::hcl::parser::parse_hcl(&operands, path).unwrap();
+    let heredoc = "locals {\n  a = <<\u{c9}OT\n${1 + (2)}\n  \u{c9}OT\n  b = 1\n}\n";
+    oxid::hcl::parser::parse_hcl(heredoc, path).unwrap();
+    // 5 MB four levels deep; a 200 KB line of spaces in a heredoc and a template, read once.
+    let big = format!("a = {}{}", "c % c % {".repeat(4), "k = 1\n".repeat(830_000));
+    oxid::hcl::parser::check_operand_nesting(&big, false).unwrap();
+    let spaces = " ".repeat(200_000);
+    let start = std::time::Instant::now();
+    oxid::hcl::parser::check_operand_nesting(&format!("a = <<EOT\n{spaces}\nEOT\n"), false)
+        .unwrap();
+    oxid::hcl::parser::check_operand_nesting(&spaces, true).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// A `-backend-config` file nesting deep inside operators is refused quickly.
+#[test]
+fn backend_config_files_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.tf"), "").unwrap();
+    let deep = format!("path = {}", "c % c % {".repeat(40));
+    std::fs::write(dir.path().join("bc.hcl"), deep).unwrap();
+    let start = std::time::Instant::now();
+    let o = oxid(dir.path(), &["init", "-backend-config=bc.hcl"], &[]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains(NESTING), "{t}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{t}");
 }
 
 /// `n` locals, each reading the one before, and a resource and an output reading the last.
@@ -399,7 +475,7 @@ exec "$REAL" "$@""#;
 #[test]
 fn a_provider_exiting_before_its_handshake_fails_at_once() {
     let p = wrapped_null(
-        "( sleep 20 ) &\nexit 3",
+        "( sleep 20 ) &\necho $! > bg.pid\nexit 3",
         "resource \"null_resource\" \"a\" {}\n",
     );
     let started = std::time::Instant::now();
@@ -410,6 +486,20 @@ fn a_provider_exiting_before_its_handshake_fails_at_once() {
         t.contains("Provider exited before handshake (exit status: 3)"),
         "{t}"
     );
+    // What it started is killed with it.
+    let pid = std::fs::read_to_string(p.join("bg.pid")).unwrap();
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    while alive() && started.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!alive(), "the provider's background process still runs");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(15),
         "{t}"

@@ -11,8 +11,10 @@ use super::{convert, Type, Value};
 
 /// A variable's `type` (as written, e.g. `list(object({ a = string }))`) as an HCL expression.
 pub(crate) fn parse_type(ty: &str) -> Result<hcl::Expression> {
-    let body: hcl::Body =
-        hcl::from_str(&format!("t = {ty}")).with_context(|| format!("invalid type `{ty}`"))?;
+    let src = format!("t = {ty}");
+    crate::hcl::parser::check_operand_nesting(&src, false)
+        .with_context(|| format!("invalid type `{ty}`"))?;
+    let body: hcl::Body = hcl::from_str(&src).with_context(|| format!("invalid type `{ty}`"))?;
     Ok(body
         .attributes()
         .next()

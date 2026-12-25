@@ -614,7 +614,19 @@ impl ProviderConnection {
             .context("Failed to capture provider stderr")?;
         tokio::spawn(drain_stderr(stderr));
 
-        let (protocol_version, channel) = super::transport::connect(&mut child).await?;
+        // Taken now: once `connect` has reaped a provider that exited, the child has no id.
+        let pid = child.id();
+        let (protocol_version, channel) = match super::transport::connect(&mut child).await {
+            Ok(connected) => connected,
+            Err(e) => {
+                // What it started (holding its stdout or stderr) goes with it. Its group outlives
+                // a reaped leader while a member runs, so the id is not reused before this.
+                if let Some(pid) = pid {
+                    crate::os_process::kill_group(pid);
+                }
+                return Err(e);
+            }
+        };
 
         // AWS provider schema is ~256MB, so we need large message limits
         const MAX_MSG_SIZE: usize = 256 * 1024 * 1024;
