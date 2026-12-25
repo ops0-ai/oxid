@@ -171,7 +171,13 @@ pub fn private_exec(mut p: VerifiedProvider) -> Result<VerifiedProvider> {
     // A hard link shares the inode: only when no other user may rewrite it in place after the
     // hash below. Otherwise a copy, written under a temporary name and renamed when whole.
     let linked = crate::private_fs::writable_only_by_me(&p.binary)
-        && std::fs::hard_link(&p.binary, &private).is_ok();
+        && std::fs::hard_link(&p.binary, &private).is_ok()
+        // Checked again on the link (the inode it now shares): the path may have been swapped
+        // for another user's file between the check above and the link.
+        && (crate::private_fs::writable_only_by_me(&private) || {
+            let _ = std::fs::remove_file(&private);
+            false
+        });
     if !linked {
         let partial = p.meta.join(format!("{EXEC_PREFIX}{pid}-{n}-partial"));
         (std::fs::copy(&p.binary, &partial))

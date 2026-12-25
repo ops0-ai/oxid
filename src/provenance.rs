@@ -862,8 +862,10 @@ pub fn check_cloud() -> anyhow::Result<()> {
 /// account (project, subscription), region and tenant are compared, each only when both sides
 /// know it: a value set on one side only (a role's derived account in one runner, exported keys
 /// in the other) or unknown when planned (`unknown`) proves no other identity. The principal
-/// and profile are never compared (a read-only plan role and an apply role of one account).
-/// Instances in only one list are not compared. Pure.
+/// and profile are compared only when the account is not known on both sides (two profiles,
+/// with no account oxid can see, may be two accounts); with the account known on both, a
+/// read-only plan role and an apply role of one account pass. Instances in only one list are
+/// not compared. Pure.
 pub fn cloud_mismatch(planned: &Value, now: &Value) -> Option<String> {
     const COMPARED: [&str; 3] = ["account", "region", "tenant"];
     let unknown = |e: &Value| -> Vec<String> {
@@ -883,7 +885,16 @@ pub fn cloud_mismatch(planned: &Value, now: &Value) -> Option<String> {
             continue;
         };
         let skip = [unknown(&p), unknown(&n)].concat();
-        let differ: Vec<String> = (COMPARED.iter())
+        let known = |e: &Value, k: &str| {
+            !skip.iter().any(|s| s == k) && e.get(k).and_then(Value::as_str).is_some()
+        };
+        let account_known = known(&p, "account") && known(&n, "account");
+        let fields: &[&str] = if account_known {
+            &COMPARED
+        } else {
+            &["account", "region", "tenant", "principal", "profile"]
+        };
+        let differ: Vec<String> = (fields.iter())
             .filter(|k| !skip.iter().any(|s| s == *k))
             .filter_map(|k| {
                 match (

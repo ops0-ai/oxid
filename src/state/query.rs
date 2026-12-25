@@ -51,6 +51,19 @@ pub const QUERY_TIMEOUT_ENV: &str = "OXID_QUERY_TIMEOUT";
 pub fn query_timeout_setting() -> String {
     match std::env::var(QUERY_TIMEOUT_ENV) {
         Ok(v) if !v.trim().is_empty() && v.trim().bytes().all(|b| b.is_ascii_digit()) => {
+            // Before 0.11.2 PostgreSQL read a bare number as milliseconds: a value that large
+            // was most likely meant so.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            if v.trim().parse::<u64>().is_ok_and(|n| n >= 1000) {
+                WARNED.call_once(|| {
+                    eprintln!(
+                        "warning: {QUERY_TIMEOUT_ENV}={} is read as seconds since 0.11.2; \
+                         write {}ms for milliseconds",
+                        v.trim(),
+                        v.trim()
+                    )
+                });
+            }
             format!("{}s", v.trim())
         }
         Ok(v) => v,

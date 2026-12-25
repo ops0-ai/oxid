@@ -1258,10 +1258,11 @@ fn test_cloud_env_only_for_null_config() {
 }
 
 /// #61: a saved plan's cloud identities against the apply's, built by `cloud_identity` as the
-/// provider manager records them. Only the account, region and tenant are compared, each only
-/// when both sides know it: another region refuses; a profile or principal alone does not; an
-/// account known on one side only (a role's derived account in an EKS pod, exported keys in
-/// CI) does not; an instance in one list only is not compared.
+/// provider manager records them. Each field is compared only when both sides know it: another
+/// region refuses; with the account known on both sides, another profile or principal does
+/// not; with no account known (plain profiles), another profile refuses; an account known on
+/// one side only (a role's derived account in an EKS pod, exported keys in CI) does not; an
+/// instance in one list only is not compared.
 #[test]
 fn test_saved_plan_cloud_identity_mismatch() {
     use oxid::provenance::cloud_mismatch;
@@ -1320,6 +1321,24 @@ fn test_saved_plan_cloud_identity_mismatch() {
         "{why}"
     );
     assert_eq!(cloud_mismatch(&planned, &json!([])), None);
+    // No account oxid can see on either side: two profiles may be two accounts.
+    let staging = made(
+        json!({}),
+        &[("AWS_PROFILE", "staging"), ("AWS_REGION", "eu-central-1")],
+    );
+    let production = made(
+        json!({}),
+        &[
+            ("AWS_PROFILE", "production"),
+            ("AWS_REGION", "eu-central-1"),
+        ],
+    );
+    let why = cloud_mismatch(&staging, &production).unwrap();
+    assert!(
+        why.contains("profile \"staging\" when planned, \"production\" now"),
+        "{why}"
+    );
+    assert_eq!(cloud_mismatch(&staging, &staging.clone()), None);
 }
 
 /// #61: values unknown when the plan was made (a role from a resource, a region from a data
