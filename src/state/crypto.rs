@@ -126,6 +126,14 @@ impl WorkspaceKeys {
         }
     }
 
+    /// Whether an `enable` of this workspace began and has not finished (its current key row
+    /// says so): plain values are then expected beside sealed ones.
+    pub fn enable_unfinished(&self) -> bool {
+        (self.current.provider_meta.as_deref())
+            .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+            .is_some_and(|m| m[COMPACT_PENDING] == true)
+    }
+
     pub fn kid(&self) -> &str {
         &self.current.kid
     }
@@ -542,10 +550,31 @@ pub fn seal_imported(
     Ok((attrs, private))
 }
 
-/// Why an encrypted workspace holds a plain value where only sealed ones belong.
-const PLAIN_WHY: &str = "an `oxid state encryption enable` was interrupted (every command but \
-    enable is refused until it finishes: run `oxid state encryption enable` again), or it was \
-    changed by hand. Nothing was written.";
+/// The current key row's flag while an `enable` has not finished (see `keys::enable`).
+pub const COMPACT_PENDING: &str = "compact_pending";
+
+/// Why an encrypted workspace holds a plain value where only sealed ones belong: an `enable`
+/// that has not finished (then running it again is the fix), or else a value written outside
+/// oxid, which nothing should seal as if oxid had written it.
+fn plain_why(k: &WorkspaceKeys) -> &'static str {
+    match k.enable_unfinished() {
+        true => PLAIN_UNFINISHED,
+        false => PLAIN_OUTSIDE,
+    }
+}
+
+const PLAIN_UNFINISHED: &str =
+    "an `oxid state encryption enable` was interrupted (every command but enable \
+            is refused until it finishes: run `oxid state encryption enable` again). Nothing \
+            was written.";
+
+/// A plain value no unfinished `enable` explains (and one a re-encryption refuses).
+const PLAIN_OUTSIDE: &str =
+    "it was written outside oxid (changed by hand, or restored from a backup taken \
+            before the workspace was encrypted), so oxid does not trust it. Restore the row from \
+            a backup of this workspace's state; `oxid state encryption enable` and `rekey` refuse \
+            to seal it (`enable -accept-plain` does, recorded, if a person decides the value is \
+            right). Nothing was written.";
 
 /// A stored resource row's values opened. In an encrypted workspace provider private data is
 /// always sealed: plain data was written by hand (or by an `enable` that has not finished).
@@ -560,8 +589,9 @@ pub fn open_resource(k: Option<&WorkspaceKeys>, r: &mut ResourceState) -> Result
             "encryption_value_invalid",
             format!(
                 "{}'s provider private data is stored in plain text in an encrypted workspace: \
-                 {PLAIN_WHY}",
-                r.address
+                 {}",
+                r.address,
+                k.map_or("", plain_why)
             ),
         ));
     }
@@ -577,7 +607,7 @@ pub fn open_attrs(
     attributes: &str,
 ) -> Result<String> {
     if let Some(k) = k.filter(|k| k.mode == Mode::Full && strict_reads()) {
-        refuse_plain(k, address, attributes)?;
+        refuse_plain(k, address, attributes, plain_why(k))?;
     }
     open_object(k, ws, RESOURCES, address, attributes, None, None)
 }
@@ -598,7 +628,7 @@ fn strict_reads() -> bool {
 
 /// In mode full every stored attribute value is sealed: a plain one was written by hand (a
 /// downgrade), refused.
-fn refuse_plain(k: &WorkspaceKeys, address: &str, attributes: &str) -> Result<()> {
+fn refuse_plain(k: &WorkspaceKeys, address: &str, attributes: &str, why: &str) -> Result<()> {
     let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(attributes)
     else {
         return Ok(());
@@ -611,12 +641,41 @@ fn refuse_plain(k: &WorkspaceKeys, address: &str, attributes: &str) -> Result<()
             "encryption_value_invalid",
             format!(
                 "{address}.{key} is stored in plain text in workspace {}, which is encrypted in \
-                 mode full: {PLAIN_WHY}",
-                k.workspace_id
+                 mode full: {}",
+                k.workspace_id, why
             ),
         ));
     }
     Ok(())
+}
+
+/// The refusal of a plain pending operation in mode full.
+fn plain_op(op: &PendingOp, why: &str) -> anyhow::Error {
+    Refused::error(
+        "encryption_value_invalid",
+        format!(
+            "the pending operation at {} is stored in plain text in workspace {}, which is \
+             encrypted in mode full: {}",
+            op.address, op.workspace_id, why
+        ),
+    )
+}
+
+/// The refusal of a plain output in mode full.
+fn plain_output(o: &OutputValue, why: &str) -> anyhow::Error {
+    Refused::error(
+        "encryption_value_invalid",
+        format!(
+            "output {} is stored in plain text in a workspace encrypted in mode full: {}",
+            o.output_name, why
+        ),
+    )
+}
+
+/// For a re-encryption that refuses plain values: the keys it seals with, in mode full.
+fn plain_refused(r: &Reseal) -> Option<&WorkspaceKeys> {
+    r.to.as_deref()
+        .filter(|k| r.refuse_plain && k.mode == Mode::Full)
 }
 
 /// Provider private data sealed whole (the sealed string's bytes); empty stays empty.
@@ -712,7 +771,7 @@ pub fn open_history(
         k.filter(|k| k.mode == Mode::Full && strict_reads()),
         attributes,
     ) {
-        refuse_plain(k, address, a)?;
+        refuse_plain(k, address, a, plain_why(k))?;
     }
     attributes
         .map(|a| open_object(k, ws, HISTORY, address, a, None, None))
@@ -776,15 +835,8 @@ pub fn open_op(k: Option<&WorkspaceKeys>, op: &mut PendingOp) -> Result<()> {
         _ => {
             // Every journal object of an encrypted workspace is sealed: a plain one was
             // written by hand (#168).
-            if k.is_some_and(|k| k.mode == Mode::Full) && strict_reads() {
-                return Err(Refused::error(
-                    "encryption_value_invalid",
-                    format!(
-                        "the pending operation at {} is stored in plain text in workspace {}, \
-                         which is encrypted in mode full: {PLAIN_WHY}",
-                        op.address, op.workspace_id
-                    ),
-                ));
+            if let Some(k) = k.filter(|k| k.mode == Mode::Full && strict_reads()) {
+                return Err(plain_op(op, plain_why(k)));
             }
             None
         }
@@ -827,15 +879,10 @@ pub fn seal_output(
 
 pub fn open_output(k: Option<&WorkspaceKeys>, o: &mut OutputValue) -> Result<()> {
     if !is_sealed(&o.output_value) {
-        if k.is_some_and(|k| k.mode == Mode::Full) && strict_reads() && o.output_value != "null" {
-            return Err(Refused::error(
-                "encryption_value_invalid",
-                format!(
-                    "output {} is stored in plain text in a workspace encrypted in mode full: \
-                     {PLAIN_WHY}",
-                    o.output_name
-                ),
-            ));
+        if let Some(k) = k.filter(|k| k.mode == Mode::Full && strict_reads()) {
+            if o.output_value != "null" {
+                return Err(plain_output(o, plain_why(k)));
+            }
         }
         return Ok(());
     }
@@ -956,6 +1003,9 @@ pub fn sealed_in(s: &str) -> bool {
 pub struct Reseal {
     pub from: Option<Arc<WorkspaceKeys>>,
     pub to: Option<Arc<WorkspaceKeys>>,
+    /// In mode full, a plain value (written outside oxid) stops it instead of being sealed as
+    /// if oxid had written it: `enable` and `rekey` unless an `enable` is unfinished.
+    pub refuse_plain: bool,
     /// A value no key opens becomes null and its row is reported (`disable -lost-key`).
     pub drop_unreadable: bool,
     /// Count what would change, write nothing.
@@ -996,6 +1046,18 @@ impl Reseal {
         marks: &[String],
         dropped: &mut bool,
     ) -> Result<Option<(String, Vec<u8>)>> {
+        if let Some(k) = plain_refused(self) {
+            refuse_plain(k, address, attributes, PLAIN_OUTSIDE)?;
+            if !private.is_empty() && !private.starts_with(PREFIX.as_bytes()) {
+                return Err(Refused::error(
+                    "encryption_value_invalid",
+                    format!(
+                        "{address}'s provider private data is stored in plain text in an \
+                         encrypted workspace: {PLAIN_OUTSIDE}"
+                    ),
+                ));
+            }
+        }
         let drop = self.drop_unreadable.then_some(&mut *dropped);
         let keep = self.keep();
         let plain = open_object(
@@ -1079,6 +1141,12 @@ impl Reseal {
         if sealed.as_deref().is_some_and(|s| self.kept(s)) {
             return Ok(None);
         }
+        if plain_refused(self).is_some() {
+            let null = op.planned_json.as_deref().is_none_or(|j| j == "null");
+            if sealed.is_none() && !null {
+                return Err(plain_op(op, PLAIN_OUTSIDE));
+            }
+        }
         let mut plain = op.clone();
         match open_op(self.opener(), &mut plain) {
             Ok(()) => {}
@@ -1097,6 +1165,10 @@ impl Reseal {
     pub fn output(&self, o: &OutputValue, dropped: &mut bool) -> Result<Option<String>> {
         if self.kept(&o.output_value) {
             return Ok(None);
+        }
+        if plain_refused(self).is_some() && !is_sealed(&o.output_value) && o.output_value != "null"
+        {
+            return Err(plain_output(o, PLAIN_OUTSIDE));
         }
         let mut plain = o.clone();
         match open_output(self.opener(), &mut plain) {

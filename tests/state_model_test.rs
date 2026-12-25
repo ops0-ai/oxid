@@ -964,7 +964,7 @@ impl Side {
             Op::Reap(r) => classify(&b.release_holder(&ws, &m.runs[*r].holder()).await.map(drop)),
             Op::KeyChange => {
                 let _one = KEY_CHANGE.lock().await;
-                classify(&oxid::state::keys::enable(&*b, &ws, None).await)
+                classify(&oxid::state::keys::enable(&*b, &ws, None, false).await)
             }
         }
     }
@@ -1664,7 +1664,7 @@ async fn interleaving(seed: u64, schema: &PgSchema, pool: &sqlx::PgPool) -> Resu
             .unwrap();
         rt.block_on(async move {
             let b = PostgresBackend::connect(&url, &name).await?;
-            oxid::state::keys::enable(&b, &kws, None).await
+            oxid::state::keys::enable(&b, &kws, None, false).await
         })
     });
     let held =
@@ -1757,7 +1757,7 @@ async fn interleaving(seed: u64, schema: &PgSchema, pool: &sqlx::PgPool) -> Resu
         return Ok(());
     }
     // Resumed with nothing in between: it finishes, and every row is still the model's.
-    oxid::state::keys::enable(&*reader.b, &ws, None)
+    oxid::state::keys::enable(&*reader.b, &ws, None, false)
         .await
         .map_err(|e| format!("the resumed key change: {e:#}"))?;
     let sealed = side

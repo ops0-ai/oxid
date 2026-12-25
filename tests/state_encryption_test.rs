@@ -1307,6 +1307,17 @@ fn test_gcp_kms_with_adc_against_a_stub() {
     // Cloud KMS's own command, not another cloud's.
     assert!(out.contains("gcloud kms keys versions restore"), "{out}");
     assert!(!out.contains("aws kms"), "{out}");
+    // Cloud KMS that does not answer is said as that, naming it, not as a refusal of the key.
+    let gone = [
+        ("OXID_TEST_GCP_KMS_ENDPOINT", "http://127.0.0.1:9"),
+        ("OXID_WORKSPACE", "default"),
+    ];
+    let out = project::fails(p.run(&["plan"], &gone));
+    assert!(
+        out.contains("did not answer") && out.contains("Cloud KMS at http://127.0.0.1:9"),
+        "{out}"
+    );
+    assert!(!out.contains("refused the data key"), "{out}");
 }
 
 /// The variable a key provider reads its passphrase from (`passphrase = var.pass`) is not
@@ -1472,5 +1483,73 @@ fn test_interrupted_rekey_says_so_sqlite() {
 fn test_interrupted_rekey_says_so_postgres() {
     if let Some(db) = Db::pg() {
         interrupted_rekey_says_so(&db);
+    }
+}
+
+/// Mode full, a plain value written outside oxid: commands refuse it as that (not as an
+/// unfinished enable to run again), and `enable` and `rekey` refuse to seal it as if oxid had
+/// written it; only `enable -accept-plain`, a person's decision (refused in agent mode,
+/// recorded in the key row), does. Before, the refusal said to run `enable`, which sealed the
+/// forged value, and `state show` presented it as trusted.
+fn forged_plain_value_is_not_sealed(db: &Db) {
+    let (mut p, _) = project(db);
+    p.set_env("OXID_STATE_ENCRYPTION_MODE", "full");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.exec(match db.is_pg() {
+        true => "UPDATE resources SET attributes_json = jsonb_set(attributes_json, '{input}', '\"forged-plain\"') WHERE address = 'terraform_data.db'",
+        false => "UPDATE resources SET attributes_json = json_set(attributes_json, '$.input', 'forged-plain') WHERE address = 'terraform_data.db'",
+    });
+    let plan = p.fails(&["plan"]);
+    assert!(plan.contains("written outside oxid"), "{plan}");
+    assert!(!plan.contains("encryption enable` again"), "{plan}");
+    let st = p.ok(&["state", "encryption", "status"]);
+    assert!(st.contains("written outside oxid"), "{st}");
+    let enable = p.fails(&["state", "encryption", "enable", "-auto-approve"]);
+    assert!(enable.contains("written outside oxid"), "{enable}");
+    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS2);
+    let rekey = p.fails(&["state", "encryption", "rekey", "-auto-approve"]);
+    assert!(rekey.contains("written outside oxid"), "{rekey}");
+    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    p.fails(&["plan"]);
+    let o = p.run(
+        &[
+            "state",
+            "encryption",
+            "enable",
+            "-accept-plain",
+            "-auto-approve",
+        ],
+        &[("OXID_AGENT_ID", "agent-1")],
+    );
+    assert!(!o.status.success(), "{}", project::text(&o));
+    p.ok(&[
+        "state",
+        "encryption",
+        "enable",
+        "-accept-plain",
+        "-auto-approve",
+    ]);
+    let meta = p.query("SELECT provider_meta FROM encryption_keys WHERE retired_at IS NULL");
+    assert!(
+        meta[0]
+            .as_deref()
+            .is_some_and(|m| m.contains("plain_accepted_at")),
+        "{meta:?}"
+    );
+    p.ok(&["plan"]);
+}
+
+#[test]
+fn test_forged_plain_value_is_not_sealed_sqlite() {
+    forged_plain_value_is_not_sealed(&Db::Sqlite);
+}
+
+#[test]
+fn test_forged_plain_value_is_not_sealed_postgres() {
+    if let Some(db) = Db::pg() {
+        forged_plain_value_is_not_sealed(&db);
     }
 }
