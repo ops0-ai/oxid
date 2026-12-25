@@ -35,13 +35,7 @@ Also here:
   replace them with the previous release's `results.csv` (case and bucket columns) after each
   release. The 0.10 release gate (`corpus.sh gate`) takes a 0.9.1 run that predates the local
   cases, so it now needs a baseline covering them.
-- `corpus-local/` cases that do not plan the same yet (kept, bucket "planned with differences"):
-
-  | Case | What differs |
-  |---|---|
-  | `ephemeral-random-password`, `ephemeral-count`, `ephemeral-as-null`, `ephemeral-module-output` | plan JSON: oxid leaves ephemeral resources out of `configuration`, `planned_values` and `resource_changes` (OpenTofu lists them, action `open`), and adds `ephemeral.random_password` to `references` |
-  | `check-scoped-data` | plan JSON: oxid leaves the data source scoped to a `check` block out of `configuration` |
-  | `import-with-replace`, `import-time-static` | human plan: for an import that must be replaced oxid prints no `# Warning: this will destroy the imported resource` line; in `import-with-replace` it hides the unchanged attributes OpenTofu lists, and in `import-time-static` OpenTofu's `rfc3339` line carries `# forces replacement` twice, oxid's once |
+- `corpus-local/`: every case plans the same as OpenTofu 1.11.5 (bucket "same plan").
 - `live/`: real registry modules applied to AWS and GCP by hand (creates resources; see its
   README).
 

@@ -1,0 +1,70 @@
+{
+  "resource_changes": [
+    {
+      "address": "ephemeral.random_password.q",
+      "mode": "ephemeral",
+      "type": "random_password",
+      "name": "q",
+      "provider_name": "registry.opentofu.org/hashicorp/random",
+      "change": {
+        "actions": [
+          "open"
+        ],
+        "before": null,
+        "after": null,
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": false
+      }
+    },
+    {
+      "address": "module.m.ephemeral.random_password.p",
+      "module_address": "module.m",
+      "mode": "ephemeral",
+      "type": "random_password",
+      "name": "p",
+      "provider_name": "registry.opentofu.org/hashicorp/random",
+      "change": {
+        "actions": [
+          "open"
+        ],
+        "before": null,
+        "after": null,
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": false
+      }
+    }
+  ],
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "ephemeral.random_password.q",
+          "mode": "ephemeral",
+          "type": "random_password",
+          "name": "q",
+          "provider_name": "registry.opentofu.org/hashicorp/random",
+          "schema_version": 0,
+          "sensitive_values": false
+        }
+      ],
+      "child_modules": [
+        {
+          "resources": [
+            {
+              "address": "module.m.ephemeral.random_password.p",
+              "mode": "ephemeral",
+              "type": "random_password",
+              "name": "p",
+              "provider_name": "registry.opentofu.org/hashicorp/random",
+              "schema_version": 0,
+              "sensitive_values": false
+            }
+          ],
+          "address": "module.m"
+        }
+      ]
+    }
+  }
+}

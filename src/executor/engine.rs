@@ -343,6 +343,19 @@ pub struct PlanSummary {
     /// objects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deposed: Vec<PlannedChange>,
+    /// The ephemeral resource instances the plan walked (opened, or left to apply): plan JSON
+    /// lists each, action `open`, never with a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ephemerals: Vec<PlannedEphemeral>,
+}
+
+/// An ephemeral resource instance of a plan: its address only, its result never kept.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PlannedEphemeral {
+    pub address: String,
+    pub provider_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<serde_json::Value>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -934,6 +947,23 @@ impl ResourceEngine {
                 *c = now.clone();
             }
         }
+        // Those the walk reached (a destroy plan opens none).
+        let ephemerals: Vec<PlannedEphemeral> = (order.iter())
+            .filter(|i| !destroy && target_indices.as_ref().is_none_or(|t| t.contains(i)))
+            .filter_map(|&i| match &graph[i] {
+                DagNode::Ephemeral {
+                    address,
+                    provider_source,
+                    index,
+                    ..
+                } => Some(PlannedEphemeral {
+                    address: address.clone(),
+                    provider_source: provider_source.clone(),
+                    index: resource_index_to_json(index.as_ref()),
+                }),
+                _ => None,
+            })
+            .collect();
         let mut changes = Vec::new();
         let mut outputs = Vec::new();
         let secrets = sensitive_values(workspace, &var_defaults);
@@ -1348,6 +1378,7 @@ impl ResourceEngine {
         }
         let summary = PlanSummary {
             deposed,
+            ephemerals,
             changes,
             outputs,
             creates,
@@ -7138,6 +7169,7 @@ fn provider_configs(
         .resources
         .iter()
         .chain(&ws.data_sources)
+        .chain(scoped(ws))
         .chain(&ws.ephemerals))
     .map(|r| {
         let local = (r.provider_ref.as_deref())
@@ -7287,24 +7319,37 @@ fn module_configuration(
         provider_key(local, path)
     };
     let mut resources = Vec::new();
-    for (resource, data) in
-        (ws.resources.iter().map(|r| (r, false))).chain(ws.data_sources.iter().map(|d| (d, true)))
-    {
+    // A check block's scoped data source is listed with the others, as OpenTofu lists it.
+    let all = (ws.resources.iter().map(|r| (r, "managed")))
+        .chain(
+            ws.data_sources
+                .iter()
+                .chain(scoped(ws))
+                .map(|d| (d, "data")),
+        )
+        .chain(ws.ephemerals.iter().map(|e| (e, "ephemeral")));
+    for (resource, mode) in all {
+        let data = mode == "data";
         let mut expressions = serde_json::Map::new();
         let local = (resource.provider_ref.as_deref())
             .unwrap_or_else(|| resource.resource_type.split('_').next().unwrap_or("aws"));
         let local = local.split('.').next().unwrap_or(local);
         let source = (local_sources.get(local).cloned())
             .unwrap_or_else(|| resource_graph::default_source(local));
-        let shape = shapes.get(&(data, provider_fqn(&source), resource.resource_type.clone()));
+        // shortcut: no shapes of ephemeral types (their nested blocks are written as lists);
+        // load ephemeral schemas in `block_shapes` when one with nested blocks needs it.
+        let shape = (shapes.get(&(data, provider_fqn(&source), resource.resource_type.clone())))
+            .filter(|_| mode != "ephemeral");
         for (key, expr) in &resource.attributes {
             let e = argument_config_json(expr, key, &resource.block_paths, shape);
             if !e.is_null() {
                 expressions.insert(key.clone(), e);
             }
         }
-        let mode = if data { "data" } else { "managed" };
-        let prefix = if data { "data." } else { "" };
+        let prefix = match mode {
+            "managed" => String::new(),
+            m => format!("{m}."),
+        };
         let mut entry = serde_json::json!({
             "address": format!("{prefix}{}.{}", resource.resource_type, resource.name),
             "mode": mode,
@@ -7333,9 +7378,12 @@ fn module_configuration(
         }
         resources.push(entry);
     }
-    // Managed resources then data sources, each by address, as OpenTofu lists them.
+    // Managed resources, data sources, then ephemeral resources, each by address, as OpenTofu
+    // lists them.
     resources.sort_by(|a, b| {
-        let key = |r: &serde_json::Value| (r["mode"] == "data", r["address"].to_string());
+        let rank =
+            |m: &serde_json::Value| ["managed", "data", "ephemeral"].iter().position(|x| m == x);
+        let key = |r: &serde_json::Value| (rank(&r["mode"]), r["address"].to_string());
         key(a).cmp(&key(b))
     });
     let mut out = serde_json::Map::new();
@@ -7685,7 +7733,7 @@ fn reference_traversals(parts: &[String], bound: &mut Vec<String>, out: &mut Vec
     if !bound.contains(first) && parts.len() > 1 {
         // The object named: the subject, and an address it adds after the traversals.
         let named = match parts[0].as_str() {
-            "data" => 3,
+            "data" | "ephemeral" => 3,
             // `self.a.b`: the subject is `self` (OpenTofu's `addrs.Self`).
             "self" => 1,
             _ => 2,

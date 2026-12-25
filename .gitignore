@@ -38,6 +38,8 @@ claude-code-prompt.md
 .terraform/
 *.tfstate
 *.tfstate.*
+# Corpus fixtures read by terraform_remote_state (no real state).
+!tests/e2e/corpus-local/**/*.tfstate
 .terraform.lock.hcl
 
 # CDKTF Fixtures

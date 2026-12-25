@@ -1,0 +1,35 @@
+random_string.s: Preparing import... [id=abc]
+random_string.s: Refreshing state... [id=abc]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+-/+ destroy and then create replacement
+
+OpenTofu will perform the following actions:
+
+  # random_string.s must be replaced
+  # (imported from "abc")
+  # Warning: this will destroy the imported resource
+-/+ resource "random_string" "s" {
+      ~ id          = "abc" -> (known after apply)
+      ~ length      = 3 -> 5 # forces replacement
+        lower       = true
+        min_lower   = 0
+        min_numeric = 0
+        min_special = 0
+        min_upper   = 0
+        number      = true
+        numeric     = true
+      ~ result      = "abc" -> (known after apply)
+        special     = true
+        upper       = true
+    }
+
+Plan: 1 to import, 1 to add, 0 to change, 1 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Saved the plan to: p
+
+To perform exactly these actions, run the following command to apply:
+    tofu apply "p"

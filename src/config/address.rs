@@ -164,6 +164,14 @@ pub fn module_of(address: &str) -> String {
         .unwrap_or_default()
 }
 
+/// An ephemeral resource instance's address (`module.a.ephemeral.t.n[0]`) as the data source
+/// of the same module, type, name and key is written (`module.a.data.t.n[0]`); else none.
+pub fn ephemeral_as_data(s: &str) -> Option<String> {
+    let (_, rest) = parse_module(s)?;
+    let module = &s[..s.len() - rest.len()];
+    Some(format!("{module}data.{}", rest.strip_prefix("ephemeral.")?))
+}
+
 fn invalid(s: &str) -> String {
     format!("invalid address `{s}`")
 }

@@ -179,6 +179,66 @@ fn test_import_matches_tofu() {
     }
 }
 
+/// An import that must be replaced (`random_string` imported with another `length`): the
+/// warning that it destroys the imported object, and every attribute, unchanged ones too.
+#[test]
+fn test_import_replace_matches_tofu() {
+    let tofu = fixture_json("import-replace.json");
+    let rc = &tofu[0]["change"];
+    let mut planned = rc["after"].clone();
+    for k in ["id", "result"] {
+        planned[k] = unknown();
+    }
+    let mut a = change("random_string.s", "Replace", "hashicorp/random");
+    a.resource_type = "random_string".into();
+    a.prior_state = Some(rc["before"].clone());
+    a.planned_state = Some(planned);
+    a.requires_replace = vec!["length".into()];
+    a.action_reason = Some("replace_because_cannot_update".into());
+    a.importing = Some(Importing { id: "abc".into() });
+    let mut plan = summary(vec![a]);
+    (plan.imports, plan.replaces) = (1, 1);
+    let shown = text(&plan);
+    let expected = fixture("import-replace.txt");
+    assert_eq!(actions(&expected), actions(&shown), "{shown}");
+    assert_same_json(
+        "import-replace",
+        &tofu,
+        &formatter::plan_json(&plan)["resource_changes"],
+    );
+}
+
+/// Ephemeral instances (one in a module) in plan JSON: opened, in `resource_changes` and
+/// `planned_values`, never with a value, as `tofu show -json` lists them.
+#[test]
+fn test_ephemeral_instances_in_plan_json() {
+    let mut plan = summary(vec![]);
+    plan.ephemerals = [
+        "module.m.ephemeral.random_password.p",
+        "ephemeral.random_password.q",
+    ]
+    .map(|a| oxid::executor::engine::PlannedEphemeral {
+        address: a.into(),
+        provider_source: "hashicorp/random".into(),
+        index: None,
+    })
+    .into();
+    let json = formatter::plan_json(&plan);
+    let tofu = fixture_json("ephemeral.json");
+    for k in ["resource_changes", "planned_values"] {
+        assert_same_json(k, &tofu[k], &json[k]);
+    }
+    // A refresh-only plan lists none.
+    plan.refresh_only = true;
+    let json = formatter::plan_json(&plan);
+    assert!(json.get("resource_changes").is_none(), "{json:#}");
+    assert_eq!(
+        json["planned_values"],
+        json!({"root_module": {}}),
+        "{json:#}"
+    );
+}
+
 // ─── -replace ───────────────────────────────────────────────────────────────
 
 fn replace_plan() -> PlanSummary {
