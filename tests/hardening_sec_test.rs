@@ -182,72 +182,62 @@ fn yamldecode_bounds_alias_expansion() {
     assert_eq!(v, expanded);
 }
 
-/// The error of HCL refused by the operand nesting check (see `nesting_refused`).
-const NESTING: &str = "inside operators, which oxid does not parse";
-
-/// `src` (a body, or a template) is refused by the nesting check, within a second.
+/// `parse` fails within a second (a debug build), with the text of its error.
 #[track_caller]
-fn nesting_refused(src: &str, template: bool) {
+fn fails_fast<T>(parse: impl FnOnce() -> anyhow::Result<T>) -> String {
     let start = std::time::Instant::now();
-    let e = oxid::hcl::parser::check_operand_nesting(src, template).unwrap_err();
-    assert!(format!("{e:#}").contains(NESTING), "{e:#}");
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    let e = parse().err().expect("the text parsed");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    format!("{e:#}")
 }
 
-/// Brackets nested deep inside operators are refused quickly: hcl-edit parses an operand that
-/// fails twice, so each level doubled the time (the fuzzed `encryption` block took minutes).
-/// So is much text a little less deep. Nesting without operators, a little within them, and a
-/// large file at the depth real configurations reach still parse.
+/// Operators whose operand fails to parse, nested: each level used to double the parse time,
+/// as hcl-edit parsed the failed operand again (a fuzzed `encryption` block of 363 bytes took
+/// minutes). oxid builds hcl-edit with that fixed (vendor/hcl-edit): they fail at once, on
+/// every path that parses HCL. Nesting that parses still does.
 #[test]
-fn operand_nesting_is_bounded() {
-    let fuzzed = include_bytes!("../fuzz/corpus/small_configs/5782b46a7ac5ad23");
-    let fuzzed = std::str::from_utf8(&fuzzed[1..]).unwrap();
-    nesting_refused(fuzzed, false);
-    let start = std::time::Instant::now();
-    assert!(oxid::state::tofu_encryption::parse(fuzzed).is_err());
-    // A fuzzed lock file (first byte 0) of the same shape.
-    let lock = include_bytes!("../fuzz/corpus/small_configs/b2b1274f394f70d4");
-    let lock = std::str::from_utf8(&lock[1..]).unwrap();
-    nesting_refused(lock, false);
-    let e = oxid::provider::lockfile::LockFile::parse(lock).unwrap_err();
-    assert!(format!("{e:#}").contains(NESTING), "{e:#}");
+fn nested_operand_failures_fail_fast() {
     let path = Path::new("main.tf");
-    let deep = format!("a = {}", "c % c % {".repeat(40));
-    let e = oxid::hcl::parser::parse_hcl(&deep, path).unwrap_err();
+    let hcl = |src: String| fails_fast(move || oxid::hcl::parser::parse_hcl(&src, path));
+    let fuzzed = |bytes: &[u8]| std::str::from_utf8(&bytes[1..]).unwrap().to_string();
+    // The two CI fuzz inputs: an `encryption` block and a lock file.
+    let encryption = fuzzed(include_bytes!(
+        "../fuzz/corpus/small_configs/5782b46a7ac5ad23"
+    ));
+    fails_fast(|| oxid::state::tofu_encryption::parse(&encryption));
+    assert!(hcl(encryption).contains("HCL parse error"));
+    let lock = fuzzed(include_bytes!(
+        "../fuzz/corpus/small_configs/b2b1274f394f70d4"
+    ));
     assert!(
-        format!("{e:#}").contains("16 levels deep inside operators"),
-        "{e:#}"
-    );
-    assert!(start.elapsed() < std::time::Duration::from_secs(10));
-    // 16 levels (allowed alone), then 100 KB that each level would parse twice.
-    nesting_refused(
-        &format!("a = {}{}", "c % c % {".repeat(16), "k = 1\n".repeat(17_000)),
-        false,
+        fails_fast(|| oxid::provider::lockfile::LockFile::parse(&lock))
+            .contains("Failed to parse lock file HCL")
     );
     let deep = "c % c % {".repeat(40);
-    // A template, and a heredoc's.
-    nesting_refused(&format!("x ${{{deep}"), true);
-    nesting_refused(&format!("a = <<EOT\n${{{deep}\nEOT\n"), false);
-    // A quoted string may hold a line end; heredoc markers and their end follow HCL's
-    // identifiers, not ASCII.
-    nesting_refused(&format!("a = \"\n#${{{deep}"), false);
-    nesting_refused(&format!("a = <<\u{c9}OT\n#${{{deep}\n\u{c9}OT\n"), false);
-    nesting_refused(&format!("a = <<EOT\nEOT\u{e9}\n#${{{deep}\nEOT\n"), false);
-    // The lock file, the CLI configuration and a quoted variable type.
-    assert!(format!(
-        "{:#}",
-        oxid::provider::lockfile::LockFile::parse(&format!("a = {deep}")).unwrap_err()
-    )
-    .contains(NESTING));
-    assert!(format!(
-        "{:#}",
-        oxid::svchost::parse_cli_config_hcl(&format!("a = {deep}")).unwrap_err()
-    )
-    .contains(NESTING));
+    assert!(hcl(format!("a = {deep}")).contains("HCL parse error"));
+    // 16 levels, then 100 KB.
+    hcl(format!(
+        "a = {}{}",
+        "c % c % {".repeat(16),
+        "k = 1\n".repeat(17_000)
+    ));
+    // In a template, a heredoc, a string holding a line end, a directive's body, a heredoc
+    // with a Unicode marker, and a `for` expression (where a line end is no separator).
+    let template = format!("x ${{{deep}");
+    fails_fast(|| oxid::hcl::parser::parse_template(&template));
+    hcl(format!("a = <<EOT\n${{{deep}\nEOT\n"));
+    hcl(format!("a = \"\n#${{{deep}"));
+    hcl(format!("x = \"%{{if a}}\"#${{{}", "a+a+(".repeat(40)));
+    hcl(format!("a = <<\u{c9}OT\n#${{{deep}\n\u{c9}OT\n"));
+    hcl(format!("x = {}", "{for k in a : k => a+a+\n".repeat(40)));
+    // The CLI configuration and a quoted variable type.
+    fails_fast(|| oxid::svchost::parse_cli_config_hcl(&format!("a = {deep}")));
     let ty = format!("object({{a = {deep}");
-    let e = oxid::cty::typeexpr::parse(&ty, &|_| unreachable!()).unwrap_err();
-    assert!(format!("{e:#}").contains(NESTING), "{e:#}");
-    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    fails_fast(|| oxid::cty::typeexpr::parse(&ty, &|_| unreachable!()));
 
     let objects = format!(
         "locals {{\n  a = {}1{}\n}}\n",
@@ -263,20 +253,28 @@ fn operand_nesting_is_bounded() {
     oxid::hcl::parser::parse_hcl(&operands, path).unwrap();
     let heredoc = "locals {\n  a = <<\u{c9}OT\n${1 + (2)}\n  \u{c9}OT\n  b = 1\n}\n";
     oxid::hcl::parser::parse_hcl(heredoc, path).unwrap();
-    // 5 MB four levels deep; a 200 KB line of spaces in a heredoc and a template, read once.
-    let big = format!("a = {}{}", "c % c % {".repeat(4), "k = 1\n".repeat(830_000));
-    oxid::hcl::parser::check_operand_nesting(&big, false).unwrap();
-    let spaces = " ".repeat(200_000);
-    let start = std::time::Instant::now();
-    oxid::hcl::parser::check_operand_nesting(&format!("a = <<EOT\n{spaces}\nEOT\n"), false)
-        .unwrap();
-    oxid::hcl::parser::check_operand_nesting(&spaces, true).unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
 }
 
-/// A `-backend-config` file nesting deep inside operators is refused quickly.
+/// A key repeated in an object is respelled and the text parsed again, a bounded number of
+/// times: 50,000 repeats in 1.2 MB took minutes.
 #[test]
-fn backend_config_files_are_bounded() {
+fn repeated_keys_are_bounded() {
+    let path = Path::new("main.tf");
+    // 25,000 keys, each given twice (1.2 MB).
+    let repeats: String = (0..25_000)
+        .map(|i| format!("    key_{i:05} = 1\n    key_{i:05} = 2\n"))
+        .collect();
+    let src = format!("locals {{\n  a = {{\n{repeats}  }}\n}}\n");
+    let e = fails_fast(|| oxid::hcl::parser::parse_hcl(&src, path));
+    assert!(e.contains("more than 256 repeated object keys"), "{e}");
+    // A few still parse, the last value winning.
+    let src = "locals {\n  a = { k = 1, k = 2, k = 3 }\n}\n";
+    oxid::hcl::parser::parse_hcl(src, path).unwrap();
+}
+
+/// A `-backend-config` file nesting failed operands fails at once.
+#[test]
+fn backend_config_files_fail_fast() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("main.tf"), "").unwrap();
     let deep = format!("path = {}", "c % c % {".repeat(40));
@@ -285,7 +283,7 @@ fn backend_config_files_are_bounded() {
     let o = oxid(dir.path(), &["init", "-backend-config=bc.hcl"], &[]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
-    assert!(t.contains(NESTING), "{t}");
+    assert!(t.contains("is not HCL arguments"), "{t}");
     assert!(start.elapsed() < std::time::Duration::from_secs(30), "{t}");
 }
 

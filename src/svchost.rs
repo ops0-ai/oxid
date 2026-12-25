@@ -286,7 +286,6 @@ pub fn parse_cli_config_hcl(text: &str) -> Result<hcl::Body> {
             None => out.push_str(line),
         }
     }
-    crate::hcl::parser::check_operand_nesting(&out, false)?;
     hcl::from_str(&out).map_err(|e| anyhow::anyhow!("{e}"))
 }
 

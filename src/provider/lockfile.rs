@@ -44,8 +44,6 @@ impl LockFile {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        crate::hcl::parser::check_operand_nesting(text, false)
-            .context("Failed to parse lock file HCL")?;
         let body = hcl::parse(text).context("Failed to parse lock file HCL")?;
         let mut providers = BTreeMap::new();
 

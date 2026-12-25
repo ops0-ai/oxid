@@ -23,8 +23,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # HCL parsing
 hcl-rs = "0.20.2"
-# hcl-edit's identifier rules, for heredoc markers in the nesting check (already in the build)
-hcl-primitives = "0.2"
 
 # Dependency graph
 petgraph = "0.6"
@@ -210,3 +208,6 @@ opt-level = 3
 # rusqlite use a libsqlite3-sys whose bundled SQLite has the fix for RUSTSEC-2026-0459.
 [patch.crates-io]
 sqlx-sqlite = { path = "vendor/sqlx-sqlite-unused" }
+# hcl-edit 0.10.1 with one fix: a failed operand is not parsed again (vendor/hcl-edit/OXID-PATCH.md).
+# shortcut: drop this (and vendor/hcl-edit) once a release has the fix.
+hcl-edit = { path = "vendor/hcl-edit" }
