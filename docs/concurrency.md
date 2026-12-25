@@ -228,9 +228,9 @@ every plan and apply warns and names git's error: the run records no commit, so 
 cannot check it. Fix git (for dubious ownership, `git config --global --add safe.directory
 <path>`, or run as the checkout's owner).
 
-`OXID_STALE_GUARD=strict` refuses an update over a writer the history here cannot check (a
-shallow or partial clone, or a writer more than 2000 commits back), instead of warning (any
-other value is an error). It is off by default, since CI
+`OXID_STALE_GUARD=strict` refuses an update over a writer the history here cannot check
+instead of warning: in a shallow or partial clone, and also in a full clone when the writer is
+more than 2000 commits back. Any other value than `strict` (or unset) is an error. It is off by default, since CI
 checkouts are shallow unless told otherwise.
 
 ## Pinned workspaces

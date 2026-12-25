@@ -85,6 +85,13 @@ pub const NON_WRITING_OPERATIONS: &[&str] = &[
     "encryption disable -lost-key",
 ];
 
+/// SQL (on `runs`, both backends) for a run that wrote the state: it succeeded, or it committed
+/// rows before it failed or stopped (a partly failed `destroy -target`), which its history shows.
+// shortcut: the history lookup uses the workspace index (no index on run_id) and runs only for
+// runs that did not succeed; add one if a workspace's failed runs ever get many.
+pub const RUN_WROTE: &str = "status = 'succeeded' OR EXISTS (SELECT 1 FROM resource_history h
+    WHERE h.workspace_id = runs.workspace_id AND h.run_id = runs.id)";
+
 /// Who ran a run that wrote a row, and when, for the stale-write guard (design 0008, 21.5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunWriter {
@@ -1560,6 +1567,21 @@ impl TfState {
                 })
             })
             .collect()
+    }
+
+    /// [`Self::deposed_ops`] less those `known` (opened journal rows) already has, by address
+    /// and deposed key: what an import adds.
+    pub(crate) fn new_deposed_ops(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        known: &[PendingOp],
+    ) -> Vec<PendingOp> {
+        let key = |op: &PendingOp| DeposedObject::of(op).map(|d| (op.address.clone(), d.key));
+        let known: std::collections::HashSet<_> = known.iter().filter_map(key).collect();
+        let mut ops = self.deposed_ops(workspace_id, run_id);
+        ops.retain(|op| key(op).is_none_or(|k| !known.contains(&k)));
+        ops
     }
 
     /// The Terraform state of a workspace's rows and root outputs, as Terraform writes it.

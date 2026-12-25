@@ -42,24 +42,30 @@ pub fn unique_column_names(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// `oxid query`'s time limit (`30s`, `2min`, `5000` ms, `0` for none, as PostgreSQL reads its
-/// `statement_timeout`); 30s by default.
+/// `oxid query`'s time limit: a number of seconds (`30`), or a duration with its unit as
+/// PostgreSQL reads `statement_timeout` (`30s`, `2min`, `500ms`); `0` for none. 30s by default.
 pub const QUERY_TIMEOUT_ENV: &str = "OXID_QUERY_TIMEOUT";
+
+/// [`QUERY_TIMEOUT_ENV`] as PostgreSQL's `statement_timeout` reads it: a bare number given
+/// its unit, seconds (PostgreSQL would read milliseconds).
+pub fn query_timeout_setting() -> String {
+    match std::env::var(QUERY_TIMEOUT_ENV) {
+        Ok(v) if !v.trim().is_empty() && v.trim().bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{}s", v.trim())
+        }
+        Ok(v) => v,
+        Err(_) => "30s".into(),
+    }
+}
 
 /// [`QUERY_TIMEOUT_ENV`] as a duration (`Duration::MAX` for `0`), for SQLite.
 pub fn query_timeout() -> Result<std::time::Duration> {
-    let Ok(v) = std::env::var(QUERY_TIMEOUT_ENV) else {
-        return Ok(std::time::Duration::from_secs(30));
-    };
+    let v = query_timeout_setting();
     let v = v.trim();
-    let parsed = match v.parse::<u64>() {
-        Ok(ms) => Ok(std::time::Duration::from_millis(ms)),
-        Err(_) => super::lock::parse_duration(&v.replace("min", "m")),
-    };
-    match parsed {
+    match super::lock::parse_duration(&v.replace("min", "m")) {
         Ok(d) if d.is_zero() => Ok(std::time::Duration::MAX),
         Ok(d) => Ok(d),
-        Err(_) => bail!("invalid {QUERY_TIMEOUT_ENV}={v:?} (examples: 30s, 2min, 5000)"),
+        Err(_) => bail!("invalid {QUERY_TIMEOUT_ENV}={v:?} (examples: 30, 30s, 2min, 500ms)"),
     }
 }
 

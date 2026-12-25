@@ -105,8 +105,38 @@ pub fn sweep_stale_staging(parent: &Path) {
     }
 }
 
-/// A package of a shared plugin cache is started from a hard link (else a copy) of its binary
-/// in this working directory's private `meta` directory, and hashed again reading the binary
+/// The private copies of shared-cache binaries in a `meta` directory:
+/// `.oxid-exec-<pid>-<call>-<name>`.
+const EXEC_PREFIX: &str = ".oxid-exec-";
+
+/// Remove the private copies (see [`private_exec`]) of processes that are gone. Windows: of
+/// other processes, which it refuses while one still runs. Best effort.
+fn sweep_exec_copies(meta: &Path) {
+    let me = std::process::id();
+    for entry in std::fs::read_dir(meta).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = (name.strip_prefix(EXEC_PREFIX))
+            .and_then(|r| r.split('-').next())
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        #[cfg(unix)]
+        // SAFETY: signal 0 only checks that the process exists.
+        let gone = pid != me
+            && unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        #[cfg(not(unix))]
+        let gone = pid != me;
+        if gone {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A package of a shared plugin cache is started from a hard link of its binary (a copy when
+/// another user may write the binary, or no link can be made) in this working directory's
+/// private `meta` directory, under a name of this process, and hashed again reading the binary
 /// through it: another user who can write the cache cannot swap the binary between its check
 /// and its start. A cache that others may write is reported. Other packages are returned as
 /// they are.
@@ -132,11 +162,23 @@ pub fn private_exec(mut p: VerifiedProvider) -> Result<VerifiedProvider> {
     }
     crate::private_fs::create_dir(&p.meta)
         .with_context(|| format!("Failed to create {}", p.meta.display()))?;
-    let private = p.meta.join(format!("{OXID_FILE_PREFIX}-exec-{name}"));
-    // Still there when it cannot be removed (running, on Windows): the hash below checks it.
-    let _ = std::fs::remove_file(&private);
-    if !private.exists() && std::fs::hard_link(&p.binary, &private).is_err() {
-        std::fs::copy(&p.binary, &private)
+    sweep_exec_copies(&p.meta);
+    // A name of this process and call: concurrent runs (and starts) never share one.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let private = p.meta.join(format!("{EXEC_PREFIX}{pid}-{n}-{name}"));
+    // A hard link shares the inode: only when no other user may rewrite it in place after the
+    // hash below. Otherwise a copy, written under a temporary name and renamed when whole.
+    let linked = crate::private_fs::writable_only_by_me(&p.binary)
+        && std::fs::hard_link(&p.binary, &private).is_ok();
+    if !linked {
+        let partial = p.meta.join(format!("{EXEC_PREFIX}{pid}-{n}-partial"));
+        (std::fs::copy(&p.binary, &partial))
+            .and_then(|_| std::fs::rename(&partial, &private))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&partial);
+            })
             .with_context(|| format!("Failed to copy {} to run it", p.binary.display()))?;
     }
     let h1 = super::registry::package_h1_via(dir, Some((&name, &private)))?;

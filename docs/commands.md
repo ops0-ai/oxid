@@ -389,6 +389,7 @@ oxid apply -json -auto-approve         # apply, streaming the JSON UI (destroy t
 oxid apply --reason "rotate keys"      # record why with the run (0.9.0; any command; OXID_REASON too)
 oxid apply -allow-stale                # change resources last written from a commit this one lacks (0.11; recorded)
 oxid apply -allow-stale-for=ADDRESS    # the same, for this address only (repeatable)
+oxid apply -allow-other-identity tfplan # a saved plan whose provider has another account, region or tenant now (recorded)
 oxid apply -take-over                  # take over a workspace that mirrors Terraform state (0.11; recorded)
 oxid workspace pin <commit> [-advance] # plans and applies need a commit containing it (0.11)
 oxid workspace unpin                   # remove the pin

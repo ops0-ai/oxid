@@ -813,9 +813,20 @@ pub fn expect_cloud(identities: Option<Value>) {
     *EXPECTED_CLOUD.lock().unwrap_or_else(|p| p.into_inner()) = identities;
 }
 
+/// `-allow-other-identity`: a mismatch is warned, not refused.
+static OTHER_IDENTITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn allow_other_identity(allowed: bool) {
+    OTHER_IDENTITY.store(allowed, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn other_identity_allowed() -> bool {
+    OTHER_IDENTITY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Refused (`saved_plan_mismatch`) when a provider instance this apply configured has another
-/// cloud identity than when the saved plan was made: called once the providers are configured,
-/// before anything is changed.
+/// cloud identity than when the saved plan was made, unless `-allow-other-identity` (then
+/// warned): called once the providers are configured, before anything is changed.
 pub fn check_cloud() -> anyhow::Result<()> {
     let expected = EXPECTED_CLOUD
         .lock()
@@ -827,24 +838,41 @@ pub fn check_cloud() -> anyhow::Result<()> {
     let now = cloud_identities().unwrap_or(Value::Array(Vec::new()));
     match cloud_mismatch(&planned, &now) {
         None => Ok(()),
+        Some(why) if other_identity_allowed() => {
+            use colored::Colorize;
+            eprintln!(
+                "{} -allow-other-identity: {why}; applying the saved plan anyway.",
+                "warning:".yellow().bold()
+            );
+            Ok(())
+        }
         Some(why) => Err(crate::state::error::Refused::error(
             "saved_plan_mismatch",
             format!(
                 "Saved plan is stale: {why}. Apply it with the credentials and environment it \
-                 was made with, or plan again."
+                 was made with, plan again, or (a human) pass -allow-other-identity, recorded in \
+                 the run."
             ),
         )),
     }
 }
 
 /// Why `now` (cloud identities, as [`cloud_identities`] lists them) differs from `planned`
-/// for a provider instance in both: the first such instance, naming the fields. Instances in
-/// only one list are not compared, nor where each value came from (`sources`). Pure.
+/// for a provider instance in both: the first such instance, naming the fields. Only the
+/// account (project, subscription), region and tenant are compared, each only when both sides
+/// know it: a value set on one side only (a role's derived account in one runner, exported keys
+/// in the other) or unknown when planned (`unknown`) proves no other identity. The principal
+/// and profile are never compared (a read-only plan role and an apply role of one account).
+/// Instances in only one list are not compared. Pure.
 pub fn cloud_mismatch(planned: &Value, now: &Value) -> Option<String> {
-    let fields = |e: &Value| -> Map<String, Value> {
-        let mut m = e.as_object().cloned().unwrap_or_default();
-        m.remove("sources");
-        m
+    const COMPARED: [&str; 3] = ["account", "region", "tenant"];
+    let unknown = |e: &Value| -> Vec<String> {
+        (e.get("unknown")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
     };
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     for p in list(planned) {
@@ -854,29 +882,24 @@ pub fn cloud_mismatch(planned: &Value, now: &Value) -> Option<String> {
         else {
             continue;
         };
-        let (mut p, mut n) = (fields(&p), fields(&n));
-        // With the account known on both sides, the principal and profile may differ (a
-        // read-only plan role, an apply role of the same account).
-        if p.contains_key("account") && n.contains_key("account") {
-            for m in [&mut p, &mut n] {
-                m.remove("principal");
-                m.remove("profile");
-            }
-        }
-        if p == n {
+        let skip = [unknown(&p), unknown(&n)].concat();
+        let differ: Vec<String> = (COMPARED.iter())
+            .filter(|k| !skip.iter().any(|s| s == *k))
+            .filter_map(|k| {
+                match (
+                    p.get(*k).and_then(Value::as_str),
+                    n.get(*k).and_then(Value::as_str),
+                ) {
+                    (Some(a), Some(b)) if a != b => {
+                        Some(format!("{k} {a:?} when planned, {b:?} now"))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if differ.is_empty() {
             continue;
         }
-        let mut keys: Vec<&String> = p.keys().chain(n.keys()).collect();
-        keys.sort();
-        keys.dedup();
-        let show = |m: &Map<String, Value>, k: &str| match m.get(k).and_then(Value::as_str) {
-            Some(v) => format!("{v:?}"),
-            None => "unset".to_string(),
-        };
-        let differ: Vec<String> = (keys.into_iter())
-            .filter(|k| p.get(*k) != n.get(*k))
-            .map(|k| format!("{k} {} when planned, {} now", show(&p, k), show(&n, k)))
-            .collect();
         let config = p.get("config").and_then(Value::as_str).unwrap_or("?");
         return Some(format!(
             "provider {config} is configured for another cloud identity ({})",
@@ -921,6 +944,12 @@ pub fn cloud_identity(
         None => from_env(names),
     };
     let attr = |a: &str, names: &[&str]| pick(config.get(a), names);
+    // Unknown until apply (from a resource or a data source not read yet): the sentinel is a
+    // string with a NUL. Recorded as `unknown`, so a saved plan's apply does not compare it.
+    let unknown = |v: Option<&Value>| {
+        non_null(v).is_some_and(|v| v.as_str().is_some_and(|s| s.contains('\0')))
+    };
+    let mut unknowns: Vec<&str> = Vec::new();
 
     let kind = source.rsplit('/').take(2).collect::<Vec<_>>();
     let mut fields: Vec<(&str, Option<(String, String)>)> = Vec::new();
@@ -942,6 +971,19 @@ pub fn cloud_identity(
                     let arn = &principal.as_ref()?.0;
                     arn_account(arn).map(|a| (a, "derived".to_string()))
                 });
+            let ids = config.get("allowed_account_ids");
+            let ids_unknown = unknown(ids)
+                || (ids.and_then(Value::as_array))
+                    .is_some_and(|a| a.iter().any(|v| unknown(Some(v))));
+            if unknown(config.get("region")) {
+                unknowns.push("region");
+            }
+            if ids_unknown || (account.is_none() && unknown(role)) {
+                unknowns.push("account");
+            }
+            if unknown(role) {
+                unknowns.push("principal");
+            }
             fields.push((
                 "region",
                 attr("region", &["AWS_REGION", "AWS_DEFAULT_REGION"]),
@@ -951,6 +993,11 @@ pub fn cloud_identity(
             fields.push(("profile", attr("profile", &["AWS_PROFILE"])));
         }
         ["google" | "google-beta", "hashicorp"] => {
+            for (attr, field) in [("project", "account"), ("region", "region")] {
+                if unknown(config.get(attr)) {
+                    unknowns.push(field);
+                }
+            }
             fields.push((
                 "account",
                 attr(
@@ -972,6 +1019,11 @@ pub fn cloud_identity(
             ));
         }
         ["azurerm", "hashicorp"] => {
+            for (attr, field) in [("subscription_id", "account"), ("tenant_id", "tenant")] {
+                if unknown(config.get(attr)) {
+                    unknowns.push(field);
+                }
+            }
             fields.push(("account", attr("subscription_id", &["ARM_SUBSCRIPTION_ID"])));
             fields.push(("tenant", attr("tenant_id", &["ARM_TENANT_ID"])));
             fields.push(("principal", attr("client_id", &["ARM_CLIENT_ID"])));
@@ -990,6 +1042,9 @@ pub fn cloud_identity(
     }
     if !sources.is_empty() {
         entry.insert("sources".into(), Value::Object(sources));
+    }
+    if !unknowns.is_empty() {
+        entry.insert("unknown".into(), json!(unknowns));
     }
     Value::Object(entry)
 }

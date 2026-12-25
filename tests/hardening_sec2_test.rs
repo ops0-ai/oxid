@@ -504,3 +504,44 @@ fn imports_never_store_ephemeral_values() {
         }
     }
 }
+
+/// Review M4: a connect error of the `pg` state reader to a remote server it verifies says how
+/// to trust a private CA (Amazon RDS, Cloud SQL) or go back to unchecked TLS.
+#[cfg(feature = "postgres")]
+#[test]
+fn pg_reader_connect_errors_name_the_tls_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "terraform {\n  backend \"pg\" {\n    conn_str = \"postgres://u:p@db.invalid/x\"\n  }\n}\n",
+    )
+    .unwrap();
+    let o = oxid(dir.path(), &["init"], &[]);
+    assert!(!o.status.success(), "{}", text(&o));
+    for hint in ["sslrootcert=<CA bundle file>", "sslmode=require"] {
+        assert!(text(&o).contains(hint), "{}", text(&o));
+    }
+}
+
+/// Review LOW (a): a bare number of OXID_QUERY_TIMEOUT is seconds (it was milliseconds), so a
+/// quick query under `1` still runs; `1ms` stops a long one.
+#[test]
+fn query_timeout_bare_number_is_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.tf"), "").unwrap();
+    assert!(oxid(dir.path(), &["init"], &[]).status.success());
+    let slow = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200000) \
+                SELECT count(*) AS c FROM r";
+    let o = oxid(
+        dir.path(),
+        &["query", slow],
+        &[("OXID_QUERY_TIMEOUT", "5".into())],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let o = oxid(
+        dir.path(),
+        &["query", slow],
+        &[("OXID_QUERY_TIMEOUT", "1ms".into())],
+    );
+    assert!(text(&o).contains("ran longer than"), "{}", text(&o));
+}

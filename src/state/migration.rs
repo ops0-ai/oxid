@@ -366,6 +366,7 @@ fn backup_before_upgrade(conn: &Connection) {
         return;
     }
     let copy = format!("{path}.pre-0.11");
+    remove_stale_backup_tmp(&copy);
     // A copy from an earlier attempt is kept. The new copy never goes through a symlink planted
     // at that path: it is linked into place, which fails on any existing name.
     if let Ok(m) = std::fs::symlink_metadata(&copy) {
@@ -404,6 +405,38 @@ fn backup_before_upgrade(conn: &Connection) {
         Err(e) => eprintln!(
             "warning: could not save a copy of the state database before upgrading it ({e:#})"
         ),
+    }
+}
+
+/// Removes the temporary copies (`<copy>.<uuid>.tmp`) that an upgrade killed while copying left,
+/// once an hour old: a live upgrade's is younger. Best effort.
+fn remove_stale_backup_tmp(copy: &str) {
+    let copy = std::path::Path::new(copy);
+    let (Some(dir), Some(name)) = (copy.parent(), copy.file_name()) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let hour = std::time::Duration::from_secs(3600);
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().to_string();
+        if !(file.starts_with(&prefix) && file.ends_with(".tmp")) {
+            continue;
+        }
+        // A regular file only (never through a symlink), modified over an hour ago.
+        let old = std::fs::symlink_metadata(entry.path())
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > hour);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

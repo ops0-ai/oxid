@@ -1690,7 +1690,10 @@ async fn backend_writes_as_a_scoped_writer() {
     let tfstate = r#"{"version":4,"outputs":{"o":{"value":"v"}},"resources":[{"mode":"managed","type":"aws_sqs_queue","name":"q",
         "provider":"provider[\"registry.terraform.io/hashicorp/aws\"]","instances":[{"attributes":{"id":"q1"}}]}]}"#;
     assert_eq!(
-        b.import_tfstate(&ws, tfstate, h()).await.unwrap().imported,
+        b.import_tfstate(&ws, tfstate, None, h())
+            .await
+            .unwrap()
+            .imported,
         1
     );
     b.sync_tfstate(&ws, tfstate, Some(&import), h())
@@ -1703,7 +1706,7 @@ async fn backend_writes_as_a_scoped_writer() {
         .await
         .unwrap();
     // Without the run and the locks, the same writes are refused.
-    let e = b.import_tfstate(&ws, tfstate, h()).await.unwrap_err();
+    let e = b.import_tfstate(&ws, tfstate, None, h()).await.unwrap_err();
     assert_eq!(code(&e), "state_write_failed", "{e:#}");
     let e = b
         .set_output(&ws, "", "o", "\"2\"", false, h())

@@ -508,10 +508,13 @@ pub trait StateBackend: Send + Sync {
     // ─── Import ─────────────────────────────────────────────────────────────
 
     /// Import resources from a terraform .tfstate JSON string, fenced by the workspace's lock.
+    /// Its deposed objects not journaled yet are journaled in the same transaction, in run
+    /// `run_id`.
     async fn import_tfstate(
         &self,
         workspace_id: &str,
         state_json: &str,
+        run_id: Option<&str>,
         fence: &str,
     ) -> Result<ImportResult>;
 

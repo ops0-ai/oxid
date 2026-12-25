@@ -586,9 +586,17 @@ impl Installer {
         let subdir = package.subdir().to_string();
         let raw = dest.with_file_name("fetched");
         let mut root = String::new();
+        let host = |p: &ModuleSource| match p {
+            ModuleSource::Http(h) => reqwest::Url::parse(&h.url)
+                .ok()
+                .map(|u| crate::svchost::host_port(&u)),
+            _ => None,
+        };
+        // netrc's `default` login only for the host the configuration names, also when an
+        // `X-Terraform-Get` answer leads back to it.
+        let configured_host = host(&package).filter(|_| configured);
         for hop in 0..=MAX_TERRAFORM_GET {
-            // netrc's `default` login only for the host the configuration names.
-            let netrc_default = configured && hop == 0;
+            let netrc_default = configured_host.is_some() && host(&package) == configured_host;
             if hop > 0 {
                 root = join_subdirs(package.subdir(), &root);
             }

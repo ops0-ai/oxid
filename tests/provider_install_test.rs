@@ -750,16 +750,47 @@ fn test_shared_cache_runs_a_private_link_and_reports_open_caches() {
         "{out}"
     );
     let pkg = format!("example.com/acme/null/1.1.0/{}", platform_dir());
-    let shared = cache
-        .path()
-        .join(&pkg)
-        .join("terraform-provider-null_v1.1.0");
-    let link = (p.path().join(".oxid/providers-meta").join(&pkg))
-        .join(".oxid-exec-terraform-provider-null_v1.1.0");
-    assert_eq!(
-        std::fs::metadata(&link).unwrap().ino(),
-        std::fs::metadata(&shared).unwrap().ino()
+    let shared = (cache.path().join(&pkg)).join("terraform-provider-null_v1.1.0");
+    let meta = p.path().join(".oxid/providers-meta").join(&pkg);
+    // The private copies of this binary, by inode (the processes that made them are gone).
+    let copies = || -> Vec<u64> {
+        (std::fs::read_dir(&meta).unwrap().flatten())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".oxid-exec-"))
+            .map(|e| e.metadata().unwrap().ino())
+            .collect()
+    };
+    let ino = std::fs::metadata(&shared).unwrap().ino();
+    assert_eq!(copies(), [ino], "a hard link");
+
+    // M5: two runs at once each start their own copy; a later run sweeps those of runs gone.
+    let runs: Vec<_> = (0..2)
+        .map(|_| {
+            p.command(&["init"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for r in runs {
+        let o = r.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    p.init_ok();
+    assert_eq!(copies(), [ino], "stale copies swept");
+
+    // M6: a binary another user may rewrite in place is copied, not linked.
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o757)).unwrap();
+    let out = p.init_ok();
+    assert!(
+        out.contains("shared provider cache is not private"),
+        "{out}"
     );
+    let now = copies();
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert_ne!(now[0], ino, "a copy, not a link to the shared inode");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
     std::fs::set_permissions(cache.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let out = p.init_ok();
     assert!(

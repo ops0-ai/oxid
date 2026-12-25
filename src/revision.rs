@@ -578,7 +578,12 @@ async fn is_dirty(top: &Path, dirs: &[PathBuf], vars: &[PathBuf], yaml: bool) ->
         args.extend(exts.iter().map(|e| format!(":(glob){prefix}*.{e}")));
     }
     args.extend(vars.iter().map(|v| format!(":(literal){}", v.display())));
-    let specs = args.split_off(6);
+    // The pathspecs, after `--` (which stays with the status arguments).
+    let specs = args.split_off(
+        args.iter()
+            .position(|a| a == "--")
+            .map_or(args.len(), |i| i + 1),
+    );
     let args: Vec<&str> = (args.iter().chain(&specs)).map(String::as_str).collect();
     let Some(out) = git_ok(top, &args).await else {
         return true;
