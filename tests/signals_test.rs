@@ -329,9 +329,12 @@ fn kill_9_leaves_no_local_exec_and_a_fruitless_reap_backs_off() {
     assert!(!o.status.success(), "{out}");
     assert!(start.elapsed() < Duration::from_secs(60), "{out}");
     assert!(out.contains("Error acquiring the state lock"), "{out}");
-    // Retried with backoff (1s, then the rest of the 2s): a handful of reaps, not thousands.
+    // Retried with backoff (1s, then the rest of the 2s), not in a hot loop; and since nothing
+    // was released, said once, naming who may release it (not "released its 0 lock(s)").
     let reaps = out.matches("is gone (killed or crashed)").count();
-    assert!((1..=10).contains(&reaps), "{reaps} reaps\n{out}");
+    assert_eq!(reaps, 1, "{out}");
+    assert!(out.contains("must run `oxid state unlock --run"), "{out}");
+    assert!(!out.contains("released its 0"), "{out}");
 }
 
 /// `kill -9` of oxid while the encryption block's external key command runs leaves no orphan:
@@ -1010,6 +1013,10 @@ fn slept_run(pg: Option<(&str, &str)>) {
         }
         let _ = exit_within(&mut child, 60);
         let err = errors.join().unwrap();
+        // Stopped past its lease: said so, not "timed out" as for a slow database.
+        if end == "continue" {
+            assert!(!err.contains("renewing them timed out"), "{err}");
+        }
         let run = rows_of(
             dir.path(),
             pg,
@@ -1091,4 +1098,93 @@ fn unlock_of_a_run_this_login_may_not_release_fails() {
     assert!(!o.status.success(), "{out}");
     assert!(out.contains("Run r-other is still running"), "{out}");
     assert!(!out.contains("Released 0 lock(s)"), "{out}");
+}
+
+/// PostgreSQL gone silent, then a second Ctrl-C: "stop now" stops within a few seconds (the
+/// lock release and the run's record wait at most 2 s each, the database being unreachable),
+/// and a third signal exits at once. Before, each waited the whole pool timeout (about a
+/// minute in all) and a third signal was ignored. With `OXID_TEST_PG_URL` only.
+#[tokio::test]
+async fn pg_second_interrupt_with_a_frozen_database_exits_fast() {
+    let Some(url) = common::pg_url() else {
+        return;
+    };
+    let (head, rest) = url.split_once('@').unwrap();
+    let (hostport, tail) = rest.split_once('/').unwrap();
+    for third in [false, true] {
+        let (port, frozen) = freezable_proxy(hostport.to_string());
+        let proxied = format!("{head}@127.0.0.1:{port}/{tail}");
+        let schema = format!("h112_b_locks_{}", uuid::Uuid::new_v4().simple());
+        let config: String = (0..2)
+            .map(|i| {
+                format!(
+                    "resource \"terraform_data\" \"r{i}\" {{\n  provisioner \"local-exec\" {{\n    \
+                     command = \"echo started; sleep 2\"\n  }}\n}}\n"
+                )
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.tf"), config).unwrap();
+        // The default 30 s pool wait.
+        let pg = [
+            ("OXID_DATABASE_URL", proxied.as_str()),
+            ("OXID_DATABASE_SCHEMA", schema.as_str()),
+        ];
+        ok(oxid_cmd(dir.path(), &["init"], &pg).output().unwrap());
+        let mut child = oxid_cmd(dir.path(), &["apply", "-auto-approve"], &pg)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+        assert!(lines.any(|l| l.contains("(local-exec): started")));
+        std::thread::spawn(move || lines.for_each(drop));
+        frozen.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(3));
+        signal(&child, libc::SIGINT);
+        std::thread::sleep(Duration::from_secs(1));
+        signal(&child, libc::SIGINT);
+        let second = Instant::now();
+        if third {
+            std::thread::sleep(Duration::from_millis(300));
+            signal(&child, libc::SIGTERM);
+        }
+        let ended = eventually(60, || child.try_wait().unwrap().is_some());
+        let took = second.elapsed();
+        let status = child.try_wait().unwrap();
+        let _ = child.kill();
+        frozen.store(false, std::sync::atomic::Ordering::SeqCst);
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            ended,
+            "third={third}: still running 60s after the second Ctrl-C"
+        );
+        assert_eq!(status.and_then(|s| s.code()), Some(130), "third={third}");
+        let limit = if third { 2 } else { 6 };
+        assert!(
+            took < Duration::from_secs(limit),
+            "third={third}: exited {took:?} after the second Ctrl-C"
+        );
+    }
+}
+
+/// A plan file applied against another state whose workspace has the same name says so,
+/// with both workspace ids. Before: `tfp is a plan for workspace "default", but workspace
+/// "default" is selected`.
+#[test]
+fn a_plan_of_another_state_says_so() {
+    let config = "resource \"terraform_data\" \"a\" {}\n";
+    let first = project(config);
+    ok(oxid(first.path(), &["plan", "-out", "tfp"]));
+    let second = project(config);
+    std::fs::copy(first.path().join("tfp"), second.path().join("tfp")).unwrap();
+    let o = oxid(second.path(), &["apply", "tfp"]);
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("of another state (workspace id"), "{out}");
 }

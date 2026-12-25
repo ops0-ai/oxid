@@ -1661,7 +1661,15 @@ fn git_failure_in_a_repository_is_warned() {
         "{t}"
     );
     assert!(t.contains("terraform_data.r (update)"), "{t}");
+    // The refusal names git's error, not "no repository", and says `git_failed`.
+    assert!(
+        t.contains("git failed in this configuration's repository")
+            && !t.contains("not in a git repository"),
+        "{t}"
+    );
     assert_eq!(w.refused_code(&main), "stale_config");
+    let t = fails(plan(&["plan", "-json"]));
+    assert!(t.contains("\"reason\":\"git_failed\""), "{t}");
     // Rows written while git fails record no commit; a later update over them is let through,
     // warned as unchecked.
     let w = World::new(&Db::Sqlite);

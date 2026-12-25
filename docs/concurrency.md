@@ -97,7 +97,9 @@ A saved plan (`plan -out`) records the revision it was planned from. Apply check
 revision only when the plan file is encrypted with the workspace's key (see
 [encryption at rest](encryption.md)); a plain plan file's own hash can be recomputed by whoever
 edits it, so apply checks the checkout's own revision instead, whose configuration must be the
-plan's. The configuration is also checked to be what oxid loaded: a checkout between loading it
+plan's. A plain plan file is not authenticated: the cloud identities it records (see
+[state and safety](state-and-safety.md)) bind only what the file claims, so whoever can edit it
+can remove them; set an encryption key to seal plan files. The configuration is also checked to be what oxid loaded: a checkout between loading it
 and reading its commit fails the command, and a file marked `skip-worktree` or
 `assume-unchanged` with local edits counts as uncommitted.
 
@@ -120,7 +122,8 @@ In the streaming `-json` output of plan, apply and destroy, and in `apply --json
 `{address, action, last_commit, last_run_id, last_writer, last_written_at, last_ci_run_url,
 current_commit, reason}`, and `next` is `ask_human`. `reason` is one of `not_contained`,
 `dirty_writer`, `shallow`, `partial_clone`, `history_too_long`, `newer_writer`, `git_failed`
-or `unknown_commit`.
+or `unknown_commit` (`git_failed` also when git fails inside the repository, `unknown_commit`
+when the configuration is not in one).
 
 A refused plan or apply is recorded as a `refused` run with `error_code` `stale_config`:
 
