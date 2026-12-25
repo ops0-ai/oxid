@@ -365,8 +365,8 @@ impl StateBackend for SqliteBackend {
             let last_write = conn
                 .query_row(
                     &format!(
-                        "SELECT id, operation FROM runs WHERE workspace_id = ?1 AND status = 'succeeded'
-                           AND operation NOT IN ({skip})
+                        "SELECT id, operation FROM runs WHERE workspace_id = ?1 AND operation NOT IN ({skip})
+                           AND ({RUN_WROTE})
                          ORDER BY started_at DESC, rowid DESC LIMIT 1"
                     ),
                     params![workspace_id],
@@ -1852,6 +1852,7 @@ impl StateBackend for SqliteBackend {
         &self,
         workspace_id: &str,
         state_json: &str,
+        run_id: Option<&str>,
         fence: &str,
     ) -> Result<ImportResult> {
         let state = TfState::parse(state_json)?;
@@ -1862,6 +1863,7 @@ impl StateBackend for SqliteBackend {
             extra.extend(keys::stored_secrets(self, workspace_id).await?);
         }
         let (ws, fence) = (workspace_id.to_string(), fence.to_string());
+        let run_id = run_id.map(str::to_string);
         self.call(move |conn| {
         let (workspace_id, k) = (ws.as_str(), k.as_deref());
         let (mut imported, mut skipped, mut warnings) = (0, 0, Vec::new());
@@ -1973,6 +1975,21 @@ impl StateBackend for SqliteBackend {
                 ],
             )
             .with_context(|| format!("Failed to import output \"{name}\""))?;
+        }
+        // Its deposed objects too, those not journaled yet.
+        let mut known: Vec<PendingOp> = tx
+            .prepare(
+                "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
+                 FROM pending_ops WHERE workspace_id = ?1 AND action = ?2",
+            )?
+            .query_map(params![workspace_id, DEPOSED_ACTION], pending_op_from_row)?
+            .collect::<Result<_, _>>()?;
+        for op in &mut known {
+            crypto::open_op(k, op)?;
+        }
+        for op in state.new_deposed_ops(workspace_id, run_id.as_deref(), &known) {
+            insert_pending_op(&tx, &*crypto::seal_op(k, &op)?)
+                .with_context(|| format!("Failed to record the deposed object of {}", op.address))?;
         }
         bump_serial(&tx, workspace_id)?;
         adopt_lineage(&tx, workspace_id, &state, adopt)?;
@@ -2378,6 +2395,10 @@ impl StateBackend for SqliteBackend {
                         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                         let last = reseal_batch(&tx, table, &ws, &after, &plan, &mut done)?;
                         if last.is_some() && !plan.dry_run {
+                            // Under the key change's workspace lock, as PostgreSQL's
+                            // `oxid_reseal`: a lease lost between batches writes nothing more.
+                            let holder = super::lock::process_holder();
+                            check_fence(&tx, holder, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
                             tx.commit()?;
                         }
                         Ok((last, done))

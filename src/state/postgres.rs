@@ -499,7 +499,7 @@ impl PostgresBackend {
             schema: schema.to_lowercase(),
             query_role: query_role_name(&database, schema),
             query_url: None,
-            query_timeout: std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into()),
+            query_timeout: super::query::query_timeout_setting(),
             encryption_key: std::env::var(ENCRYPTION_KEY_ENV)
                 .ok()
                 .filter(|k| !k.is_empty()),
@@ -607,7 +607,7 @@ impl PostgresBackend {
         // OXID_QUERY_TIMEOUT, as do idle transactions (which could hold advisory locks
         // applies wait for), sessions are read-only, and few at once. temp_file_limit needs a
         // superuser (or SET on it), so it is set only when this login may.
-        let timeout = std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into());
+        let timeout = super::query::query_timeout_setting();
         let quoted: String = sqlx::query_scalar("SELECT quote_literal($1::text)")
             .bind(&timeout)
             .fetch_one(&self.pool)
@@ -1389,7 +1389,7 @@ pub async fn query_alone(
         sqlx::query("SET TRANSACTION READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let timeout = std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into());
+        let timeout = super::query::query_timeout_setting();
         sqlx::query("SELECT set_config('statement_timeout', $1, true)")
             .bind(&timeout)
             .execute(&mut *tx)
@@ -1943,11 +1943,11 @@ impl StateBackend for PostgresBackend {
             .iter()
             .map(|o| o.to_string())
             .collect();
-        let last_write = sqlx::query(
-            "SELECT id, operation FROM runs WHERE workspace_id = $1 AND status = 'succeeded'
-               AND operation <> ALL($2)
-             ORDER BY started_at DESC LIMIT 1",
-        )
+        let last_write = sqlx::query(&format!(
+            "SELECT id, operation FROM runs WHERE workspace_id = $1 AND operation <> ALL($2)
+                   AND ({RUN_WROTE})
+                 ORDER BY started_at DESC LIMIT 1"
+        ))
         .bind(workspace_id)
         .bind(&skip)
         .fetch_optional(&self.pool)
@@ -3150,6 +3150,7 @@ impl StateBackend for PostgresBackend {
         &self,
         workspace_id: &str,
         state_json: &str,
+        run_id: Option<&str>,
         fence: &str,
     ) -> Result<ImportResult> {
         let state = TfState::parse(state_json)?;
@@ -3239,8 +3240,27 @@ impl StateBackend for PostgresBackend {
                 .with_context(|| format!("Failed to import output \"{name}\""))?,
             );
         }
+        // Its deposed objects too, those not journaled yet.
+        let mut known: Vec<PendingOp> = sqlx::query(
+            "SELECT id, workspace_id, run_id, address, action, planned_json, created_at
+             FROM pending_ops WHERE workspace_id = $1 AND action = $2",
+        )
+        .bind(workspace_id)
+        .bind(DEPOSED_ACTION)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(pending_op_from_row)
+        .collect();
+        for op in &mut known {
+            crypto::open_op(k, op)?;
+        }
+        for op in state.new_deposed_ops(workspace_id, run_id, &known) {
+            let op = crypto::seal_op(k, &op)?;
+            ops.push(serde_json::json!({"op": "journal_add", "journal": journal_op(&op)}));
+        }
         if !ops.is_empty() {
-            self.commit(&mut *tx, workspace_id, None, fence, ops)
+            self.commit(&mut *tx, workspace_id, run_id, fence, ops)
                 .await
                 .context("Failed to import the state")?;
         }

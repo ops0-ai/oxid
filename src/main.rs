@@ -155,6 +155,11 @@ struct Cli {
     #[arg(long = "allow-stale-for", global = true, value_name = "ADDRESS")]
     allow_stale_for: Vec<String>,
 
+    /// `apply PLANFILE`: apply a saved plan although a provider is configured for another
+    /// cloud account, region or tenant than when it was made; recorded in the run
+    #[arg(long, global = true)]
+    allow_other_identity: bool,
+
     /// `sync`, `import tfstate`: accept a state whose lineage differs from the one the workspace
     /// was imported from (`tofu init -migrate-state` makes a new one); `init`: take the
     /// backend's lineage and serial for a workspace imported before; recorded in the run
@@ -1387,6 +1392,7 @@ async fn main() -> Result<()> {
     }
     crate::hcl::set_cli_vars(cli_vars_in_order(&matches));
     revision::set_allow_stale(cli.allow_stale, cli.allow_stale_for.clone());
+    provenance::allow_other_identity(cli.allow_other_identity);
     TAKE_OVER.store(
         cli.take_over && matches!(cli.command, Commands::Apply { .. }),
         std::sync::atomic::Ordering::Relaxed,
@@ -3428,14 +3434,15 @@ async fn import_in_run(
     let provenance = with_state_source(run_provenance(None), source);
     warn_dropped_identity(state_json);
     let run = begin_run(backend, ws_id, "import", 0, &provenance).await?;
-    let mut result = backend
-        .import_tfstate(ws_id, state_json, state::lock::process_holder())
+    // Its deposed objects are journaled in the import's transaction.
+    let result = backend
+        .import_tfstate(
+            ws_id,
+            state_json,
+            Some(&run.id),
+            state::lock::process_holder(),
+        )
         .await;
-    if result.is_ok() {
-        if let Err(e) = journal_deposed(backend, ws_id, state_json, &run.id).await {
-            result = Err(e);
-        }
-    }
     match &result {
         Ok(r) => {
             let n = r.imported as i32;
@@ -3448,6 +3455,36 @@ async fn import_in_run(
         }
     }
     result
+}
+
+/// Refuses importing again into workspace `ws` once oxid wrote to it since it was imported (or
+/// synced): an import only adds rows, so it would track again what oxid destroyed and revert
+/// the outputs. `force` imports anyway (not in agent mode). Read under the workspace lock.
+async fn refuse_reimport(
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    force: bool,
+) -> Result<()> {
+    let (origin, stored) = stored_source(backend, ws).await?;
+    let mirror = |op: &String| op == "import" || op == "sync";
+    let owned = (origin.last_write.as_ref()).filter(|(_, op)| stored.is_some() && !mirror(op));
+    let Some((_, op)) = owned else {
+        return Ok(());
+    };
+    match force {
+        true => agent::mode::refuse_in_agent_mode("-force"),
+        false => Err(state::error::Refused::error(
+            "mirror_workspace",
+            format!(
+                "Workspace \"{}\" was imported before, and oxid has written to it since (its \
+                 last write: {op}): importing again only adds rows, so objects oxid destroyed \
+                 since would be tracked again and its outputs reverted. oxid owns this \
+                 workspace; to keep a workspace that mirrors Terraform state, use `oxid sync`. \
+                 Pass -force to import anyway. Nothing was imported.",
+                ws.name
+            ),
+        )),
+    }
 }
 
 /// Resource identity in an imported or synced state is not stored yet: said, not dropped
@@ -3466,39 +3503,6 @@ fn warn_dropped_identity(state_json: &str) {
             dropped.len()
         );
     }
-}
-
-/// The deposed objects of imported state, journaled in run `run_id` (not twice), so that plan
-/// lists their destroy and apply destroys them, as OpenTofu does.
-async fn journal_deposed(
-    backend: &dyn StateBackend,
-    ws_id: &str,
-    state_json: &str,
-    run_id: &str,
-) -> Result<()> {
-    use state::models::DeposedObject;
-    let ops = state::models::TfState::parse(state_json)?.deposed_ops(ws_id, Some(run_id));
-    if ops.is_empty() {
-        return Ok(());
-    }
-    let known = backend
-        .list_pending_ops(ws_id, state::lock::process_holder())
-        .await?;
-    for op in ops {
-        let key = DeposedObject::of(&op).map(|d| d.key);
-        let journaled = known
-            .iter()
-            .any(|k| k.address == op.address && DeposedObject::of(k).map(|d| d.key) == key);
-        if !journaled {
-            backend
-                .add_pending_op(&op, state::lock::process_holder())
-                .await
-                .with_context(|| {
-                    format!("Failed to record the deposed object of {}", op.address)
-                })?;
-        }
-    }
-    Ok(())
 }
 
 /// Record that the workspace's state was imported (`imported` resources, possibly none), so
@@ -3591,6 +3595,11 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
             d.insert("take_over".into(), true.into());
         }
     }
+    if provenance::other_identity_allowed() {
+        if let Some(d) = details.as_object_mut() {
+            d.insert("allow_other_identity".into(), true.into());
+        }
+    }
     if revision::allow_stale() {
         p.allow_stale = Some(true);
         let overridden = revision::overridden();
@@ -3601,8 +3610,12 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
     p
 }
 
-/// `-allow-stale` and `-allow-stale-for` are for a human (team-trust T2).
+/// `-allow-stale`, `-allow-stale-for` and `-allow-other-identity` are for a human (team-trust
+/// T2).
 fn refuse_agent_override() -> Result<()> {
+    if provenance::other_identity_allowed() {
+        agent::mode::refuse_in_agent_mode("-allow-other-identity")?;
+    }
     match revision::allow_stale() {
         true => agent::mode::refuse_in_agent_mode("-allow-stale (or -allow-stale-for)"),
         false => Ok(()),
@@ -3669,7 +3682,10 @@ async fn detect_revision(cli: &Cli, workspace: &config::types::WorkspaceConfig) 
     let strict = match std::env::var("OXID_STALE_GUARD").ok().as_deref() {
         None | Some("") => false,
         Some("strict") => true,
-        Some(other) => bail!("OXID_STALE_GUARD={other:?}: the only value is `strict`."),
+        Some(other) => bail!(
+            "OXID_STALE_GUARD={other:?} is not a value oxid accepts: set it to `strict`, or leave \
+             it unset (or empty) for the default."
+        ),
     };
     let mut current = revision::detect(dir, &modules, &var_files, yaml).await;
     current.strict = strict;
@@ -9654,29 +9670,8 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     match command {
         ImportCommands::Tfstate { force, .. } => {
             let (source, state_json) = read.expect("read above");
-            let (origin, stored) = stored_source(&*backend, &ws).await?;
+            let (_, stored) = stored_source(&*backend, &ws).await?;
             let mut checked = check_lineage(cli, &ws, stored.as_ref(), &source);
-            // Imported before, and written by oxid since: an import only adds rows, so it would
-            // track again what oxid destroyed and revert the outputs.
-            let owned =
-                (origin.last_write.as_ref()).filter(|(_, op)| stored.is_some() && op != "import");
-            if let (Ok(()), Some((_, op))) = (&checked, owned) {
-                checked = match force {
-                    true => agent::mode::refuse_in_agent_mode("-force"),
-                    false => Err(state::error::Refused::error(
-                        "mirror_workspace",
-                        format!(
-                            "Workspace \"{}\" was imported before, and oxid has written to it \
-                             since (its last write: {op}): importing again only adds rows, so \
-                             objects oxid destroyed since would be tracked again and its outputs \
-                             reverted. oxid owns this workspace; to keep a workspace that mirrors \
-                             Terraform state, use `oxid sync`. Pass -force to import anyway. \
-                             Nothing was imported.",
-                            ws.name
-                        ),
-                    )),
-                };
-            }
             if let (Ok(()), None, Some(lineage)) = (&checked, &stored, &source.lineage) {
                 checked = refuse_lineage_elsewhere(&*backend, lineage, Some(&ws.id)).await;
             }
@@ -9703,13 +9698,15 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 return Err(record_refusal(&*backend, &ws.id, "import", None, e).await);
             }
             println!("  {} Importing from {}", "→".blue(), source.label);
-            let result = with_workspace_lock(
-                cli,
-                &*backend,
-                &ws.id,
-                import_in_run(&*backend, &ws.id, &state_json, Some(&source)),
-            )
-            .await?;
+            // Who wrote last is read under the workspace lock, as sync does: no run can write
+            // between the check and the import.
+            let import = async {
+                if let Err(e) = refuse_reimport(&*backend, &ws, *force).await {
+                    return Err(record_refusal(&*backend, &ws.id, "import", None, e).await);
+                }
+                import_in_run(&*backend, &ws.id, &state_json, Some(&source)).await
+            };
+            let result = with_workspace_lock(cli, &*backend, &ws.id, import).await?;
 
             println!();
             println!("{}", "Import Results".bold().cyan());

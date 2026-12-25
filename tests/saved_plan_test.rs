@@ -604,3 +604,49 @@ fn a_replacement_applies_the_create_plan_it_checked() {
     let output = &rows[0]["attributes_json"]["output"]["\u{0}oxid:typed"][1];
     assert_eq!(output, "in", "{rows}\n{out}");
 }
+
+/// #61: `-allow-other-identity` is recorded in the apply's run, and refused in agent mode.
+#[test]
+fn allow_other_identity_is_recorded_and_human_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("main.tf"),
+        "resource \"terraform_data\" \"a\" {\n  input = \"x\"\n}\n",
+    )
+    .unwrap();
+    // A human, or the agent `as_agent` names.
+    let run = |args: &[&str], as_agent: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
+        cmd.current_dir(d)
+            .args(["-c", ".", "-w", ".oxid"])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("OXID_AGENT_DETECT", "0")
+            .stdin(Stdio::null());
+        for k in [
+            "OXID_DATABASE_URL",
+            "OXID_WORKSPACE",
+            "TF_WORKSPACE",
+            "OXID_AGENT_ID",
+            "AI_AGENT",
+            "CLAUDECODE",
+        ] {
+            cmd.env_remove(k);
+        }
+        if as_agent {
+            cmd.env("OXID_AGENT_ID", "bot");
+        }
+        cmd.output().unwrap()
+    };
+    ok(run(&["init"], false));
+    ok(run(&["plan", "-out=tfplan"], false));
+    fails(
+        run(&["apply", "-allow-other-identity", "tfplan"], true),
+        "-allow-other-identity",
+    );
+    ok(run(&["apply", "-allow-other-identity", "tfplan"], false));
+    let sql = "SELECT provenance_json FROM runs WHERE operation = 'apply' AND status = 'succeeded'";
+    let out = ok(run(&["query", sql, "-f", "json"], false));
+    assert!(out.contains("allow_other_identity"), "{out}");
+}

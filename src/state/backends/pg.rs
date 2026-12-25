@@ -15,11 +15,13 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
     use sqlx::{ConnectOptions, Connection};
     let (options, source) = connect_options(settings)?;
     let schema = super::text(settings, "schema_name").unwrap_or(DEFAULT_SCHEMA);
-    let mut conn = options
-        .disable_statement_logging()
-        .connect()
-        .await
-        .with_context(|| format!("backend \"pg\": cannot connect to {source}"))?;
+    let mut conn =
+        (options.clone().disable_statement_logging().connect().await).with_context(|| {
+            format!(
+                "backend \"pg\": cannot connect to {source}{}",
+                tls_hint(&options)
+            )
+        })?;
     // OpenTofu quotes the schema name as an identifier.
     let sql = format!(
         "SELECT data FROM {}.states WHERE name = $1",
@@ -53,10 +55,12 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
 /// The Terraform workspaces other than `default` with state: the other `name`s.
 #[cfg(feature = "postgres")]
 pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
+    use anyhow::Context;
     use sqlx::{ConnectOptions, Connection};
     let (options, _) = connect_options(settings)?;
     let schema = super::text(settings, "schema_name").unwrap_or(DEFAULT_SCHEMA);
-    let mut conn = options.disable_statement_logging().connect().await?;
+    let mut conn = (options.clone().disable_statement_logging().connect().await)
+        .with_context(|| format!("backend \"pg\": cannot connect{}", tls_hint(&options)))?;
     let sql = format!(
         "SELECT name FROM {}.states WHERE name <> 'default' AND COALESCE(data, '') <> '' \
          ORDER BY name",
@@ -75,6 +79,21 @@ pub async fn workspaces(_settings: &Settings) -> Result<Vec<String>> {
 #[cfg(not(feature = "postgres"))]
 pub async fn read(_settings: &Settings, _workspace: &str) -> Result<Read> {
     anyhow::bail!("the pg backend reader needs oxid built with the `postgres` feature")
+}
+
+/// What to add to a connect error when the server's certificate is verified (0.11.2): the
+/// public roots lack the CAs of Amazon RDS and Cloud SQL.
+#[cfg(feature = "postgres")]
+fn tls_hint(options: &sqlx::postgres::PgConnectOptions) -> &'static str {
+    match options.get_ssl_mode() {
+        sqlx::postgres::PgSslMode::VerifyFull => {
+            " (TLS is verified: sslmode=verify-full unless `conn_str` or PGSSLMODE sets \
+             sslmode; for a server whose certificate a private CA signs, such as Amazon RDS or \
+             Cloud SQL, add sslrootcert=<CA bundle file> to `conn_str`, or sslmode=require to \
+             skip the check as OpenTofu does)"
+        }
+        _ => "",
+    }
 }
 
 /// The connection's options from `conn_str`, else the `PG*` variables, and the server it names

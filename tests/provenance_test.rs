@@ -1257,41 +1257,92 @@ fn test_cloud_env_only_for_null_config() {
     );
 }
 
-/// #61: a saved plan's cloud identities against the apply's. Built by `cloud_identity` as the
-/// provider manager records them when it configures an instance: the same AWS provider block
-/// with another `AWS_PROFILE` at apply differs, naming the provider and field; another region
-/// differs; only where each value came from (`sources`) does not; an instance in one list only
-/// is not compared.
+/// #61: a saved plan's cloud identities against the apply's, built by `cloud_identity` as the
+/// provider manager records them. Only the account, region and tenant are compared, each only
+/// when both sides know it: another region refuses; a profile or principal alone does not; an
+/// account known on one side only (a role's derived account in an EKS pod, exported keys in
+/// CI) does not; an instance in one list only is not compared.
 #[test]
 fn test_saved_plan_cloud_identity_mismatch() {
     use oxid::provenance::cloud_mismatch;
     let source = "registry.terraform.io/hashicorp/aws";
-    let made = |profile: &str, region: Option<&str>| {
-        let config = match region {
-            Some(r) => json!({ "region": r }),
-            None => json!({}),
-        };
-        let env = |k: &str| match k {
-            "AWS_PROFILE" => Some(profile.to_string()),
-            "AWS_REGION" => Some("eu-central-1".to_string()),
-            _ => None,
-        };
-        json!([cloud_identity(source, source, &config, env)])
+    let made = |config: Value, env: &[(&str, &str)]| {
+        let env: HashMap<String, String> = (env.iter())
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        json!([cloud_identity(source, source, &config, |k| env
+            .get(k)
+            .cloned())])
     };
-    let staging = made("staging", None);
-    assert_eq!(cloud_mismatch(&staging, &made("staging", None)), None);
-    let why = cloud_mismatch(&staging, &made("production", None)).unwrap();
+    let role = "arn:aws:iam::111111111111:role/plan";
+    let planned = made(
+        json!({}),
+        &[
+            ("AWS_PROFILE", "staging"),
+            ("AWS_REGION", "eu-central-1"),
+            ("AWS_ROLE_ARN", role),
+        ],
+    );
+    // The same, its region from the configuration instead of the environment.
+    let same = made(
+        json!({ "region": "eu-central-1" }),
+        &[("AWS_ROLE_ARN", role)],
+    );
+    assert_eq!(cloud_mismatch(&planned, &same), None);
+    // Exported keys at apply: no account, principal or profile known there.
+    let keys = made(json!({}), &[("AWS_REGION", "eu-central-1")]);
+    assert_eq!(cloud_mismatch(&planned, &keys), None);
+    // Another profile and role of the same account.
+    let apply_role = "arn:aws:iam::111111111111:role/apply";
+    let other_role = made(
+        json!({}),
+        &[
+            ("AWS_PROFILE", "ci"),
+            ("AWS_REGION", "eu-central-1"),
+            ("AWS_ROLE_ARN", apply_role),
+        ],
+    );
+    assert_eq!(cloud_mismatch(&planned, &other_role), None);
+    // Both know the account, and it differs; so does the region.
+    let prod = made(
+        json!({}),
+        &[
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ROLE_ARN", "arn:aws:iam::222222222222:role/plan"),
+        ],
+    );
+    let why = cloud_mismatch(&planned, &prod).unwrap();
     assert!(
         why.contains(source)
-            && why.contains("profile \"staging\" when planned, \"production\" now"),
+            && why.contains("account \"111111111111\" when planned, \"222222222222\" now")
+            && why.contains("region \"eu-central-1\" when planned, \"us-east-1\" now")
+            && !why.contains("unset"),
         "{why}"
     );
-    // The region in the configuration instead of the environment: same value, same identity.
+    assert_eq!(cloud_mismatch(&planned, &json!([])), None);
+}
+
+/// #61: values unknown when the plan was made (a role from a resource, a region from a data
+/// source) are recorded as `unknown` and not compared at apply.
+#[test]
+fn test_saved_plan_identity_unknown_at_plan() {
+    use oxid::provenance::cloud_mismatch;
+    let source = "registry.terraform.io/hashicorp/aws";
+    let unknown = oxid::cty::json::UNKNOWN_SENTINEL;
+    let config = json!({ "region": unknown, "assume_role": [{ "role_arn": unknown }] });
+    let planned = json!([cloud_identity(source, source, &config, |_| None)]);
     assert_eq!(
-        cloud_mismatch(&staging, &made("staging", Some("eu-central-1"))),
-        None
+        planned[0]["unknown"],
+        json!(["region", "account", "principal"])
     );
-    let why = cloud_mismatch(&staging, &made("staging", Some("us-east-1"))).unwrap();
-    assert!(why.contains("region"), "{why}");
-    assert_eq!(cloud_mismatch(&staging, &json!([])), None);
+    let known = json!({
+        "region": "us-east-1",
+        "assume_role": [{ "role_arn": "arn:aws:iam::222222222222:role/x" }],
+    });
+    let now = json!([cloud_identity(source, source, &known, |_| None)]);
+    assert_eq!(cloud_mismatch(&planned, &now), None);
+    // A known field still counts.
+    let config = json!({ "region": "eu-west-1", "assume_role": [{ "role_arn": unknown }] });
+    let planned = json!([cloud_identity(source, source, &config, |_| None)]);
+    assert!(cloud_mismatch(&planned, &now).unwrap().contains("region"));
 }

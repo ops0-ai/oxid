@@ -138,7 +138,7 @@ async fn check_module_import_and_sync(b: &dyn StateBackend) {
     let ws = b.create_workspace("mods").await.unwrap();
     b.lock_all(&ws).await;
     let state = child_provider_state();
-    let imported = b.import_tfstate(&ws, &state, H).await.unwrap();
+    let imported = b.import_tfstate(&ws, &state, None, H).await.unwrap();
     assert_eq!((imported.imported, imported.skipped), (7, 0));
     let rows = rows_of(b, &ws).await;
     assert_rows(&rows, &ROWS);
@@ -192,15 +192,22 @@ async fn check_collapsed_import(b: &dyn StateBackend) {
     // root row elsewhere sharing a module object's type and id (ids can repeat: `none`).
     let again = b.create_workspace("again").await.unwrap();
     b.lock_all(&again).await;
-    b.import_tfstate(&again, &module_state(), H).await.unwrap();
-    let imported = b.import_tfstate(&again, &module_state(), H).await.unwrap();
+    b.import_tfstate(&again, &module_state(), None, H)
+        .await
+        .unwrap();
+    let imported = b
+        .import_tfstate(&again, &module_state(), None, H)
+        .await
+        .unwrap();
     assert_eq!((imported.imported, imported.skipped), (0, 7));
     let other = b.create_workspace("other").await.unwrap();
     b.lock_all(&other).await;
     let mut q = ResourceState::new(&other, "null_resource", "q", "null_resource.q");
     q.attributes_json = r#"{"id":"a","triggers":null}"#.into();
     b.upsert_resource_checked(&q, None, H).await.unwrap();
-    b.import_tfstate(&other, &module_state(), H).await.unwrap();
+    b.import_tfstate(&other, &module_state(), None, H)
+        .await
+        .unwrap();
 
     let ws = b.create_workspace("old").await.unwrap();
 
@@ -208,7 +215,10 @@ async fn check_collapsed_import(b: &dyn StateBackend) {
     let mut old = ResourceState::new(&ws, "null_resource", "x", "null_resource.x");
     old.attributes_json = r#"{"id":"a","triggers":null}"#.into();
     b.upsert_resource_checked(&old, None, H).await.unwrap();
-    let e = b.import_tfstate(&ws, &module_state(), H).await.unwrap_err();
+    let e = b
+        .import_tfstate(&ws, &module_state(), None, H)
+        .await
+        .unwrap_err();
     let e = format!("{e:#}");
     assert!(
         e.contains("null_resource.x (the same object as module.a.null_resource.x)"),

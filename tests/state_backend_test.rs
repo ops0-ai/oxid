@@ -362,7 +362,7 @@ async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
     let tfstate = r#"{"version":4,"resources":[{"mode":"managed","type":"aws_sqs_queue","name":"q",
         "provider":"provider[\"registry.terraform.io/hashicorp/aws\"]",
         "instances":[{"schema_version":1,"private":"eyJhIjoxfQ==","attributes":{"id":"q1"}}]}]}"#;
-    b.import_tfstate(&ws, tfstate, H).await.unwrap();
+    b.import_tfstate(&ws, tfstate, None, H).await.unwrap();
     let q = b
         .get_resource(&ws, "aws_sqs_queue.q")
         .await
@@ -420,7 +420,7 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
         "null_resource.x[\"a\"]",
         "null_resource.x[\"b\"]",
     ];
-    b.import_tfstate(&ws, tfstate, H).await.unwrap();
+    b.import_tfstate(&ws, tfstate, None, H).await.unwrap();
     assert_eq!(addresses(b, &ws).await, want);
     let a = b
         .get_resource(&ws, "null_resource.x[\"a\"]")
@@ -488,7 +488,7 @@ async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
         ),
     ];
     for (state, names) in &cases {
-        let e = b.import_tfstate(&ws, state, H).await.unwrap_err();
+        let e = b.import_tfstate(&ws, state, None, H).await.unwrap_err();
         assert!(format!("{e:#}").contains(names), "{e:#}");
         let e = b.sync_tfstate(&ws, state, None, H).await.unwrap_err();
         assert!(format!("{e:#}").contains(names), "{e:#}");
@@ -522,11 +522,11 @@ fn instances_state(serial: u64, instances: &[(&str, Option<u64>, &str)]) -> Stri
 async fn check_reimport_moved(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     b.lock_all(&ws).await;
-    b.import_tfstate(&ws, &instances_state(10, &[("x", None, "i-1")]), H)
+    b.import_tfstate(&ws, &instances_state(10, &[("x", None, "i-1")]), None, H)
         .await
         .unwrap();
     let moved = instances_state(11, &[("x", Some(0), "i-1"), ("y", None, "i-2")]);
-    let e = b.import_tfstate(&ws, &moved, H).await.unwrap_err();
+    let e = b.import_tfstate(&ws, &moved, None, H).await.unwrap_err();
     let e = format!("{e:#}");
     assert!(
         e.contains("aws_instance.x -> aws_instance.x[0] (aws_instance \"i-1\")")
@@ -537,7 +537,7 @@ async fn check_reimport_moved(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(addresses(b, &ws).await, ["aws_instance.x"]);
     // Another object at a new address is imported as before.
     let other = instances_state(11, &[("x", None, "i-1"), ("z", None, "i-3")]);
-    b.import_tfstate(&ws, &other, H).await.unwrap();
+    b.import_tfstate(&ws, &other, None, H).await.unwrap();
     assert_eq!(
         addresses(b, &ws).await,
         ["aws_instance.x", "aws_instance.z"]
@@ -549,7 +549,7 @@ async fn check_reimport_moved(b: &dyn StateBackend, ws_name: &str) {
 async fn check_import_into_emptied_workspace(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     b.lock_all(&ws).await;
-    b.import_tfstate(&ws, &instances_state(50, &[("x", None, "i-1")]), H)
+    b.import_tfstate(&ws, &instances_state(50, &[("x", None, "i-1")]), None, H)
         .await
         .unwrap();
     let old = b
@@ -560,7 +560,7 @@ async fn check_import_into_emptied_workspace(b: &dyn StateBackend, ws_name: &str
     b.delete(&ws, "aws_instance.x").await.unwrap();
     let before = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
     assert!(before >= 50, "{before}");
-    b.import_tfstate(&ws, &instances_state(3, &[("x", None, "i-9")]), H)
+    b.import_tfstate(&ws, &instances_state(3, &[("x", None, "i-9")]), None, H)
         .await
         .unwrap();
     let after = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
@@ -651,8 +651,8 @@ async fn check_one_lineage_one_workspace(a: &dyn StateBackend, b: &dyn StateBack
     }
     let state = mirror_state(1, json!({}), false);
     let (ra, rb) = tokio::join!(
-        a.import_tfstate(&wa, &state, H),
-        b.import_tfstate(&wb, &state, H)
+        a.import_tfstate(&wa, &state, None, H),
+        b.import_tfstate(&wb, &state, None, H)
     );
     let (loser, e) = match (ra, rb) {
         (Ok(_), Err(e)) => (&wb, e),
@@ -669,6 +669,39 @@ async fn check_one_lineage_one_workspace(a: &dyn StateBackend, b: &dyn StateBack
         format!("{e:#}").contains("is already imported as workspace"),
         "{e:#}"
     );
+}
+
+/// A run that failed after it committed rows (a partly failed `destroy -target`) is the
+/// workspace's last write, as a succeeded one; a failed run that wrote nothing is not.
+async fn check_failed_run_that_wrote_is_a_write(b: &dyn StateBackend) {
+    let ws = b.create_workspace("ws").await.unwrap();
+    let source = RunProvenance {
+        details: Some(json!({"state_source": {"lineage": "l"}})),
+        ..prov(H, None)
+    };
+    let import = b.start_run(&ws, "import", 0, &source).await.unwrap();
+    b.complete_run(&import, "succeeded", 0, 0, None, None)
+        .await
+        .unwrap();
+    let idle = b.start_run(&ws, "apply", 1, &prov(H, None)).await.unwrap();
+    b.complete_run(&idle, "failed", 0, 1, None, None)
+        .await
+        .unwrap();
+    let origin = b.workspace_origin(&ws).await.unwrap();
+    assert_eq!(origin.last_write, Some((import.clone(), "import".into())));
+    let destroy = b
+        .start_run(&ws, "destroy", 2, &prov(H, None))
+        .await
+        .unwrap();
+    b.acquire_locks(&ws, &s(&["t.a"]), H, 60).await.unwrap();
+    (b.record_resource_history(&ws, "t.a", "delete", None, Some(&destroy), H))
+        .await
+        .unwrap();
+    b.complete_run(&destroy, "failed", 1, 1, None, None)
+        .await
+        .unwrap();
+    let origin = b.workspace_origin(&ws).await.unwrap();
+    assert_eq!(origin.last_write, Some((destroy, "destroy".into())));
 }
 
 /// Every state write is fenced: once the lease of holder `A` (its workspace lock) has expired,
@@ -812,7 +845,7 @@ async fn check_lost_lease_writes_nothing(b: &dyn StateBackend) {
         ),
         (
             "import_tfstate",
-            b.import_tfstate(&ws, &state, "A").await.map(drop),
+            b.import_tfstate(&ws, &state, None, "A").await.map(drop),
         ),
         (
             "sync_tfstate",
@@ -854,11 +887,11 @@ async fn check_reimport_output_sensitive(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
     b.lock_all(&ws).await;
     let plain = json!({"o": {"value": "v", "type": "string"}});
-    b.import_tfstate(&ws, &mirror_state(1, plain, false), H)
+    b.import_tfstate(&ws, &mirror_state(1, plain, false), None, H)
         .await
         .unwrap();
     let secret = json!({"o": {"value": "v", "type": "string", "sensitive": true}});
-    b.import_tfstate(&ws, &mirror_state(2, secret, false), H)
+    b.import_tfstate(&ws, &mirror_state(2, secret, false), None, H)
         .await
         .unwrap();
     let o = b.get_output(&ws, "", "o").await.unwrap().unwrap();
@@ -2821,6 +2854,11 @@ async fn sqlite_one_lineage_one_workspace() {
 }
 
 #[tokio::test]
+async fn sqlite_failed_run_that_wrote_is_a_write() {
+    check_failed_run_that_wrote_is_a_write(&sqlite().await).await;
+}
+
+#[tokio::test]
 async fn sqlite_lost_lease_writes_nothing() {
     check_lost_lease_writes_nothing(&sqlite().await).await;
 }
@@ -3646,6 +3684,13 @@ mod pg {
     async fn pg_one_lineage_one_workspace() {
         let t = pg_or_skip!();
         check_one_lineage_one_workspace(&t.backend().await, &t.backend().await).await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_failed_run_that_wrote_is_a_write() {
+        let t = pg_or_skip!();
+        check_failed_run_that_wrote_is_a_write(&t.backend().await).await;
         t.drop().await;
     }
 

@@ -369,7 +369,7 @@ resource "terraform_data" "a" {{
     // The uploaded script is owner-only, and the unpinned host is warned about once.
     assert!(shown.iter().any(|l| l == "mode-700"), "{out}");
     assert_eq!(
-        out.matches("warning: connection to 127.0.0.1: neither host_key nor bastion_host_key")
+        out.matches("warning: connection to 127.0.0.1: host_key is not set")
             .count(),
         1,
         "{out}"
@@ -634,7 +634,7 @@ resource "terraform_data" "jump" {{
         out.contains("terraform_data.good (remote-exec):   Checking Host Key: true"),
         "{out}"
     );
-    assert!(!out.contains("neither host_key"), "{out}");
+    assert!(!out.contains("is not set, so any host key"), "{out}");
     assert!(
         out.contains(&format!(
             "terraform_data.bad: remote-exec provisioner error: timeout - last error: SSH \
@@ -761,6 +761,14 @@ resource "terraform_data" "agent" {{
     let _ = agent.kill();
     let _ = agent.wait();
     let out = ok(out);
+    // The bastion is pinned (`bastion_host_key`), the target behind it is not: warned.
+    assert!(
+        out.contains(&format!(
+            "warning: connection to {TARGET}: host_key is not set"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("warning: bastion 127.0.0.1"), "{out}");
     let jump = lines_of(&out, "terraform_data.jump (remote-exec): ");
     let bastion: Vec<&str> = (jump.iter())
         .map(String::as_str)

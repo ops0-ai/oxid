@@ -379,24 +379,33 @@ pub async fn connect(c: &Conn, say: Option<&(dyn Fn(&str) + Sync)>) -> Result<Se
             .await
             .context("SSH agent")?;
     }
-    // `bastion_host_key` defaults to `host_key`, so the bastion's key empty means neither is set.
+    // Each hop whose key is not pinned, once per host: the target without `host_key`, the
+    // bastion without `bastion_host_key` (which defaults to `host_key`).
     static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let unpinned =
-        c.target.host_key.is_empty() && c.bastion.as_ref().is_none_or(|b| b.host_key.is_empty());
-    let first = unpinned && {
-        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-        let first = !warned.contains(&c.target.host);
-        if first {
-            warned.push(c.target.host.clone());
-        }
-        first
-    };
-    if first {
-        eprintln!(
-            "warning: connection to {}: neither host_key nor bastion_host_key is set, so any \
-             host key is accepted and the connection may be intercepted",
-            ip_format(&c.target.host)
+    let unpinned = (c.target.host_key.is_empty())
+        .then_some(("connection to", &c.target.host, "host_key"))
+        .into_iter()
+        .chain(
+            (c.bastion.as_ref())
+                .filter(|b| b.host_key.is_empty())
+                .map(|b| ("bastion", &b.host, "bastion_host_key")),
         );
+    for (what, host, setting) in unpinned {
+        let first = {
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            let first = !warned.contains(host);
+            if first {
+                warned.push(host.clone());
+            }
+            first
+        };
+        if first {
+            eprintln!(
+                "warning: {what} {}: {setting} is not set, so any host key is accepted there \
+                 and the connection may be intercepted",
+                ip_format(host)
+            );
+        }
     }
     let deadline = tokio::time::Instant::now() + c.timeout;
     let mut delay = Duration::ZERO;

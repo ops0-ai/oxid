@@ -12,6 +12,9 @@ oxid init   # tables created automatically
 Tables go in the `public` schema unless `OXID_DATABASE_SCHEMA` names another, so several states
 can share one database.
 
+oxid needs PostgreSQL 13 or newer from 0.11.2: its write functions use `gen_random_uuid()`,
+built into PostgreSQL from 13. oxid 0.11.1 and older ran on PostgreSQL 12 too.
+
 TLS is verified by default. For a server that is not local, oxid connects with
 `sslmode=verify-full` unless the URL (or a valid `PGSSLMODE`) sets `sslmode`: TLS is required and the
 server's certificate and host name are checked against the Mozilla root certificates plus any
@@ -44,7 +47,7 @@ protect the database accordingly. `oxid query` and its role never see secrets (b
 database user, a superuser, the server's backups and replicas do.
 
 `oxid query` only runs read-only statements (on PostgreSQL, inside a read-only transaction, with a
-statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min`; the timeout is reliably
+statement timeout of 30s, or `OXID_QUERY_TIMEOUT` such as `2min` or `90` (seconds); the timeout is reliably
 enforced only with the login setup below, since under `SET ROLE` a query that switches back to
 oxid's user can lift it). `OXID_QUERY_DATABASE_URL` must not log in as oxid's own user. On PostgreSQL it runs only as its
 own role, which can read redacted views of oxid's tables and nothing else: create it once per schema.

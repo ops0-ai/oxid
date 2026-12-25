@@ -1178,30 +1178,47 @@ fn test_netrc_login_sent_to_downloads_only() {
 #[test]
 fn test_netrc_default_login_only_for_configured_hosts() {
     let server = Server::start();
+    let other = Server::start();
     server.registry("/v1/modules/", "acme/m/null", &["1.0.0"]);
     let zip = zip_of(&[("main.tf", CHILD.as_bytes())]);
     server.route("/m.zip", 200, &[], &zip);
     server.route("/direct.zip", 200, &[], &zip);
+    server.route("/hop.zip", 200, &[], &zip);
+    other.route("/away.zip", 200, &[], &zip);
     server.route(
         "/v1/modules/acme/m/null/1.0.0/download",
         204,
         &[("X-Terraform-Get", "/m.zip")],
         b"",
     );
+    // A configured source whose answer leads back to its own host, and one leading elsewhere.
+    server.route("/get", 200, &[("X-Terraform-Get", "/hop.zip")], b"");
+    let away = format!("http://{}/away.zip", other.host());
+    server.route("/leave", 200, &[("X-Terraform-Get", &away)], b"");
     let p = Project::new(&format!(
-        "{}module \"d\" {{\n  source = \"http://{}/direct.zip\"\n}}\n",
+        "{}module \"d\" {{\n  source = \"http://{h}/direct.zip\"\n}}\n\
+         module \"h\" {{\n  source = \"http://{h}/get\"\n}}\n\
+         module \"l\" {{\n  source = \"http://{h}/leave\"\n}}\n",
         registry_main(&server.host(), "1.0.0"),
-        server.host()
+        h = server.host()
     ));
     let netrc = p.home.path().join("netrc");
     std::fs::write(&netrc, "default login user password pw-secret\n").unwrap();
     let out = p.oxid(&["init"]).env("NETRC", &netrc).output().unwrap();
     let text = output_text(&out);
     assert!(out.status.success(), "{text}");
+    let login = Some("Basic dXNlcjpwdy1zZWNyZXQ=");
     for seen in server.seen() {
-        let want = (seen.path == "/direct.zip").then_some("Basic dXNlcjpwdy1zZWNyZXQ=");
-        assert_eq!(seen.auth.as_deref(), want, "{seen:?}");
+        let configured = ["/direct.zip", "/get", "/hop.zip", "/leave"];
+        let want = configured
+            .contains(&seen.path.split('?').next().unwrap())
+            .then_some(login);
+        assert_eq!(seen.auth.as_deref(), want.flatten(), "{seen:?}");
     }
+    for seen in other.seen() {
+        assert_eq!(seen.auth, None, "{seen:?}");
+    }
+    assert!(other.seen().iter().any(|s| s.path == "/away.zip"));
 }
 
 /// A module calling itself is a cycle, not an endless (or exponential) install.

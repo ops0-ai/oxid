@@ -516,6 +516,29 @@ fn concurrent_upgrades_keep_one_backup() {
     }
 }
 
+/// A temporary copy an upgrade killed mid-copy left is removed by the next upgrade once it is
+/// an hour old; a younger one (another upgrade's, in progress) stays.
+#[test]
+fn stale_backup_temporaries_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("oxid.db");
+    std::fs::copy("tests/fixtures/upgrade/oxid-0.10.0.db", &db).unwrap();
+    let stale = dir.path().join("oxid.db.pre-0.11.0123abcd.tmp");
+    let fresh = dir.path().join("oxid.db.pre-0.11.4567cdef.tmp");
+    for f in [&stale, &fresh] {
+        std::fs::write(f, b"partial").unwrap();
+    }
+    let two_hours = std::time::Duration::from_secs(7200);
+    let f = std::fs::File::options().write(true).open(&stale).unwrap();
+    f.set_modified(std::time::SystemTime::now() - two_hours)
+        .unwrap();
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    oxid::state::migration::migrate_sqlite(&mut conn, false).unwrap();
+    assert!(!stale.exists());
+    assert!(fresh.exists());
+    assert!(dir.path().join("oxid.db.pre-0.11").exists());
+}
+
 // ─── Named workspaces, shared objects, serials, -adopt-lineage ───
 
 const LINEAGE_A: &str = "0b6e5c9e-4a39-4f7d-8b1e-3c2a1d0f9e8a";

@@ -577,7 +577,7 @@ async fn test_adopt_lineage_refuses_scoped_resets() {
         "provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[{"attributes":{"id":"q1"}}]}]}"#;
     assert_eq!(
         w.backend
-            .import_tfstate(&empty, tfstate, h())
+            .import_tfstate(&empty, tfstate, None, h())
             .await
             .unwrap()
             .imported,
