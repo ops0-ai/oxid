@@ -400,15 +400,18 @@ fn wrapped_null(script: &str, config: &str) -> project::Project {
     let _one = SHARED_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let real = project::Project::new(&project::Db::Sqlite, NULL_PROVIDER);
     real.ok(&["init"]);
-    let binary = walk(&project::plugin_cache().join("registry.terraform.io/hashicorp/null/3.2.4"))
-        .into_iter()
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("terraform-provider-null")
-        })
-        .expect("the null provider binary");
+    // Looked up again before each try below: another test process may replace the shared cache.
+    let binary = || {
+        walk(&project::plugin_cache().join("registry.terraform.io/hashicorp/null/3.2.4"))
+            .into_iter()
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("terraform-provider-null")
+            })
+            .expect("the null provider binary")
+    };
     let mut p = project::Project::new(&project::Db::Sqlite, &format!("{NULL_PROVIDER}{config}"));
     // Its own cache: the shared one holds the real package under the same name.
     let cache = p.join("cache").display().to_string();
@@ -435,9 +438,17 @@ fn wrapped_null(script: &str, config: &str) -> project::Project {
     // it there (the kernel logs "ASP: Security policy would not allow process").
     let copy = p.join("real-provider");
     // A copy only when the link fails (another test replacing the shared cache's directory).
-    std::fs::hard_link(&binary, &copy)
-        .or_else(|_| std::fs::copy(&binary, &copy).map(drop))
-        .unwrap();
+    let linked = (0..5).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            real.ok(&["init"]);
+        }
+        let binary = binary();
+        std::fs::hard_link(&binary, &copy)
+            .or_else(|_| std::fs::copy(&binary, &copy).map(drop))
+            .is_ok()
+    });
+    assert!(linked, "the shared cache's null provider kept moving");
     let text = format!("#!/bin/sh\nREAL='{}'\n{script}\n", copy.display());
     std::fs::write(&wrapper, text).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
