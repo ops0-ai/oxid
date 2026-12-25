@@ -19,6 +19,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
 [ -x "$OXID_BIN" ] || { echo "oxid binary not found: $OXID_BIN" >&2; exit 2; }
+OXID_BIN=$(cd "$(dirname "$OXID_BIN")" && pwd)/$(basename "$OXID_BIN")  # linked from another directory below
 [ -n "${OXID_TEST_PG_URL:-}" ] || { echo "OXID_TEST_PG_URL is required (a PostgreSQL to replay against)" >&2; exit 2; }
 
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/oxid-atlantis.XXXXXX")
