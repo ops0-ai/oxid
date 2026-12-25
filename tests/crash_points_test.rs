@@ -108,6 +108,7 @@ fn sealed_and_open(p: &Project) -> bool {
     st["enabled"] == true
         && st["unmigrated_rows"] == 0
         && st["rekey_unfinished"] == false
+        && st["enable_unfinished"] == false
         && run_new(p, &["plan"]).status.success()
 }
 
@@ -552,7 +553,7 @@ fn run_case(pg: bool, name: &str, case: &Case, bugs: bool) {
     }
 }
 
-/// The rows before the command (none when it makes the database).
+/// The rows before the command (as an empty database's when it makes the database).
 fn snapshot_or_empty(p: &Project) -> Vec<Option<String>> {
     let made = match p.env.iter().any(|(k, _)| k == "OXID_DATABASE_URL") {
         true => p.query("SELECT CAST(to_regclass('resources') AS TEXT)") != [None],
@@ -560,7 +561,7 @@ fn snapshot_or_empty(p: &Project) -> Vec<Option<String>> {
     };
     match made {
         true => snapshot(p),
-        false => Vec::new(),
+        false => vec![Some("0".to_string())], // no rows, no history
     }
 }
 
@@ -617,13 +618,11 @@ fn migrate_postgres() {
 /// every object of the Terraform state as a create (expected: the next `init` imports, or plan
 /// refuses as for a state never imported).
 #[test]
-#[ignore = "known bug: an init killed before its import committed is taken as imported"]
 fn init_killed_before_its_import_commits_sqlite() {
     case_steps("init_adoption", false, true)
 }
 
 #[test]
-#[ignore = "known bug: an init killed before its import committed is taken as imported"]
 fn init_killed_before_its_import_commits_postgres() {
     case_steps("init_adoption", true, true)
 }
@@ -635,7 +634,6 @@ fn init_killed_before_its_import_commits_postgres() {
 /// SQLite file's free pages until something compacts it (on PostgreSQL, likely in dead tuples
 /// until a VACUUM, which a query cannot see).
 #[test]
-#[ignore = "known bug: a killed enable can leave plain text that nothing compacts"]
 fn enable_killed_before_it_compacts_sqlite() {
     case_steps("encryption_enable", false, true)
 }

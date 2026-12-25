@@ -2280,11 +2280,16 @@ async fn cmd_init(
         Some(b) => b.get_workspace(&dest).await?,
         None => None,
     };
-    // A workspace with runs was imported or applied before, even if it is empty now (destroyed):
-    // importing again would bring back what was destroyed, or fail on a backend gone since.
+    // A workspace a run wrote was imported or applied before, even if it is empty now
+    // (destroyed): importing again would bring back what was destroyed, or fail on a backend
+    // gone since. A run that wrote nothing (an import killed before it committed) does not
+    // count, so the next init imports.
     let fresh = match (&backend, &ws_now) {
         (Some(b), Some(ws)) => {
-            b.count_resources(&ws.id).await? == 0 && b.list_runs(&ws.id, 1).await?.is_empty()
+            let origin = b.workspace_origin(&ws.id).await?;
+            b.count_resources(&ws.id).await? == 0
+                && origin.last_write.is_none()
+                && origin.source.is_none()
         }
         _ => true,
     };
@@ -8702,6 +8707,10 @@ async fn cmd_encryption(
                         .unwrap_or_default()
                 );
                 match st.unmigrated_rows {
+                    _ if st.enable_unfinished => println!(
+                        "  An enable was interrupted before it removed the plain copies of the \
+                         values it encrypted: run `oxid state encryption enable` again."
+                    ),
                     _ if st.rekey_unfinished => println!(
                         "  A rekey was interrupted: run `oxid state encryption rekey` again to \
                          finish it."
