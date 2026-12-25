@@ -365,7 +365,8 @@ exec "$REAL" "$@""#;
 #[cfg(unix)]
 #[test]
 fn provider_debug_output_is_masked_in_every_log() {
-    let script = r#"( sleep 1; printf '{"@level":"debug","@message":"request body password=%s"}\n' "$LEAK" >&2 ) &
+    // Logged every 0.2 s while the provider runs: once at a fixed delay can miss a busy host's run.
+    let script = r#"( while sleep 0.2; do printf '{"@level":"debug","@message":"request body password=%s"}\n' "$LEAK" >&2; done ) &
 exec "$REAL" "$@""#;
     let config = r#"
 variable "pw" {
