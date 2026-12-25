@@ -1,0 +1,1 @@
+dirname(terraform_data.u.output)

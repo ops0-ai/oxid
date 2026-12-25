@@ -1,0 +1,1 @@
+regexall("a{2}+", "aaaa")

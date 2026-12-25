@@ -1,0 +1,1 @@
+formatlist("%s", toset(["b", "a"]))

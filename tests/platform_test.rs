@@ -85,6 +85,27 @@ fn state_files_are_owner_only() {
     }
 }
 
+/// `state export -out` writes an owner-only file on Windows too (#112: tempfile's mode does
+/// not apply there, so it inherited the directory's ACL).
+#[cfg(windows)]
+#[test]
+fn state_export_file_is_owner_only() {
+    let p = Project::new(&Db::Sqlite, "resource \"terraform_data\" \"a\" {}\n");
+    ok(p.run(&["init"], &[]));
+    ok(p.run(&["apply", "--auto-approve"], &[]));
+    ok(p.run(&["state", "export", "-out", "exported.tfstate"], &[]));
+    let o = std::process::Command::new("icacls")
+        .arg(p.join("exported.tfstate"))
+        .output()
+        .unwrap();
+    let acl = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{acl}");
+    assert!(!acl.contains("(I)"), "{acl}");
+    for other in ["Everyone", "BUILTIN\\Users", "Authenticated Users"] {
+        assert!(!acl.contains(other), "{acl}");
+    }
+}
+
 /// `pathexpand` takes the home directory from `USERPROFILE` when `HOME` is unset, and
 /// returns a Windows path (Go's `filepath.Join`); `abspath` a `/`-separated one.
 #[cfg(windows)]

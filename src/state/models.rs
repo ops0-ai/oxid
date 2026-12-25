@@ -732,7 +732,7 @@ pub struct ModuleOutput {
 /// A Terraform state file (format version 4): read by import and sync, written by
 /// `oxid state export`.
 #[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct TfState {
+pub struct TfState {
     #[serde(default)]
     version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -742,9 +742,9 @@ pub(crate) struct TfState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<String>,
     #[serde(default)]
-    pub outputs: std::collections::BTreeMap<String, TfOutput>,
+    pub(crate) outputs: std::collections::BTreeMap<String, TfOutput>,
     #[serde(default)]
-    pub resources: Vec<TfStateResource>,
+    pub(crate) resources: Vec<TfStateResource>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1199,7 +1199,7 @@ impl TfState {
     /// than version 4 (Terraform 0.12+; older ones hold no `resources`, so nothing would be
     /// imported) and a module path it cannot read. Deposed objects are not rows: see
     /// [`TfState::deposed_ops`].
-    pub(crate) fn parse(state_json: &str) -> anyhow::Result<Self> {
+    pub fn parse(state_json: &str) -> anyhow::Result<Self> {
         let mut state: TfState = serde_json::from_str(state_json)
             .map_err(|e| json_error("Failed to parse .tfstate JSON", &e))?;
         if state.version != Some(4) {

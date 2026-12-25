@@ -1,0 +1,4 @@
+# cargo-fuzz needs nightly (sanitizers, -Zbuild-std free). Pinned by date; only fuzz/ uses it.
+[toolchain]
+channel = "nightly-2026-12-01"
+profile = "minimal"

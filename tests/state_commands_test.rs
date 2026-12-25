@@ -866,3 +866,50 @@ both!(
     non_literal_local_path_sqlite,
     non_literal_local_path_postgres
 );
+
+/// #180: the plain-state check per caller. `sync` of plain state into a workspace whose
+/// `state` target is enforced is refused as tofu refuses it; `terraform_remote_state` reading
+/// plain state with a target of its own source (no `unencrypted` method) is refused too, and
+/// nothing is written.
+#[test]
+fn plain_state_is_refused_by_sync_and_by_a_remote_state_source_target() {
+    let db = Db::Sqlite;
+    let dir = project(ENFORCED);
+    let d = dir.path();
+    ok(oxid(&db, d, &["init"]));
+    ok(oxid(&db, d, &["apply", "-auto-approve"]));
+    std::fs::write(d.join("x.tfstate"), tfstate()).unwrap();
+    fails(
+        oxid(&db, d, &["sync", "--state-file", "x.tfstate"]),
+        "has no `unencrypted` method",
+    );
+
+    let remote = r#"
+terraform {
+  encryption {
+    key_provider "pbkdf2" "main" {
+      passphrase = "correct-horse-battery-staple"
+    }
+    method "aes_gcm" "m" {
+      keys = key_provider.pbkdf2.main
+    }
+    remote_state_data_sources {
+      remote_state_data_source "r" {
+        method = method.aes_gcm.m
+      }
+    }
+  }
+}
+data "terraform_remote_state" "r" {
+  backend = "local"
+  config = {
+    path = "other.tfstate"
+  }
+}
+"#;
+    let dir = project(remote);
+    let d = dir.path();
+    std::fs::write(d.join("other.tfstate"), tfstate()).unwrap();
+    ok(oxid(&db, d, &["init"]));
+    fails(oxid(&db, d, &["plan"]), "has no `unencrypted` method");
+}

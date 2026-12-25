@@ -1,0 +1,61 @@
+name: Fuzz
+
+# Each fuzz target (fuzz/README.md) runs for 60 seconds from its seed corpus. A crash, a hang
+# (10 s per input) or more than 2 GiB of memory fails the job and uploads the input.
+on:
+  push:
+    branches: [main, "release-*"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "30 3 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      # The nightly pinned by date in fuzz/rust-toolchain.toml; only fuzz/ is built with it.
+      - name: Install Rust (fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: rustup toolchain install && rustc -V
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-fuzz@0.13.2
+
+      # cargo-fuzz has no --locked: the fetch fails on an out-of-date fuzz/Cargo.lock instead.
+      - name: Build the targets
+        working-directory: fuzz
+        run: cargo fetch --locked && cargo fuzz build
+
+      - name: Run each target for 60 seconds
+        working-directory: fuzz
+        run: |
+          for t in $(cargo fuzz list); do
+            mkdir -p "$RUNNER_TEMP/corpus/$t"
+            echo "::group::$t"
+            cargo fuzz run "$t" "$RUNNER_TEMP/corpus/$t" "corpus/$t" -- \
+              -max_total_time=60 -rss_limit_mb=2048 -timeout=10
+            echo "::endgroup::"
+          done
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

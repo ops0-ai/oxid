@@ -1,0 +1,1 @@
+uuidv5("dns", terraform_data.u.output)

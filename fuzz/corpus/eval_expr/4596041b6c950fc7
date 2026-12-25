@@ -1,0 +1,1 @@
+trimspace("  a b\n\t")

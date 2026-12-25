@@ -80,7 +80,7 @@ pub async fn read(_settings: &Settings, _workspace: &str) -> Result<Read> {
 /// The connection's options from `conn_str`, else the `PG*` variables, and the server it names
 /// (without credentials) for messages.
 #[cfg(feature = "postgres")]
-fn connect_options(settings: &Settings) -> Result<(sqlx::postgres::PgConnectOptions, String)> {
+pub fn connect_options(settings: &Settings) -> Result<(sqlx::postgres::PgConnectOptions, String)> {
     use anyhow::Context;
     let conn_str = super::text(settings, "conn_str");
     let options = match conn_str {
@@ -90,12 +90,22 @@ fn connect_options(settings: &Settings) -> Result<(sqlx::postgres::PgConnectOpti
         // As lib/pq: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE.
         None => sqlx::postgres::PgConnectOptions::new(),
     };
-    // lib/pq, which OpenTofu's pg backend uses, defaults to `sslmode=require`.
+    // lib/pq, which OpenTofu's pg backend uses, defaults to `sslmode=require`, which checks no
+    // certificate: oxid keeps that only for a local server and verifies the others' (as its own
+    // PostgreSQL state does). An `sslmode` in `conn_str` or PGSSLMODE is used as it is.
     let chosen = conn_str.is_some_and(|c| c.contains("sslmode"))
         || std::env::var("PGSSLMODE").is_ok_and(|v| !v.is_empty());
-    let options = match chosen {
-        true => options,
-        false => options.ssl_mode(sqlx::postgres::PgSslMode::Require),
+    let host = options.get_host();
+    let local = options.get_socket().is_some()
+        || host.starts_with('/')
+        || host.eq_ignore_ascii_case("localhost")
+        || (host.trim_start_matches('[').trim_end_matches(']'))
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let options = match (chosen, local) {
+        (true, _) => options,
+        (false, true) => options.ssl_mode(sqlx::postgres::PgSslMode::Require),
+        (false, false) => options.ssl_mode(sqlx::postgres::PgSslMode::VerifyFull),
     };
     let source = format!(
         "{}:{}/{}",

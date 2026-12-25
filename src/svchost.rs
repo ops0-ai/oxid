@@ -11,6 +11,40 @@ use anyhow::{bail, Context, Result};
 /// A discovery document is small; anything larger is refused.
 const MAX_DISCOVERY: usize = 1 << 20;
 
+/// Send `req`, an idempotent GET, retrying it (3 attempts in all) on a connection error or
+/// timeout, a 429 (after its `Retry-After` seconds, at most 30) or a 5xx answer, after 1 s
+/// then 2 s plus up to a quarter more. The answer's body, size and hash checks are the
+/// caller's, so a hash or signature mismatch is never retried.
+pub async fn send_retrying(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    loop {
+        let Some(this) = (attempt < ATTEMPTS).then(|| req.try_clone()).flatten() else {
+            return req.send().await;
+        };
+        let backoff = {
+            let base = std::time::Duration::from_secs(1 << (attempt - 1));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            base + base.mul_f64(f64::from(nanos % 1000) / 4000.0)
+        };
+        let wait = match this.send().await {
+            Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => (r.headers())
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                .map_or(backoff, |s| std::time::Duration::from_secs(s.min(30))),
+            Ok(r) if r.status().is_server_error() => backoff,
+            Ok(r) => return Ok(r),
+            Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => backoff,
+            Err(e) => return Err(e),
+        };
+        tracing::debug!("request failed (attempt {attempt} of {ATTEMPTS}); retrying in {wait:?}");
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+    }
+}
+
 /// Discovery documents by `scheme://host`, fetched once per process.
 static DISCOVERED: Mutex<Option<HashMap<String, serde_json::Value>>> = Mutex::new(None);
 
@@ -32,8 +66,7 @@ pub async fn discover(
     let doc = match cached {
         Some(doc) => doc,
         None => {
-            let resp = with_token(http.get(disco.clone()), host)
-                .send()
+            let resp = send_retrying(with_token(http.get(disco.clone()), host))
                 .await
                 .map_err(|e| e.without_url())
                 .with_context(|| format!("discovering the services of {host}"))?;
@@ -235,7 +268,7 @@ pub(crate) const QUOTED_KEY_PREFIX: &str = "__oxid_quoted_";
 /// attribute name (`"hashicorp/null" = "/path"` in `dev_overrides`): such a name at the start
 /// of a line is read as an identifier, [`QUOTED_KEY_PREFIX`] and the name's bytes in hex
 /// (see [`quoted_key`]).
-pub(crate) fn parse_cli_config_hcl(text: &str) -> Result<hcl::Body> {
+pub fn parse_cli_config_hcl(text: &str) -> Result<hcl::Body> {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();

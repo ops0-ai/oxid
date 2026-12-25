@@ -603,6 +603,25 @@ impl PostgresBackend {
                  EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
         )];
         statements.extend(login.map(|login| format!("ALTER ROLE {role} {login}")));
+        // Limits of the role's own login, also for a plain SQL client: queries end at
+        // OXID_QUERY_TIMEOUT, as do idle transactions (which could hold advisory locks
+        // applies wait for), sessions are read-only, and few at once. temp_file_limit needs a
+        // superuser (or SET on it), so it is set only when this login may.
+        let timeout = std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into());
+        let quoted: String = sqlx::query_scalar("SELECT quote_literal($1::text)")
+            .bind(&timeout)
+            .fetch_one(&self.pool)
+            .await?;
+        statements.extend([
+            format!("ALTER ROLE {role} SET statement_timeout = {quoted}"),
+            format!("ALTER ROLE {role} SET idle_in_transaction_session_timeout = {quoted}"),
+            format!("ALTER ROLE {role} SET default_transaction_read_only = on"),
+            format!("ALTER ROLE {role} CONNECTION LIMIT {QUERY_ROLE_CONNECTIONS}"),
+            format!(
+                "DO $$ BEGIN EXECUTE 'ALTER ROLE {role} SET temp_file_limit = ''1GB'''; \
+                 EXCEPTION WHEN insufficient_privilege THEN NULL; END $$"
+            ),
+        ]);
         statements.extend([
             format!("GRANT {role} TO CURRENT_USER"),
             // The role reads the redacted views only, never the tables (grants from earlier
@@ -635,6 +654,11 @@ impl PostgresBackend {
         }
         statements.push(drop_old);
         statements.push(format!("GRANT USAGE ON SCHEMA {views} TO {role}"));
+        // A view's caller needs EXECUTE on the functions it calls: not PUBLIC's once
+        // setup-roles revoked that by default.
+        statements.push(format!(
+            "GRANT EXECUTE ON FUNCTION {views}.oxid_redact(jsonb, jsonb, jsonb, jsonb) TO {role}"
+        ));
         let view_names: Vec<String> = tables.iter().map(|t| format!("{views}.{t}")).collect();
         statements.push(format!(
             "GRANT SELECT ON {} TO {role}",
@@ -1003,6 +1027,14 @@ impl PostgresBackend {
         ))
         .execute(&mut *tx)
         .await?;
+        // Unqualified names resolve in oxid's schema, then the built-ins, never in a schema
+        // another login can create objects in, nor its temporary schema.
+        sqlx::query(&format!(
+            "SET LOCAL search_path = {}, pg_catalog, pg_temp",
+            super::backends::pg::quote_ident(&self.schema)
+        ))
+        .execute(&mut *tx)
+        .await?;
         if let Some(e) = enforced {
             // New objects are the owner role's.
             sqlx::query(&format!("SET LOCAL ROLE {}", e.owner_role))
@@ -1219,6 +1251,173 @@ fn read_optional_ts(row: &sqlx::postgres::PgRow, col: &str) -> Option<String> {
 
 // ─── Query guard ────────────────────────────────────────────────────────────
 
+/// Run `sql` in `tx` (read-only, its timeout set) over the redacted views of `schema`, as the
+/// query role (`role` when it is taken by SET ROLE): refused unless the views are ready and
+/// were made with this oxid's redaction. Rows are made JSON as they come, under the caps.
+async fn query_views(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+    sql: &str,
+    role: Option<&str>,
+) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
+    // Queries read the redacted views under the tables' names. A role that can still
+    // read an oxid table, in this schema or any other holding oxid's tables (set up by
+    // an earlier version), would see secrets: refused. (A `_redacted` schema holds views,
+    // so its `resource_history` is not a table.)
+    let views = query_view_schema(schema)?;
+    let ready: bool = sqlx::query_scalar(
+        "SELECT to_regnamespace($1) IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relname::text = ANY($2)
+                  AND EXISTS (SELECT 1 FROM pg_class h WHERE h.relnamespace = n.oid
+                      AND h.relname = 'resource_history' AND h.relkind = 'r')
+                  AND has_any_column_privilege(c.oid, 'SELECT'))
+            AND set_config('search_path', $1, true) IS NOT NULL",
+    )
+    .bind(&views)
+    // Wrapped data keys and the private tables too: never readable by a query.
+    .bind(
+        (oxid_tables().into_iter())
+            .chain(["encryption_keys".to_string()])
+            .chain(
+                postgres_schema::PRIVATE_TABLES
+                    .iter()
+                    .map(|t| t.to_string()),
+            )
+            .collect::<Vec<_>>(),
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .context("Failed to check the query role's access")?;
+    if !ready {
+        anyhow::bail!(
+            "oxid query reads state through redacted views that the query role{} \
+             cannot use yet (or it can still read the tables themselves); re-run \
+             `oxid state setup-query-role` as the oxid database user",
+            role.map_or(String::new(), |r| format!(" {r}"))
+        );
+    }
+    // The redaction the views were made with (`redact_function_sql`).
+    let comments: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT obj_description(p.oid, 'pg_proc') FROM pg_proc p
+         WHERE p.pronamespace = to_regnamespace($1) AND p.proname = 'oxid_redact'",
+    )
+    .bind(&views)
+    .fetch_all(&mut **tx)
+    .await
+    .context("Failed to check the query views' redaction")?;
+    let made = (comments.iter().flatten())
+        .filter_map(|c| c.strip_prefix(REDACT_COMMENT)?.parse::<u32>().ok())
+        .max();
+    match made {
+        Some(v) if v > REDACT_VERSION => anyhow::bail!(
+            "the query views were made by a newer oxid (redaction version {v}): \
+             upgrade oxid to query this state"
+        ),
+        Some(v) if v == REDACT_VERSION => {}
+        _ => anyhow::bail!(
+            "the query views were made by an earlier oxid, whose redaction shows values \
+             copied from sensitive ones: run `oxid state setup-query-role` again as the \
+             oxid database user (the query role keeps its login and password)"
+        ),
+    }
+    let failed = || {
+        match role {
+        Some(role) => format!(
+            "query failed (run as role {role}; if permission was denied on an oxid table, re-run `oxid state setup-query-role`)"
+        ),
+        None => "query failed".to_string(),
+    }
+    };
+    // Row by row, each made JSON as it comes, so a huge result fails at its cap
+    // instead of being held whole first.
+    let mut columns: Option<Vec<String>> = None;
+    let mut result = Vec::new();
+    let mut budget = super::query::ResultBudget::default();
+    {
+        use futures::TryStreamExt;
+        let mut stream = sqlx::query(sql).fetch(&mut **tx);
+        while let Some(row) = stream.try_next().await.with_context(failed)? {
+            let keys = columns.get_or_insert_with(|| {
+                super::query::unique_column_names(
+                    row.columns().iter().map(|c| c.name().to_string()).collect(),
+                )
+            });
+            let mut map = serde_json::Map::new();
+            for (col, key) in row.columns().iter().zip(keys.iter()) {
+                let name = col.name();
+                let value = pg_value_to_json(&row, col.ordinal()).with_context(|| {
+                    format!(
+                        "column \"{name}\" ({}): cannot be shown; cast it, e.g. `{name}::text`",
+                        col.type_info()
+                    )
+                })?;
+                map.insert(key.clone(), value);
+            }
+            let row = serde_json::Value::Object(map);
+            budget.add(&row)?;
+            result.push(row);
+        }
+    }
+    Ok((columns.unwrap_or_default(), result))
+}
+
+/// `oxid query` with only `OXID_QUERY_DATABASE_URL` set (no `OXID_DATABASE_URL`): connected
+/// as the query role's own login alone, over the redacted views of `schema`. A login that can
+/// act as the owner of oxid's tables is refused, as it could read them whole.
+pub async fn query_alone(
+    url: &str,
+    schema: &str,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
+    check_query_functions(sql)?;
+    let (options, warning) = connect_options(&with_search_path(url, schema), false)?;
+    if let Some(warning) = warning {
+        eprintln!("{}", warning.red().bold());
+    }
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to connect with OXID_QUERY_DATABASE_URL ({})",
+                redact_url(url)
+            )
+        })?;
+    let out = async {
+        let mut tx = sqlx::Connection::begin(&mut conn).await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let timeout = std::env::var(QUERY_TIMEOUT_ENV).unwrap_or_else(|_| "30s".into());
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(&timeout)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("invalid {QUERY_TIMEOUT_ENV}={timeout:?}"))?;
+        let owner: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bool_or(pg_has_role(current_user, c.relowner, 'USAGE')), false)
+             FROM pg_class c WHERE c.relnamespace = to_regnamespace($1)
+               AND c.relname = 'resources'",
+        )
+        .bind(schema)
+        .fetch_one(&mut *tx)
+        .await?;
+        if owner {
+            anyhow::bail!(
+                "OXID_QUERY_DATABASE_URL logs in as a user that owns oxid's tables in {schema}: \
+                 it must log in as the query role (see `oxid state setup-query-role`)"
+            );
+        }
+        let rows = query_views(&mut tx, schema, sql, None).await?;
+        tx.rollback().await?;
+        Ok(rows)
+    }
+    .await;
+    let _ = sqlx::Connection::close(conn).await;
+    out
+}
+
 /// Server functions `oxid query` refuses by name. A backstop only, since names can be hidden:
 /// the reader role (`oxid state setup-query-role`) is what actually limits a query. It is
 /// applied with the role too, because `set_config('role', ...)` could switch back.
@@ -1246,7 +1445,10 @@ fn check_query_functions(sql: &str) -> Result<()> {
 
 /// `oxid query`'s statement timeout on PostgreSQL, as PostgreSQL reads it (`30s`, `2min`,
 /// `5000` ms); 30s by default.
-pub const QUERY_TIMEOUT_ENV: &str = "OXID_QUERY_TIMEOUT";
+pub const QUERY_TIMEOUT_ENV: &str = super::query::QUERY_TIMEOUT_ENV;
+
+/// How many sessions the query role's login may hold at once (`setup-query-role`).
+const QUERY_ROLE_CONNECTIONS: u32 = 10;
 
 /// The most connections one process opens to PostgreSQL (1 to 100, default 10).
 pub const POOL_MAX_ENV: &str = "OXID_PG_POOL_MAX";
@@ -2889,67 +3091,13 @@ impl StateBackend for PostgresBackend {
                         )
                     })?;
             }
-            // Queries read the redacted views under the tables' names. A role that can still
-            // read an oxid table, in this schema or any other holding oxid's tables (set up by
-            // an earlier version), would see secrets: refused. (A `_redacted` schema holds views,
-            // so its `resource_history` is not a table.)
-            let views = query_view_schema(&self.schema)?;
-            let ready: bool = sqlx::query_scalar(
-                "SELECT to_regnamespace($1) IS NOT NULL
-                    AND NOT EXISTS (SELECT 1 FROM pg_class c
-                        JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE c.relname::text = ANY($2)
-                          AND EXISTS (SELECT 1 FROM pg_class h WHERE h.relnamespace = n.oid
-                              AND h.relname = 'resource_history' AND h.relkind = 'r')
-                          AND has_any_column_privilege(c.oid, 'SELECT'))
-                    AND set_config('search_path', $1, true) IS NOT NULL",
+            let (columns, result) = query_views(
+                &mut tx,
+                &self.schema,
+                sql,
+                role_exists.then_some(self.query_role.as_str()),
             )
-            .bind(&views)
-            .bind(oxid_tables())
-            .fetch_one(&mut *tx)
-            .await
-            .context("Failed to check the query role's access")?;
-            if !ready {
-                anyhow::bail!(
-                    "oxid query reads state through redacted views that the query role {} \
-                     cannot use yet (or it can still read the tables themselves); re-run \
-                     `oxid state setup-query-role` as the oxid database user",
-                    self.query_role
-                );
-            }
-            // The redaction the views were made with (`redact_function_sql`).
-            let comments: Vec<Option<String>> = sqlx::query_scalar(
-                "SELECT obj_description(p.oid, 'pg_proc') FROM pg_proc p
-                 WHERE p.pronamespace = to_regnamespace($1) AND p.proname = 'oxid_redact'",
-            )
-            .bind(&views)
-            .fetch_all(&mut *tx)
-            .await
-            .context("Failed to check the query views' redaction")?;
-            let made = (comments.iter().flatten())
-                .filter_map(|c| c.strip_prefix(REDACT_COMMENT)?.parse::<u32>().ok())
-                .max();
-            match made {
-                Some(v) if v > REDACT_VERSION => anyhow::bail!(
-                    "the query views were made by a newer oxid (redaction version {v}): \
-                     upgrade oxid to query this state"
-                ),
-                Some(v) if v == REDACT_VERSION => {}
-                _ => anyhow::bail!(
-                    "the query views were made by an earlier oxid, whose redaction shows values \
-                     copied from sensitive ones: run `oxid state setup-query-role` again as the \
-                     oxid database user (the query role keeps its login and password)"
-                ),
-            }
-            let rows = sqlx::query(sql).fetch_all(&mut *tx).await.with_context(|| {
-                match role_exists {
-                    true => format!(
-                        "query failed (run as role {}; if permission was denied on an oxid table, re-run `oxid state setup-query-role`)",
-                        self.query_role
-                    ),
-                    false => "query failed".to_string(),
-                }
-            })?;
+            .await?;
             if role_exists {
                 let still: String = sqlx::query_scalar("SELECT current_user::text")
                     .fetch_one(&mut *tx)
@@ -2963,31 +3111,10 @@ impl StateBackend for PostgresBackend {
                 }
             }
             tx.rollback().await?;
-            rows
+            (columns, result)
         };
         let _ = sqlx::Connection::close(conn).await;
-
-        let columns = super::query::unique_column_names(match rows.first() {
-            Some(row) => row.columns().iter().map(|c| c.name().to_string()).collect(),
-            None => Vec::new(),
-        });
-        let mut result = Vec::new();
-        for row in &rows {
-            let mut map = serde_json::Map::new();
-            for (col, key) in row.columns().iter().zip(&columns) {
-                let name = col.name();
-                let value = pg_value_to_json(row, col.ordinal()).with_context(|| {
-                    format!(
-                        "column \"{name}\" ({}): cannot be shown; cast it, e.g. `{name}::text`",
-                        col.type_info()
-                    )
-                })?;
-                map.insert(key.clone(), value);
-            }
-            result.push(serde_json::Value::Object(map));
-        }
-
-        Ok((columns, result))
+        Ok(rows)
     }
 
     async fn query_schema(&self) -> Result<Vec<(String, Vec<String>)>> {

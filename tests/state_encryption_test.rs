@@ -710,6 +710,18 @@ fn full_mode(db: &Db) {
     ]);
     assert!(out.contains("refused in full mode"), "{out}");
     p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    // #168: so is a plain pending operation in mode full.
+    p.exec(
+        "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, planned_json, \
+         created_at) SELECT 'po-plain', id, NULL, 'terraform_data.db', 'update', \
+         '{\"input\":\"x\"}', '2026-01-01T00:00:00Z' FROM workspaces WHERE name = 'default'",
+    );
+    let out = p.fails(&["plan"]);
+    assert!(
+        out.contains("pending operation at terraform_data.db is stored in plain"),
+        "{out}"
+    );
+    p.exec("DELETE FROM pending_ops WHERE id = 'po-plain'");
     // A plain value written over a ciphertext by hand (a downgrade) is refused.
     let row = p.query("SELECT attributes_json FROM resources WHERE address = 'terraform_data.db'");
     let mut row = json(row[0].as_deref().unwrap());

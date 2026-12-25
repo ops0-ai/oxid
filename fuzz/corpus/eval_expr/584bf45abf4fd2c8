@@ -1,0 +1,1 @@
+yamldecode("{1: a, true: b, null: c}")

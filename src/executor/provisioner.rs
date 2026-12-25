@@ -449,7 +449,6 @@ async fn file(config: &Json, conn: &ssh::Conn) -> Result<()> {
 /// changes: no collector headers) plus its `environment`, streaming its output line by line.
 /// The child has its own process group, killed when the run is interrupted.
 pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) -> Result<()> {
-    use tokio::io::AsyncBufReadExt;
     let argv: Vec<String> = (cfg.interpreter.iter().cloned())
         .chain([cfg.command.clone()])
         .collect();
@@ -509,8 +508,9 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
         _watchdog: watchdog,
     };
 
-    // Both streams, line by line as they come.
-    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Both streams, line by line as they come (a long line in 64 KiB pieces); bounded, so a
+    // command writing faster than it is shown waits.
+    let (tx, mut lines) = tokio::sync::mpsc::channel::<String>(64);
     let readers: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [
         child.stdout.take().map(|s| Box::new(s) as _),
         child.stderr.take().map(|s| Box::new(s) as _),
@@ -520,8 +520,17 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(pipe);
             let mut buf = Vec::new();
-            while reader.read_until(b'\n', &mut buf).await.unwrap_or(0) > 0 {
-                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            while (crate::provider::transport::read_line_capped(&mut reader, &mut buf).await)
+                .unwrap_or(0)
+                > 0
+            {
+                if tx
+                    .send(String::from_utf8_lossy(&buf).into_owned())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 buf.clear();
             }
         });
@@ -537,7 +546,7 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
             line = lines.recv(), if open => match line {
                 Some(line) => {
                     show(address, LOCAL_EXEC, suppress, &line);
-                    output.push_str(&line);
+                    keep_tail(&mut output, &line);
                 }
                 None => open = false,
             },
@@ -578,4 +587,20 @@ pub async fn run_local_exec(address: &str, cfg: &LocalExec, suppress: Suppress) 
         "{address}: local-exec provisioner error: {}",
         super::eval::mask_run_secrets(&detail)
     )
+}
+
+/// The most of a command's output kept for its error message: the last 64 KiB.
+const OUTPUT_TAIL: usize = 64 << 10;
+
+/// Append `line` to `output`, keeping only about the last [`OUTPUT_TAIL`] bytes (trimmed in
+/// one go once it holds twice that, at a character boundary).
+pub fn keep_tail(output: &mut String, line: &str) {
+    output.push_str(line);
+    if output.len() > 2 * OUTPUT_TAIL {
+        let mut cut = output.len() - OUTPUT_TAIL;
+        while !output.is_char_boundary(cut) {
+            cut += 1;
+        }
+        output.drain(..cut);
+    }
 }

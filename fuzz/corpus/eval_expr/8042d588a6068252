@@ -1,0 +1,1 @@
+tomap({a = terraform_data.u.output, b = "x"})

@@ -1,0 +1,1 @@
+can(startswith(null, "a"))

@@ -857,7 +857,8 @@ async fn trickle(mut sock: tokio::net::TcpStream) {
     }
 }
 
-/// `download_provider` of an archive at `url` fails, in bounded time, with an error naming it.
+/// `download_provider` of an archive at `url` fails, in bounded time (a request that times out
+/// is tried 3 times, #94), with an error naming it.
 async fn download_gives_up(url: String, why: &str) {
     use oxid::provider::registry::{detect_platform, ProviderSource, RegistryClient};
     let (os, arch) = detect_platform();
@@ -880,17 +881,17 @@ async fn download_gives_up(url: String, why: &str) {
         .with_lock_file(dir.path().join(".terraform.lock.hcl"));
     let started = std::time::Instant::now();
     let got = tokio::time::timeout(
-        scaled(180),
+        scaled(3 * 180),
         client.download_provider(&source, &dir.path().join("null")),
     )
     .await
-    .expect("the download hung past 180 s (scaled)");
+    .expect("the download hung past 3 x 180 s (scaled)");
     let e = format!("{:#}", got.unwrap_err());
     assert!(
         e.contains("provider archive") && e.contains("127.0.0.1") && e.contains(why),
         "{e}"
     );
-    assert!(started.elapsed() < scaled(130), "{e}");
+    assert!(started.elapsed() < scaled(3 * 130), "{e}");
 }
 
 /// A server that accepts and never answers fails the download once the read timeout passes.
@@ -973,7 +974,8 @@ async fn download_redirected_to_a_stalling_server_gives_up() {
     );
 }
 
-/// The registry API (versions list) of a silent or trickling server fails too.
+/// The registry API (versions list) of a silent or trickling server fails too (a request that
+/// times out is tried 3 times, #94).
 #[tokio::test]
 async fn registry_query_to_a_stalling_server_gives_up() {
     use oxid::provider::registry::RegistryClient;
@@ -981,14 +983,14 @@ async fn registry_query_to_a_stalling_server_gives_up() {
     let gives_up = |base: String, why: &'static str| async move {
         let started = std::time::Instant::now();
         let got = tokio::time::timeout(
-            scaled(180),
+            scaled(3 * 180),
             RegistryClient::with_base_url(&base).list_versions("acme", "null"),
         )
         .await
-        .expect("the registry query hung past 180 s (scaled)");
+        .expect("the registry query hung past 3 x 180 s (scaled)");
         let e = format!("{:#}", got.unwrap_err());
         assert!(e.contains(why), "{e}");
-        assert!(started.elapsed() < scaled(130), "{e}");
+        assert!(started.elapsed() < scaled(3 * 130), "{e}");
     };
     tokio::join!(
         gives_up(stalling_server(silent).await, "timed out"),

@@ -110,10 +110,25 @@ pub(crate) async fn enforcement(
         ),
         false => e.into(),
     })?;
-    Ok(row.map(|(owner_role, writers_role)| Enforcement {
-        owner_role,
-        writers_role,
-    }))
+    // Interpolated into SQL as they are: only names `setup-roles` makes (lowercase
+    // `oxid_owner_...` and `oxid_writers_...`), never what a writer of the row chose.
+    let ours = |name: &str, kind: &str| {
+        is_identifier(name)
+            && name.len() <= 63
+            && name.starts_with(&format!("oxid_{kind}_"))
+            && !name.bytes().any(|b| b.is_ascii_uppercase())
+    };
+    match row {
+        Some((owner, writers)) if !ours(&owner, "owner") || !ours(&writers, "writers") => bail!(
+            "The enforcement row of schema {schema} names roles oxid does not make (owner and \
+             writers roles are oxid_owner_... and oxid_writers_...): refusing to use them. \
+             Check who changed {schema}.enforcement."
+        ),
+        row => Ok(row.map(|(owner_role, writers_role)| Enforcement {
+            owner_role,
+            writers_role,
+        })),
+    }
 }
 
 fn is_denied(e: &sqlx::Error) -> bool {

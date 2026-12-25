@@ -40,7 +40,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_DEPTH: usize = 64;
 /// Module calls one install visits, against calls that fan out (each module calling several).
-const MAX_CALLS: usize = 10_000;
+pub(crate) const MAX_CALLS: usize = 10_000;
 /// As OpenTofu's `XTerraformGetLimit`.
 const MAX_TERRAFORM_GET: usize = 10;
 const RUN_INIT: &str = "not installed (or changed since oxid init); run oxid init";
@@ -510,12 +510,14 @@ impl Installer {
             Some(v) => println!("Downloading {source_str} {v} for {key}..."),
             None => println!("Downloading {} for {key}...", redact(&source_str)),
         }
+        crate::provider::cache::sweep_stale_staging(Path::new(MODULES_DIR));
         let tmp = tempfile::Builder::new()
             .prefix(".oxid-tmp-")
             .tempdir_in(MODULES_DIR)
             .with_context(|| format!("creating a directory in {MODULES_DIR}"))?;
         let package_dir = tmp.path().join("package");
-        let fetched = self.fetch(package, pin, &package_dir).await?;
+        // A registry's answer names the host: no `default` netrc login for it.
+        let fetched = (self.fetch(package, pin, &package_dir, version.is_none())).await?;
         let dir = package_dir.clone();
         let h1 = tokio::task::spawn_blocking(move || tree_h1(&dir)).await??;
         if let Some(p) = pin {
@@ -579,11 +581,14 @@ impl Installer {
         mut package: ModuleSource,
         pin: Option<&Pin>,
         dest: &Path,
+        configured: bool,
     ) -> Result<Fetched> {
         let subdir = package.subdir().to_string();
         let raw = dest.with_file_name("fetched");
         let mut root = String::new();
         for hop in 0..=MAX_TERRAFORM_GET {
+            // netrc's `default` login only for the host the configuration names.
+            let netrc_default = configured && hop == 0;
             if hop > 0 {
                 root = join_subdirs(package.subdir(), &root);
             }
@@ -594,11 +599,11 @@ impl Installer {
                     (package.to_string(), Some(commit), None)
                 }
                 ModuleSource::Http(h) if h.archive.is_some() => {
-                    let sha256 = self.fetch_archive(h, pin, &raw).await?;
+                    let sha256 = self.fetch_archive(h, pin, &raw, netrc_default).await?;
                     (package.to_string(), None, Some(sha256))
                 }
                 ModuleSource::Http(h) => {
-                    let next = self.terraform_get(h).await?;
+                    let next = self.terraform_get(h, netrc_default).await?;
                     package = match parse_source(&next)
                         .with_context(|| format!("X-Terraform-Get of {}", redact(&h.url)))?
                     {
@@ -647,10 +652,11 @@ impl Installer {
         h: &HttpSource,
         pin: Option<&Pin>,
         dest: &Path,
+        netrc_default: bool,
     ) -> Result<String> {
         let url = reqwest::Url::parse(&h.url)?;
         let resp = self
-            .send(self.http.get(url.clone()), &url, false)
+            .send(self.http.get(url.clone()), &url, false, netrc_default)
             .await
             .with_context(|| format!("downloading {}", redact(&h.url)))?;
         let bytes = read_capped(resp, MAX_DOWNLOAD)
@@ -681,11 +687,11 @@ impl Installer {
     }
 
     /// go-getter's HTTP getter: ask `url?terraform-get=1` for the real source.
-    async fn terraform_get(&self, h: &HttpSource) -> Result<String> {
+    async fn terraform_get(&self, h: &HttpSource, netrc_default: bool) -> Result<String> {
         let mut url = reqwest::Url::parse(&h.url)?;
         url.query_pairs_mut().append_pair("terraform-get", "1");
         let resp = self
-            .send(self.http.get(url.clone()), &url, false)
+            .send(self.http.get(url.clone()), &url, false, netrc_default)
             .await
             .with_context(|| format!("requesting {}", redact(&h.url)))?;
         let location = resp
@@ -715,7 +721,12 @@ impl Installer {
         let path = format!("{}/{}/{}/", r.namespace, r.name, r.system);
         let versions_url = base.join(&format!("{path}versions"))?;
         let resp = self
-            .send(self.http.get(versions_url.clone()), &versions_url, true)
+            .send(
+                self.http.get(versions_url.clone()),
+                &versions_url,
+                true,
+                false,
+            )
             .await
             .with_context(|| format!("listing the versions of {path} on {}", r.host))?;
         #[derive(Deserialize)]
@@ -746,7 +757,7 @@ impl Installer {
             .with_context(|| format!("selecting a version of {}", r.host.clone() + "/" + &path))?;
         let download = base.join(&format!("{path}{version}/download"))?;
         let resp = self
-            .send(self.http.get(download.clone()), &download, true)
+            .send(self.http.get(download.clone()), &download, true, false)
             .await
             .with_context(|| format!("finding the download of {path}{version}"))?;
         let header = resp
@@ -792,12 +803,14 @@ impl Installer {
     }
 
     /// Send a request with the credentials for its host: a registry API call (`registry`)
-    /// carries the host's token, a download its ~/.netrc login. Fails on a non-2xx status.
+    /// carries the host's token, a download its ~/.netrc login (the `default` one only with
+    /// `netrc_default`). Fails on a non-2xx status.
     async fn send(
         &self,
         req: reqwest::RequestBuilder,
         url: &reqwest::Url,
         registry: bool,
+        netrc_default: bool,
     ) -> Result<reqwest::Response> {
         let secure = url.scheme() == "https" || self.allow_local;
         let host = crate::svchost::host_port(url);
@@ -806,15 +819,14 @@ impl Installer {
                 Some(token) => req.bearer_auth(token),
                 None => req,
             },
-            (false, true) => match netrc_login(&host) {
+            (false, true) => match netrc_login(&host, netrc_default) {
                 Some((login, password)) => req.basic_auth(login, Some(password)),
                 None => req,
             },
             _ => req,
         };
         // Without the URL: it may hold a pre-signed query.
-        let resp = req
-            .send()
+        let resp = crate::svchost::send_retrying(req)
             .await
             .map_err(|e| e.without_url())
             .with_context(|| format!("requesting {}", redact(url.as_str())))?;
@@ -859,18 +871,19 @@ async fn read_capped(mut resp: reqwest::Response, cap: u64) -> Result<Vec<u8>> {
 // ─── Credentials ─────────────────────────────────────────────────────────────
 
 /// The `login` and `password` of `~/.netrc` (`~/_netrc` on Windows, as go-getter reads; or
-/// `$NETRC`) for `host` (with its port, as go-getter matches), else of its `default` entry.
-fn netrc_login(host: &str) -> Option<(String, String)> {
+/// `$NETRC`) for `host` (with its port, as go-getter matches), else of its `default` entry
+/// when `default` allows it.
+fn netrc_login(host: &str, default: bool) -> Option<(String, String)> {
     let name = if cfg!(windows) { "_netrc" } else { ".netrc" };
     let path = std::env::var_os("NETRC")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| crate::svchost::home().map(|h| h.join(name)))?;
-    parse_netrc(&std::fs::read_to_string(path).ok()?, host)
+    parse_netrc(&std::fs::read_to_string(path).ok()?, host, default)
 }
 
-/// The login for `host` in netrc text.
-pub fn parse_netrc(text: &str, host: &str) -> Option<(String, String)> {
+/// The login for `host` in netrc text, else the `default` one when `default` allows it.
+pub fn parse_netrc(text: &str, host: &str, default: bool) -> Option<(String, String)> {
     #[derive(PartialEq)]
     enum Machine {
         Host,
@@ -912,7 +925,7 @@ pub fn parse_netrc(text: &str, host: &str) -> Option<(String, String)> {
                 _ => None,
             })
     };
-    login(Machine::Host).or_else(|| login(Machine::Default))
+    login(Machine::Host).or_else(|| default.then(|| login(Machine::Default)).flatten())
 }
 
 // ─── git ─────────────────────────────────────────────────────────────────────
@@ -932,6 +945,18 @@ async fn git_fetch(
         }
     }
     std::fs::create_dir(dest).with_context(|| format!("creating {}", dest.display()))?;
+    static VERSION_CHECKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !VERSION_CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let version = git(dest, &["--version"], allow_local).await?;
+        if git_is_old(&version) {
+            eprintln!(
+                "warning: {} is older than 2.45.1, which fixes clone and submodule flaws a \
+                 module repository can exploit; upgrade git",
+                version.trim()
+            );
+        }
+    }
     git(dest, &["init", "-q"], allow_local).await?;
     // As a clone: relative submodule URLs resolve against origin.
     git(dest, &["remote", "add", "origin", &g.url], allow_local).await?;
@@ -1011,6 +1036,20 @@ async fn git_fetch(
     Ok(commit)
 }
 
+/// `git version X.Y.Z...` older than 2.45.1 (CVE-2024-32002 and its kin); unknown text is not.
+fn git_is_old(version: &str) -> bool {
+    let Some(v) = version.trim().strip_prefix("git version ") else {
+        return false;
+    };
+    let mut parts = (v.split(|c: char| !c.is_ascii_digit())).map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten(), parts.next()) {
+        (Some(major), Some(minor), patch) => {
+            (major, minor, patch.flatten().unwrap_or(0)) < (2, 45, 1)
+        }
+        _ => false,
+    }
+}
+
 fn is_hex_id(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -1033,6 +1072,8 @@ async fn git(dir: &Path, args: &[&str], allow_file: bool) -> Result<String> {
         "protocol.git.allow=never",
         "protocol.http.allow=never",
         "core.hooksPath=/dev/null",
+        // The repository's or user's fsmonitor command would run on index reads.
+        "core.fsmonitor=false",
         // git-lfs would download from any URL a repository names, outside these rules.
         "filter.lfs.process=",
         "filter.lfs.smudge=",
@@ -1055,6 +1096,7 @@ async fn git(dir: &Path, args: &[&str], allow_file: bool) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
@@ -1176,7 +1218,32 @@ fn entry_path(name: &str) -> Result<Option<String>> {
     if parts.iter().any(|p| *p == ".." || p.ends_with(':')) {
         bail!("archive entry {name:?} leads outside the package");
     }
+    // Names Windows reads otherwise: a stream (`a:b`), a trailing dot or space it drops, a
+    // device (`NUL.tf`, `COM1`). Refused everywhere, so a package installs the same on each.
+    if name.contains(':')
+        || parts
+            .iter()
+            .any(|p| p.ends_with(['.', ' ']) || is_device(p))
+    {
+        bail!("archive entry {name:?} is not a portable file name");
+    }
     Ok((!parts.is_empty()).then(|| parts.join("/")))
+}
+
+/// A Windows device name, with any extension (`NUL`, `con.tf`, `COM1.txt`, `LPT9`).
+fn is_device(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit())
 }
 
 enum Entry {
@@ -1403,18 +1470,58 @@ mod tests {
                     machine b.example:8443 login u2 password p2\n\
                     default login d password dp\n";
         assert_eq!(
-            parse_netrc(text, "a.example"),
+            parse_netrc(text, "a.example", true),
             Some(("u1".into(), "p1".into()))
         );
         assert_eq!(
-            parse_netrc(text, "b.example:8443"),
+            parse_netrc(text, "b.example:8443", true),
             Some(("u2".into(), "p2".into()))
         );
         assert_eq!(
-            parse_netrc(text, "c.example"),
+            parse_netrc(text, "c.example", true),
             Some(("d".into(), "dp".into()))
         );
-        assert_eq!(parse_netrc("machine x login a password b", "y"), None);
+        assert_eq!(parse_netrc(text, "c.example", false), None);
+        assert_eq!(parse_netrc("machine x login a password b", "y", true), None);
+    }
+
+    #[test]
+    fn test_entry_path_refuses_windows_special_names() {
+        for bad in [
+            "a:b.tf",
+            "dir/x.tf:stream",
+            "main.tf.",
+            "main.tf ",
+            "dir./x.tf",
+            "NUL.tf",
+            "sub/com1",
+            "Lpt9.txt",
+            "con",
+            "AUX",
+        ] {
+            assert!(entry_path(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "main.tf",
+            "sub/a.tf",
+            ".hidden",
+            "console.tf",
+            "com10.tf",
+            "nullable.tf",
+        ] {
+            assert_eq!(entry_path(good).unwrap().as_deref(), Some(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn test_git_is_old() {
+        assert!(git_is_old("git version 2.39.5 (Apple Git-154)"));
+        assert!(git_is_old("git version 2.45.0"));
+        assert!(git_is_old("git version 1.8.3.1"));
+        assert!(!git_is_old("git version 2.45.1"));
+        assert!(!git_is_old("git version 2.50.1 (Apple Git-155)"));
+        assert!(!git_is_old("git version 2.47.0.windows.2"));
+        assert!(!git_is_old("something else"));
     }
 
     #[test]

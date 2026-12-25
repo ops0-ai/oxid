@@ -60,6 +60,12 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
     if let Some(user) = user {
         let password =
             (text(settings, "password").map(str::to_string)).or(url.password().map(decode));
+        if url.scheme() == "http" && password.is_some() && !is_loopback(&url) {
+            eprintln!(
+                "warning: backend \"http\": the password is sent in plain text over http:// \
+                 to {source}; use an https:// address"
+            );
+        }
         req = req.basic_auth(user, password);
     }
     let resp = req
@@ -91,4 +97,13 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
         source,
         notes: Vec::new(),
     })
+}
+
+/// `url`'s host is this machine (`localhost`, `127.0.0.0/8`, `::1`).
+fn is_loopback(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost")
+        || (host.trim_start_matches('[').trim_end_matches(']'))
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }

@@ -1,0 +1,1 @@
+cidrcontains(terraform_data.u.output, "10.0.0.1")

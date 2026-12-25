@@ -1,0 +1,1 @@
+parseint("10", terraform_data.u.output)

@@ -1,0 +1,1 @@
+can(lookup({a=null}, "a"))

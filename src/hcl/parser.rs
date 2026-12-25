@@ -2341,12 +2341,23 @@ fn number_to_value(n: &hcl::Number) -> Result<Value> {
     }
 }
 
+/// The most steps (`.a`, `[0]`, `[*]`) one traversal may have.
+pub const MAX_TRAVERSAL_STEPS: usize = 1024;
+
 /// Convert a traversal. Traversals rooted at a variable (`aws_vpc.main.id`,
 /// `var.list[count.index]`, `aws_instance.web[*].id`) become `Reference` parts, with
 /// index operators rendered as `[<hcl expr>]` and splats as `[*]`. Traversals rooted at
 /// any other expression become nested `Index` / `GetAttr` expressions.
 fn traversal_to_expression(traversal: &hcl::expr::Traversal) -> Result<Expression> {
     use hcl::expr::TraversalOperator as Op;
+    // Each step's references list every shorter traversal (as OpenTofu's plan JSON does):
+    // quadratic in the steps, so a long chain is refused here, as no configuration needs one.
+    if traversal.operators.len() > MAX_TRAVERSAL_STEPS {
+        bail!(
+            "a traversal of more than {MAX_TRAVERSAL_STEPS} attribute or index steps is not \
+             supported"
+        );
+    }
     let mut rest = traversal.operators.as_slice();
     let current = match &traversal.expr {
         hcl::Expression::Variable(var) => {

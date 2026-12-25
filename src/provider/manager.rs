@@ -304,6 +304,9 @@ impl ProviderManager {
             return Ok(v.clone());
         }
         if let Some(dir) = self.dev_override(source)? {
+            crate::agent::mode::refuse_in_agent_mode(&format!(
+                "A provider dev_overrides entry in the CLI configuration ({source})"
+            ))?;
             let (_, provider_type) = RegistryClient::parse_source(source)?;
             let dev = VerifiedProvider {
                 binary: super::install::dev_override_binary(&dir, &provider_type)?,
@@ -589,6 +592,13 @@ impl ProviderManager {
                 match chosen {
                     None => return Err(not_available()),
                     Some(Pick::Local(package)) => {
+                        // Locked by nothing but its own files: a human decides to trust it.
+                        if !cache.is_locked(&address)? {
+                            crate::agent::mode::refuse_in_agent_mode(&format!(
+                                "Installing {address}, which the lock file does not name, from \
+                                 a local directory"
+                            ))?;
+                        }
                         info!(
                             event = "provider.install.local",
                             provider = %key,
@@ -666,6 +676,9 @@ impl ProviderManager {
                 }
             }
         };
+        let verified = tokio::task::spawn_blocking(move || super::cache::private_exec(verified))
+            .await
+            .context("provider cache check panicked")??;
         lock(&self.verified).insert(memo_key, verified.clone());
         Ok(verified)
     }

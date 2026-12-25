@@ -42,24 +42,93 @@ pub fn unique_column_names(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// `oxid query`'s time limit (`30s`, `2min`, `5000` ms, `0` for none, as PostgreSQL reads its
+/// `statement_timeout`); 30s by default.
+pub const QUERY_TIMEOUT_ENV: &str = "OXID_QUERY_TIMEOUT";
+
+/// [`QUERY_TIMEOUT_ENV`] as a duration (`Duration::MAX` for `0`), for SQLite.
+pub fn query_timeout() -> Result<std::time::Duration> {
+    let Ok(v) = std::env::var(QUERY_TIMEOUT_ENV) else {
+        return Ok(std::time::Duration::from_secs(30));
+    };
+    let v = v.trim();
+    let parsed = match v.parse::<u64>() {
+        Ok(ms) => Ok(std::time::Duration::from_millis(ms)),
+        Err(_) => super::lock::parse_duration(&v.replace("min", "m")),
+    };
+    match parsed {
+        Ok(d) if d.is_zero() => Ok(std::time::Duration::MAX),
+        Ok(d) => Ok(d),
+        Err(_) => bail!("invalid {QUERY_TIMEOUT_ENV}={v:?} (examples: 30s, 2min, 5000)"),
+    }
+}
+
+/// The most rows, and bytes of values, one query returns: past them it fails, naming LIMIT.
+const MAX_QUERY_ROWS: usize = 1_000_000;
+const MAX_QUERY_BYTES: usize = 512 << 20;
+
+/// What a query's rows hold so far, against [`MAX_QUERY_ROWS`] and [`MAX_QUERY_BYTES`].
+#[derive(Default)]
+pub struct ResultBudget {
+    rows: usize,
+    bytes: usize,
+}
+
+impl ResultBudget {
+    pub fn add(&mut self, row: &serde_json::Value) -> Result<()> {
+        fn size(v: &serde_json::Value) -> usize {
+            match v {
+                serde_json::Value::String(s) => s.len() + 2,
+                serde_json::Value::Array(a) => a.iter().map(size).sum::<usize>() + 2,
+                serde_json::Value::Object(o) => {
+                    o.iter().map(|(k, v)| k.len() + 3 + size(v)).sum::<usize>() + 2
+                }
+                _ => 8,
+            }
+        }
+        self.rows += 1;
+        self.bytes += size(row);
+        if self.rows > MAX_QUERY_ROWS || self.bytes > MAX_QUERY_BYTES {
+            bail!(
+                "the query returns more than {MAX_QUERY_ROWS} rows or {} MiB: narrow it or add \
+                 a LIMIT",
+                MAX_QUERY_BYTES >> 20
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Execute a user query and format the results.
 pub async fn execute_query(
     backend: &dyn StateBackend,
     sql: &str,
     format: QueryFormat,
 ) -> Result<String> {
-    // Basic safety: only SELECT queries (`WITH ... SELECT` too). The backends enforce
-    // read-only execution, so a data-modifying CTE still fails there.
-    let trimmed = sql.trim().to_uppercase();
-    if !trimmed.starts_with("SELECT") && !trimmed.starts_with("WITH") {
-        bail!("Only SELECT queries are allowed. Use oxid commands for mutations.");
-    }
-
+    check_select(sql)?;
     let (columns, rows) = match backend.query_with_columns(sql).await {
         Ok(found) => found,
         Err(e) => return Err(with_schema_hint(backend, sql, e).await),
     };
+    format_rows(&columns, &rows, format)
+}
 
+/// Basic safety: only SELECT queries (`WITH ... SELECT` too). The backends enforce read-only
+/// execution, so a data-modifying CTE still fails there.
+pub fn check_select(sql: &str) -> Result<()> {
+    let trimmed = sql.trim().to_uppercase();
+    if !trimmed.starts_with("SELECT") && !trimmed.starts_with("WITH") {
+        bail!("Only SELECT queries are allowed. Use oxid commands for mutations.");
+    }
+    Ok(())
+}
+
+/// A query's rows in `format` (`No results.`, or `[]` in JSON, for none).
+pub fn format_rows(
+    columns: &[String],
+    rows: &[serde_json::Value],
+    format: QueryFormat,
+) -> Result<String> {
     if rows.is_empty() {
         // JSON output stays JSON for scripts.
         return Ok(match format {
@@ -68,11 +137,10 @@ pub async fn execute_query(
         }
         .to_string());
     }
-
     match format {
-        QueryFormat::Table => format_table(&columns, &rows),
-        QueryFormat::Json => format_json(&columns, &rows),
-        QueryFormat::Csv => format_csv(&columns, &rows),
+        QueryFormat::Table => format_table(columns, rows),
+        QueryFormat::Json => format_json(columns, rows),
+        QueryFormat::Csv => format_csv(columns, rows),
     }
 }
 

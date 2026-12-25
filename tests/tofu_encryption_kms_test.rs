@@ -642,6 +642,37 @@ fn openbao_redirect_namespace_and_tls_settings() {
     assert!(out.contains("BAO_CLIENT_CERT"), "{out}");
 }
 
+/// #168: a standby's redirect to plain http on another host is not followed, so the token is
+/// never sent there.
+#[test]
+fn openbao_redirect_to_another_http_host_is_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    static OTHER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    fn other(r: &Req) -> (u16, Value) {
+        if !r.token.is_empty() {
+            SEEN.store(true, Ordering::SeqCst);
+        }
+        (403, json!({"errors": ["no"]}))
+    }
+    fn standby(_: &Req) -> (u16, Value) {
+        let to = OTHER.get_or_init(|| stub("application/json", other));
+        (
+            307,
+            json!({ "location": to.replace("127.0.0.1", "localhost") }),
+        )
+    }
+    let mut p = Project::new(&Db::Sqlite, MAIN);
+    let addr = stub("application/json", standby);
+    let kp = format!("      key_name = \"k\"\n      address = \"{addr}\"");
+    p.write("enc.tf", &block("openbao", &kp));
+    p.set_env("BAO_TOKEN", BAO_TOKEN);
+    p.ok(&["init"]);
+    let out = p.fails(&["apply", "-auto-approve"]);
+    assert!(out.contains("not followed"), "{out}");
+    assert!(!SEEN.load(Ordering::SeqCst));
+}
+
 /// The external command gets the environment providers get: none of oxid's own secrets.
 #[test]
 fn the_external_command_gets_no_oxid_secrets() {

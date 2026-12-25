@@ -1,0 +1,1 @@
+can(bcrypt("this password is longer than seventy two bytes, which bcrypt does not accept at all, really"))

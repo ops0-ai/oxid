@@ -1,0 +1,16 @@
+provider_installation {
+  filesystem_mirror {
+    path    = "/usr/share/terraform/providers"
+    include = ["example.com/acme/fake"]
+  }
+  dev_overrides {
+    "hashicorp/null" = "/tmp/null"
+  }
+  direct {
+    exclude = ["example.com/*/*"]
+  }
+}
+plugin_cache_dir = "$HOME/.terraform.d/plugin-cache"
+credentials "app.terraform.io" {
+  token = "xxxxxx.atlasv1.zzzzzzzzzzzzz"
+}

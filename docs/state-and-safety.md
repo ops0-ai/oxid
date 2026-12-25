@@ -122,11 +122,14 @@ configuration from an untrusted source, or one an agent wrote, before it is appl
 - **`remote-exec` and `file` over SSH** (from 0.11.1). They connect as their `connection` block
   says: the resource's block, with the provisioner's own arguments taking precedence one by one,
   as in OpenTofu. Password, private key, certificate and SSH agent logins work, through one
-  bastion host. Without `host_key`, the server's key is accepted unchecked, as OpenTofu does:
-  set `host_key` (and `bastion_host_key` for a bastion with another key; without it the
+  bastion host. Without `host_key`, the server's key is accepted unchecked, as OpenTofu does,
+  and from 0.11.2 oxid prints a warning naming the host (none when `host_key` or
+  `bastion_host_key` is set): set `host_key` (and `bastion_host_key` for a bastion with another key; without it the
   bastion is checked against `host_key`, as in OpenTofu) to the server's public key
   (`ssh-ed25519 AAAA...`) to refuse any other server. A host key that does not match is retried
   until `timeout`, then fails ("knownhosts: key mismatch"), and nothing runs on the server.
+  Scripts are uploaded to `/tmp/terraform_*.sh` and made `0700` (OpenTofu uses `0777`), so
+  another user on the server cannot rewrite one before it runs.
   Output is printed as `<address> (remote-exec): ...` with the same masking and suppression as
   `local-exec`. `password`, `private_key` and their `bastion_` forms are run secrets, marked
   sensitive or not: masked in output, errors and logs as any secret of the run is (a value of

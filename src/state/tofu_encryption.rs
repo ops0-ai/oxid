@@ -22,6 +22,9 @@ pub const ENV: &str = "TF_ENCRYPTION";
 /// The only payload version OpenTofu writes and reads.
 const VERSION: &str = "v0";
 
+/// The most PBKDF2 iterations a state's key metadata may ask for (#168).
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+
 const HINT: &str = "Pipe it in decrypted, with the encryption configured for tofu, never \
                     writing it to disk: `tofu state pull | oxid import tfstate -`";
 
@@ -933,11 +936,20 @@ impl Kp {
         let unreachable = |e: reqwest::Error| anyhow!("openbao: {address} is not reachable: {e}");
         let mut resp = send(url.clone()).await.map_err(unreachable)?;
         // A standby node redirects to the active one, once (as OpenBao's client follows it).
+        // The token goes with it: only over https, or in the configured scheme to the same
+        // host as configured (#168).
         if resp.status() == reqwest::StatusCode::TEMPORARY_REDIRECT {
             let to = (resp.headers().get(reqwest::header::LOCATION))
                 .and_then(|l| l.to_str().ok())
                 .and_then(|l| url.join(l).ok())
                 .context("openbao: a redirect without a location")?;
+            let same_host = to.scheme() == url.scheme() && to.host_str() == url.host_str();
+            if to.scheme() != "https" && !same_host {
+                bail!(
+                    "openbao: {address} redirected to a URL that is not https on another host: \
+                     not followed (the token is not sent there)"
+                );
+            }
             resp = send(to).await.map_err(unreachable)?;
         }
         let status = resp.status();
@@ -1287,12 +1299,14 @@ fn pbkdf2(
     if salt.is_empty() || m.iterations == 0 || m.hash_function.is_empty() || m.key_length == 0 {
         bail!("the state's metadata for {meta_key} is incomplete");
     }
-    // The count comes from the (possibly untrusted) state: cap it so a crafted file cannot hang a
-    // run. 100x OpenTofu's default of 600000.
+    // The count comes from the (possibly untrusted) state: cap it so a crafted file cannot slow
+    // a run down much (#168). About 16x OpenTofu's default of 600000.
     let rounds = u32::try_from(m.iterations)
         .ok()
-        .filter(|n| *n <= 60_000_000)
-        .context("invalid number of iterations")?;
+        .filter(|n| *n <= MAX_PBKDF2_ITERATIONS)
+        .with_context(|| {
+            format!("invalid number of iterations (more than {MAX_PBKDF2_ITERATIONS})")
+        })?;
     let mut key = vec![
         0u8;
         usize::try_from(m.key_length)

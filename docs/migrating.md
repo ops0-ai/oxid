@@ -34,8 +34,8 @@ oxid's state database. It reads the state; it never writes or locks the Terrafor
 | `backend "s3"` | `bucket`, `key`, `region`, `profile`, `endpoint`, `workspace_key_prefix`, with the AWS credential chain; `role_arn` or `assume_role { role_arn, external_id, session_name, duration, policy, tags }` through STS; `assume_role_with_web_identity` with `web_identity_token_file` |
 | `backend "gcs"` | `bucket` and `prefix`, with `credentials`, `access_token`, `impersonate_service_account` or Application Default Credentials (and their environment variables) |
 | `backend "azurerm"` | `storage_account_name`, `container_name`, `key`, `environment` or `metadata_host`, with `access_key` or `sas_token` (or `ARM_ACCESS_KEY`, `ARM_SAS_TOKEN`); otherwise an Azure AD credential (client secret, `use_oidc`, `use_msi`, `use_aks_workload_identity`, or the Azure CLI), used for the blob with `use_azuread_auth = true` or, as OpenTofu, to list the account key with `resource_group_name` and `subscription_id`. Reads take no blob lease. A client certificate is refused |
-| `backend "http"` | `address`, with `username` and `password` (or `TF_HTTP_ADDRESS`, `TF_HTTP_USERNAME`, `TF_HTTP_PASSWORD`) |
-| `backend "pg"` | `conn_str` and `schema_name` (or `PG_CONN_STR`, `PG_SCHEMA_NAME`) |
+| `backend "http"` | `address`, with `username` and `password` (or `TF_HTTP_ADDRESS`, `TF_HTTP_USERNAME`, `TF_HTTP_PASSWORD`). A password sent over `http://` to another machine is warned about |
+| `backend "pg"` | `conn_str` and `schema_name` (or `PG_CONN_STR`, `PG_SCHEMA_NAME`). From 0.11.2, without an `sslmode` (in `conn_str` or `PGSSLMODE`), a server on another machine must present a certificate the system trusts for its host name (`verify-full`); a local one keeps `require`. For a self-signed server, add `sslmode=require` (no check) or `sslmode=verify-full&sslrootcert=<CA file>` to `conn_str` |
 | `cloud` block, or `backend "remote"` (HCP Terraform, Terraform Enterprise) | the workspace's current state version, read only (below) |
 
 ```bash
