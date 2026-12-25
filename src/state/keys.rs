@@ -10,6 +10,7 @@
 //! The mode is `OXID_STATE_ENCRYPTION_MODE` (`sensitive`, the default, or `full`). Every runner
 //! names them itself: the key table is never trusted for which key or mode to use.
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1220,7 +1221,13 @@ async fn key_state_for(b: &dyn StateBackend, ws: &str, write: bool) -> Result<Ke
             }
         }
         (true, None) => KeyState::Plain { enforced: false },
-        (false, _) => KeyState::Keys(unlock(b, ws, &rows, cfg.as_ref()).await?),
+        (false, _) => {
+            let pending = (rows.iter()).any(|r| r.retired_at.is_none() && meta_flag(r, COMPACT));
+            if pending && !ENABLING.load(SeqCst) && UNFINISHED_WARNED.set(()).is_ok() {
+                eprintln!("warning: {ENABLE_UNFINISHED}");
+            }
+            KeyState::Keys(unlock(b, ws, &rows, cfg.as_ref()).await?)
+        }
     };
     b.key_cache().put(ws, state.clone());
     if let KeyState::Keys(k) = &state {
@@ -1414,6 +1421,46 @@ pub async fn stored_secrets(b: &dyn StateBackend, ws: &str) -> Result<Vec<String
     Ok(super::crypto::secrets_for(out))
 }
 
+/// The current key row's flag while an `enable` has not yet removed the plain copies the
+/// database file or tables may hold (cleared once it has compacted them).
+const COMPACT: &str = "compact_pending";
+
+/// Said by `status` and warned by every command while [`COMPACT`] is set.
+const ENABLE_UNFINISHED: &str = "an `oxid state encryption enable` stopped before it removed \
+     the plain copies of the values it encrypted from the database (free pages, old row \
+     versions): run `oxid state encryption enable` again to remove them";
+
+/// Set while this process runs `enable` (its own flag is no warning).
+static ENABLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNFINISHED_WARNED: OnceLock<()> = OnceLock::new();
+
+/// Set or clear [`COMPACT`] on the workspace's current key row.
+async fn set_compact_pending(b: &dyn StateBackend, ws: &str, on: bool) -> Result<()> {
+    let rows = b.encryption_keys(ws).await?;
+    let Some(row) = rows.iter().find(|r| r.retired_at.is_none()) else {
+        return Ok(());
+    };
+    if meta_flag(row, COMPACT) == on {
+        return Ok(());
+    }
+    let mut m: serde_json::Value = (row.provider_meta.as_deref())
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    match on {
+        true => m[COMPACT] = true.into(),
+        false => {
+            if let Some(o) = m.as_object_mut() {
+                o.remove(COMPACT);
+            }
+        }
+    }
+    let mut row = row.clone();
+    row.provider_meta = Some(m.to_string());
+    b.update_encryption_keys(&[row]).await?;
+    b.key_cache().forget(ws);
+    Ok(())
+}
+
 /// Whether `row`'s metadata sets `flag`.
 fn meta_flag(row: &KeyRow, flag: &str) -> bool {
     row.provider_meta
@@ -1452,6 +1499,9 @@ pub struct Status {
     pub configured_key_provider: Option<String>,
     /// An interrupted `rekey`: retired data keys are still there (`rekey` again finishes it).
     pub rekey_unfinished: bool,
+    /// An interrupted `enable`: the database may still hold plain copies of what it
+    /// encrypted (`enable` again removes them).
+    pub enable_unfinished: bool,
 }
 
 pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) -> Result<Status> {
@@ -1499,6 +1549,7 @@ pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) 
         configured_key_provider: cfg.map(|c| c.provider.describe()),
         rekey_unfinished: current.is_some()
             && (rows.iter()).any(|r| r.retired_at.is_some() && !meta_flag(r, "lost_key")),
+        enable_unfinished: current.as_ref().is_some_and(|r| meta_flag(r, COMPACT)),
     })
 }
 
@@ -1587,13 +1638,16 @@ pub async fn enable(
             m.as_str()
         );
     }
+    ENABLING.store(true, SeqCst);
     let report = with_lock(b, ws, async {
         let mut rows = b.encryption_keys(ws).await?;
         if rows.is_empty() {
             new_key(b, ws, &cfg, &[]).await?;
             crate::executor::kill_at("encryption enable", "key-written");
-            rows = b.encryption_keys(ws).await?;
         }
+        // Recorded before any value is rewritten, cleared once the plain copies are gone.
+        set_compact_pending(b, ws, true).await?;
+        rows = b.encryption_keys(ws).await?;
         let keys = unlock(b, ws, &rows, Some(&cfg)).await?;
         let secrets = stored_secrets_with(b, ws, Some(&keys)).await?;
         b.reseal_workspace(
@@ -1612,6 +1666,7 @@ pub async fn enable(
     .await?;
     crate::executor::kill_at("encryption enable", "unlocked");
     b.compact().await?;
+    set_compact_pending(b, ws, false).await?;
     Ok(report)
 }
 
