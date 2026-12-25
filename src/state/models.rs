@@ -630,7 +630,8 @@ pub struct Move {
 pub enum JournalClear<'a> {
     /// The operation whose outcome this saves (others at the address are other runs').
     Op(&'a str),
-    /// Every row of the address (import, recover: the address is resolved).
+    /// Every operation of the address (import, recover: the address is resolved), but not the
+    /// objects journaled there (deposed, replace-destroy), which still exist and no row tracks.
     Address,
     /// None (a change that was not journaled, e.g. saved without a provider call).
     Nothing,
@@ -879,6 +880,10 @@ pub(crate) struct TfInstance {
     /// `lifecycle { destroy = false }` as last applied (OpenTofu 1.12).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_destroy: bool,
+    /// The resource identity newer Terraform and OpenTofu write: not stored yet, so an import
+    /// says it is dropped (see [`TfState::identity_addresses`]).
+    #[serde(default, skip_serializing)]
+    identity: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1402,6 +1407,18 @@ impl TfState {
         Ok(())
     }
 
+    /// The addresses of the instances whose resource identity an import drops (oxid does not
+    /// store it, so `state export` writes them without it).
+    pub(crate) fn identity_addresses(&self) -> Vec<String> {
+        (self.resources.iter())
+            .flat_map(|r| {
+                (r.instances.iter())
+                    .filter(|i| i.identity.as_ref().is_some_and(|v| !v.is_null()))
+                    .map(|i| r.address(i.index_key.as_ref()))
+            })
+            .collect()
+    }
+
     /// The state's sensitive strings (marked attribute values, sensitive outputs): what an
     /// import into an encrypted workspace looks for in the values that are not marked.
     pub(crate) fn sensitive_strings(&self) -> Vec<String> {
@@ -1487,6 +1504,7 @@ impl TfState {
                 private: d.private.clone(),
                 dependencies: Vec::new(),
                 skip_destroy: false,
+                identity: None,
             });
             settle_providers(&mut self.resources[at]).map_err(|e| {
                 anyhow::anyhow!("Cannot export this state faithfully; nothing was written:\n  {e}")
@@ -1625,6 +1643,7 @@ impl TfState {
                     .then(|| base64::engine::general_purpose::STANDARD.encode(&r.private)),
                 dependencies: Vec::new(),
                 skip_destroy: r.skip_destroy,
+                identity: None,
             };
             let key = (
                 r.module_path.clone(),

@@ -136,8 +136,9 @@ fn assert_rows(rows: &[ResourceState], want: &[(&str, &str, &str, Option<&str>)]
 /// provider configured in a child module is stored verbatim.
 async fn check_module_import_and_sync(b: &dyn StateBackend) {
     let ws = b.create_workspace("mods").await.unwrap();
+    b.lock_all(&ws).await;
     let state = child_provider_state();
-    let imported = b.import_tfstate(&ws, &state).await.unwrap();
+    let imported = b.import_tfstate(&ws, &state, H).await.unwrap();
     assert_eq!((imported.imported, imported.skipped), (7, 0));
     let rows = rows_of(b, &ws).await;
     assert_rows(&rows, &ROWS);
@@ -149,7 +150,7 @@ async fn check_module_import_and_sync(b: &dyn StateBackend) {
     assert_eq!(id(&rows[6]), "root");
 
     // The same state again: every row found where it is.
-    let synced = b.sync_tfstate(&ws, &state, None).await.unwrap();
+    let synced = b.sync_tfstate(&ws, &state, None, H).await.unwrap();
     assert_eq!((synced.added, synced.removed), (0, 0));
     assert_rows(&rows_of(b, &ws).await, &ROWS);
 
@@ -160,7 +161,7 @@ async fn check_module_import_and_sync(b: &dyn StateBackend) {
         .unwrap()
         .retain(|r| r["module"] != "module.c[0]");
     let synced = b
-        .sync_tfstate(&ws, &without.to_string(), None)
+        .sync_tfstate(&ws, &without.to_string(), None, H)
         .await
         .unwrap();
     assert_eq!((synced.added, synced.removed), (0, 1));
@@ -173,7 +174,8 @@ async fn check_module_import_and_sync(b: &dyn StateBackend) {
 
     // Synced into an empty workspace, every row is inserted with its module path.
     let fresh = b.create_workspace("synced").await.unwrap();
-    let synced = b.sync_tfstate(&fresh, &state, None).await.unwrap();
+    b.lock_all(&fresh).await;
+    let synced = b.sync_tfstate(&fresh, &state, None, H).await.unwrap();
     assert_eq!((synced.added, synced.removed), (7, 0));
     assert_rows(&rows_of(b, &fresh).await, &ROWS);
 }
@@ -189,20 +191,24 @@ async fn check_collapsed_import(b: &dyn StateBackend) {
     // Not refused: the same import again (the root row holds the root's own object), and a
     // root row elsewhere sharing a module object's type and id (ids can repeat: `none`).
     let again = b.create_workspace("again").await.unwrap();
-    b.import_tfstate(&again, &module_state()).await.unwrap();
-    let imported = b.import_tfstate(&again, &module_state()).await.unwrap();
+    b.lock_all(&again).await;
+    b.import_tfstate(&again, &module_state(), H).await.unwrap();
+    let imported = b.import_tfstate(&again, &module_state(), H).await.unwrap();
     assert_eq!((imported.imported, imported.skipped), (0, 7));
     let other = b.create_workspace("other").await.unwrap();
+    b.lock_all(&other).await;
     let mut q = ResourceState::new(&other, "null_resource", "q", "null_resource.q");
     q.attributes_json = r#"{"id":"a","triggers":null}"#.into();
-    b.upsert_resource_checked(&q, None).await.unwrap();
-    b.import_tfstate(&other, &module_state()).await.unwrap();
+    b.upsert_resource_checked(&q, None, H).await.unwrap();
+    b.import_tfstate(&other, &module_state(), H).await.unwrap();
 
     let ws = b.create_workspace("old").await.unwrap();
+
+    b.lock_all(&ws).await;
     let mut old = ResourceState::new(&ws, "null_resource", "x", "null_resource.x");
     old.attributes_json = r#"{"id":"a","triggers":null}"#.into();
-    b.upsert_resource_checked(&old, None).await.unwrap();
-    let e = b.import_tfstate(&ws, &module_state()).await.unwrap_err();
+    b.upsert_resource_checked(&old, None, H).await.unwrap();
+    let e = b.import_tfstate(&ws, &module_state(), H).await.unwrap_err();
     let e = format!("{e:#}");
     assert!(
         e.contains("null_resource.x (the same object as module.a.null_resource.x)"),
@@ -211,7 +217,7 @@ async fn check_collapsed_import(b: &dyn StateBackend) {
     assert!(e.contains("oxid workspace new"), "{e}");
     assert_eq!(rows_of(b, &ws).await.len(), 1, "nothing imported");
 
-    b.sync_tfstate(&ws, &module_state(), None).await.unwrap();
+    b.sync_tfstate(&ws, &module_state(), None, H).await.unwrap();
     let rows = rows_of(b, &ws).await;
     assert_rows(&rows, &ROWS);
     let ids: Vec<String> = rows
@@ -229,6 +235,7 @@ async fn check_collapsed_import(b: &dyn StateBackend) {
 
 async fn check_move_resources(b: &dyn StateBackend) {
     let ws = b.create_workspace("moves").await.unwrap();
+    b.lock_all(&ws).await;
     let mut version = std::collections::HashMap::new();
     for address in ["module.a.null_resource.x", "module.a.null_resource.y[0]"] {
         let (ty, name) = (
@@ -238,8 +245,11 @@ async fn check_move_resources(b: &dyn StateBackend) {
         let mut r = ResourceState::new(&ws, ty, name, address);
         r.index_key = address.ends_with("[0]").then(|| "0".to_string());
         assert_eq!(r.module_path, "module.a", "ResourceState::new");
-        version.insert(address, b.upsert_resource_checked(&r, None).await.unwrap());
-        b.record_resource_history(&ws, address, "create", None, None)
+        version.insert(
+            address,
+            b.upsert_resource_checked(&r, None, H).await.unwrap(),
+        );
+        b.record_resource_history(&ws, address, "create", None, None, H)
             .await
             .unwrap();
     }
@@ -261,7 +271,7 @@ async fn check_move_resources(b: &dyn StateBackend) {
             y + 1,
         ),
     ];
-    let e = b.move_resources(&ws, &stale).await.unwrap_err();
+    let e = b.move_resources(&ws, &stale, H).await.unwrap_err();
     assert!(
         matches!(
             e.downcast_ref::<StateError>(),
@@ -284,7 +294,7 @@ async fn check_move_resources(b: &dyn StateBackend) {
         mv("module.a.null_resource.x", "module.b.null_resource.x", x),
         mv("module.a.null_resource.y[0]", "module.b.null_resource.x", y),
     ];
-    let e = b.move_resources(&ws, &taken).await.unwrap_err();
+    let e = b.move_resources(&ws, &taken, H).await.unwrap_err();
     assert!(
         matches!(
             e.downcast_ref::<StateError>(),
@@ -304,7 +314,7 @@ async fn check_move_resources(b: &dyn StateBackend) {
         ),
         mv("module.a.null_resource.y[0]", "null_resource.y[\"j\"]", y),
     ];
-    let versions = b.move_resources(&ws, &moves).await.unwrap();
+    let versions = b.move_resources(&ws, &moves, H).await.unwrap();
     assert!(versions[0] > x && versions[1] > y, "{versions:?}");
     let rows = rows_of(b, &ws).await;
     assert_rows(
@@ -342,6 +352,7 @@ async fn check_move_resources(b: &dyn StateBackend) {
             "y",
             None,
             versions[1],
+            H,
         )
         .await
         .unwrap();
@@ -527,12 +538,20 @@ fn journal(dir: &Path, address: &str, add: bool) -> String {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let b = oxid::state::sqlite::SqliteBackend::open(path.to_str().unwrap()).unwrap();
         if !add {
-            b.remove_pending_op(address).await.unwrap();
+            // Removed under a lock on its address, as every journal write is.
+            let ws = b.get_workspace("default").await.unwrap().unwrap().id;
+            let ops = b.list_pending_ops(&ws, H).await.unwrap();
+            let op = ops.iter().find(|o| o.id == address).unwrap();
+            let lock = b.acquire_locks(&ws, std::slice::from_ref(&op.address), H, 60);
+            let lock = lock.await.unwrap();
+            b.remove_pending_op(address, H).await.unwrap();
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            b.release_locks(&ids).await.unwrap();
             return address.to_string();
         }
         let ws = b.get_workspace("default").await.unwrap().unwrap().id;
         let id = uuid::Uuid::new_v4().to_string();
-        b.add_pending_op(&oxid::state::models::PendingOp {
+        b.journal(&oxid::state::models::PendingOp {
             id: id.clone(),
             workspace_id: ws,
             run_id: None,
@@ -1012,5 +1031,73 @@ fn module_state_export_round_trips() {
         assert!(out.contains("Provider configuration not present"), "{out}");
         assert!(out.contains(IN_CHILD), "{out}");
         assert!(!out.contains("will be destroyed"), "{out}");
+    }
+}
+
+/// The lock holder these tests write as: every state write is fenced by its holder's locks.
+#[allow(dead_code)]
+const H: &str = "test-writer";
+
+/// Writes that set a test up: each under a lock `H` takes on the address for it (none when it
+/// cannot, e.g. `H` holds the workspace's), at the row's current version.
+#[allow(dead_code)]
+#[async_trait::async_trait]
+trait TestWrites {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()>;
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()>;
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()>;
+    /// `H` takes the workspace's lock, with no expiry.
+    async fn lock_all(&self, ws: &str);
+}
+
+#[async_trait::async_trait]
+impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&r.address);
+        let lock = self
+            .acquire_locks(&r.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let version = self.get_resource_versions(&r.workspace_id, address).await?;
+        let done = (self.upsert_resource_checked(r, version.get(&r.address).copied(), H)).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done.map(drop)
+    }
+
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()> {
+        let addresses = [address.to_string()];
+        let lock = self.acquire_locks(ws, &addresses, H, 60).await.ok();
+        let version = self.get_resource_versions(ws, &addresses).await?;
+        let done = match version.get(address) {
+            Some(&v) => self.delete_resource_checked(ws, address, v, H).await,
+            None => Ok(()),
+        };
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&op.address);
+        let lock = self
+            .acquire_locks(&op.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let done = self.add_pending_op(op, H).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn lock_all(&self, ws: &str) {
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        self.acquire_locks(ws, &all, H, 0).await.unwrap();
     }
 }

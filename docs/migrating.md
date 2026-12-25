@@ -57,6 +57,11 @@ oxid plan          # expect: No changes.
   nothing is imported and planning starts empty.
 - `oxid import tfstate [path|-]` imports into the selected workspace by hand: a file, standard
   input, or with no path, the configured backend.
+- Behaviour change (0.11.2): `oxid import tfstate` into a workspace imported before is refused
+  (`mirror_workspace`) once oxid has written to it since (an apply, a destroy, a `state` edit):
+  an import only adds rows, so objects oxid destroyed since would be tracked again and the
+  outputs reverted. Keep a workspace that follows Terraform state current with `oxid sync`
+  instead; `-force` imports anyway, and is refused in agent mode.
 
 The import keeps the state's lineage and serial, and records where it came from.
 

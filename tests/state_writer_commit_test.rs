@@ -18,6 +18,10 @@ async fn failed_batch_commit_fails_every_write_without_a_replay() {
     b.initialize().await.unwrap();
     let b: Arc<dyn StateBackend> = Arc::new(b);
     let ws = b.create_workspace("ws").await.unwrap();
+    // The writer's writes are fenced by this process's locks.
+    let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let holder = oxid::state::lock::process_holder();
+    b.acquire_locks(&ws, &all, holder, 0).await.unwrap();
     let writer = StateWriter::new(Arc::clone(&b), &ws, None);
     let rows: Vec<ResourceState> = (0..10)
         .map(|i| ResourceState::new(&ws, "t", "c", &format!("t.c[{i}]")))
@@ -48,7 +52,11 @@ async fn failed_batch_commit_fails_every_write_without_a_replay() {
     assert!(created.is_err());
     assert!(!sent.load(std::sync::atomic::Ordering::SeqCst));
     // Its row may have been saved by the COMMIT: removed, so it does not block t.j later.
-    assert!(b.list_pending_ops(&ws, "me").await.unwrap().is_empty());
+    assert!(b
+        .list_pending_ops(&ws, oxid::state::lock::process_holder())
+        .await
+        .unwrap()
+        .is_empty());
     for r in &rows {
         // Saved (the COMMIT went through), and only once: no replayed history row.
         assert!(b.get_resource(&ws, &r.address).await.unwrap().is_some());

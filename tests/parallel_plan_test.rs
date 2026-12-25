@@ -268,6 +268,13 @@ async fn undeclared_alias_fails_the_plan() {
     let backend = SqliteBackend::open_memory().unwrap();
     backend.initialize().await.unwrap();
     let ws_id = backend.create_workspace("default").await.unwrap();
+    // Applies and destroys write under this process's locks.
+    let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let holder = oxid::state::lock::process_holder();
+    backend
+        .acquire_locks(&ws_id, &all, holder, 0)
+        .await
+        .unwrap();
     let mut ws = parse_hcl(
         r#"resource "random_pet" "p" { provider = random.nope }"#,
         Path::new("main.tf"),
@@ -304,6 +311,13 @@ async fn any_node_failure_fails_the_plan() {
     let backend = SqliteBackend::open_memory().unwrap();
     backend.initialize().await.unwrap();
     let ws_id = backend.create_workspace("default").await.unwrap();
+    // Applies and destroys write under this process's locks.
+    let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let holder = oxid::state::lock::process_holder();
+    backend
+        .acquire_locks(&ws_id, &all, holder, 0)
+        .await
+        .unwrap();
     let mut ws = parse_hcl(
         r#"
 resource "random_pet" "ok" { count = 12 }
@@ -334,6 +348,13 @@ async fn targeted_destroy_takes_dependents_and_spares_the_rest() {
     let backend: Arc<dyn StateBackend> = Arc::new(SqliteBackend::open_memory().unwrap());
     backend.initialize().await.unwrap();
     let ws_id = backend.create_workspace("default").await.unwrap();
+    // Applies and destroys write under this process's locks.
+    let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let holder = oxid::state::lock::process_holder();
+    backend
+        .acquire_locks(&ws_id, &all, holder, 0)
+        .await
+        .unwrap();
     let engine = ResourceEngine::new(Arc::clone(&pm), 10);
     let to_apply = engine
         .plan(&workspace(), &*backend, &ws_id, &PlanOptions::default())

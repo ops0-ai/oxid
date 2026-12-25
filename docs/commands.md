@@ -407,6 +407,7 @@ oxid state unlock <address>            # release a lock left by a crashed run
 oxid state unlock --run <id>           # release every lock of a run (`oxid query "SELECT id, status, holder FROM runs"`)
 oxid state recover <file>              # save the objects of .oxid/errored-<run>.json
 oxid state pending clear <address>     # forget a journaled create that never happened
+oxid state pending clear -all <address> # also forget its deposed or replaced old objects
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid state export [-out=FILE] [-force] # write the state as a Terraform .tfstate (encrypted as the `encryption` block says; -unencrypted); refused if Terraform wrote since
 oxid state pull                        # the same, to stdout
@@ -466,7 +467,8 @@ takes its per-resource locks). `init` accepts `-reconfigure`, `-migrate-state`, 
 `-get=…` and `-backend=…` with no effect. From 0.11, `-backend-config=FILE` and
 `-backend-config=key=value` are merged into the backend block's settings, as in `tofu init`, and
 used only to read the Terraform state to import; oxid keeps its own state in `.oxid/oxid.db`
-(`-w`), or in PostgreSQL with `OXID_DATABASE_URL`. Without a backend block they are ignored, with
+(`-w`, on a local disk: SQLite on a network file system can stall or corrupt it), or in
+PostgreSQL with `OXID_DATABASE_URL`. Without a backend block they are ignored, with
 a notice. Each Terraform workspace lands in its own oxid workspace: see
 [migrating](migrating.md#3-workspaces). On/off flags take
 `=true`/`=false` too (`-destroy=false`). Short flags stand alone (`-p 5`, not `-p5`).

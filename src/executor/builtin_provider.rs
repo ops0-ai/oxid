@@ -149,6 +149,15 @@ pub fn plan(
         None => {
             planned["id"] = unknown_json();
             planned["output"] = new_output(&input);
+            // Debug builds: `plan-drift:<type>` answers every create plan after this
+            // process's first with another `output`, as a provider whose plan changes between
+            // calls (a time-based default).
+            static CREATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if crate::executor::test_fault("plan-drift", type_name)
+                && CREATES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+            {
+                planned["output"] = Value::String("drift".into());
+            }
         }
         Some(prior)
             if !same(

@@ -19,6 +19,10 @@ const STALE: usize = 17;
 
 async fn check_writer(b: Arc<dyn StateBackend>) {
     let ws = b.create_workspace("ws").await.unwrap();
+    // The writer's writes are fenced by this process's locks.
+    let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let holder = oxid::state::lock::process_holder();
+    b.acquire_locks(&ws, &all, holder, 0).await.unwrap();
     let writer = StateWriter::new(Arc::clone(&b), &ws, None);
     let rows: Vec<ResourceState> = (0..N)
         .map(|i| ResourceState::new(&ws, "t", "n", &format!("t.n[{i}]")))
@@ -86,6 +90,10 @@ async fn test_commit_keep_open_leaves_the_open_op() {
     b.initialize().await.unwrap();
     let b: Arc<dyn StateBackend> = Arc::new(b);
     let ws = b.create_workspace("ws").await.unwrap();
+    // The writer's writes are fenced by this process's locks.
+    let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let holder = oxid::state::lock::process_holder();
+    b.acquire_locks(&ws, &all, holder, 0).await.unwrap();
     let writer = StateWriter::new(Arc::clone(&b), &ws, None);
     let row = ResourceState::new(&ws, "t", "n", "t.n");
     let old = serde_json::json!({"id": "old"});
@@ -100,7 +108,10 @@ async fn test_commit_keep_open_leaves_the_open_op() {
         .await
         .unwrap();
     let ops = |b: Arc<dyn StateBackend>, ws: String| async move {
-        let ops = b.list_pending_ops(&ws, "me").await.unwrap();
+        let ops = b
+            .list_pending_ops(&ws, oxid::state::lock::process_holder())
+            .await
+            .unwrap();
         ops.into_iter().map(|o| o.action).collect::<Vec<_>>()
     };
     assert_eq!(ops(Arc::clone(&b), ws.clone()).await, ["replace-destroy"]);

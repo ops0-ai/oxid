@@ -1728,3 +1728,32 @@ both!(
     edited_plan_revision_is_ignored_sqlite,
     edited_plan_revision_is_ignored_postgres
 );
+
+/// An advancing pin moves only once the run's outputs are stored: an output that fails on a
+/// no-change apply leaves the pin where it was, and that run is recorded failed.
+fn failed_outputs_leave_the_pin(db: &Db) {
+    let w = World::new(db);
+    let main = base(&w, &[("r", "1")]);
+    let first = git(&main, &["rev-parse", "HEAD"]);
+    ok(w.run(&main, &["workspace", "pin", "HEAD", "-advance"]));
+    // Unknown at plan, an error at apply.
+    let output = "output \"o\" {\n  value = timeadd(timestamp(), \"not-a-duration\")\n}\n";
+    write(&main, &format!("{}{output}", config(&[("r", "1")])));
+    commit(&main, "bad output");
+    let out = fails(w.apply(&main, &[]));
+    let pin = w.query(
+        &main,
+        "SELECT pin_commit FROM workspaces WHERE name = 'default'",
+    );
+    assert_eq!(pin[0]["pin_commit"], first.as_str(), "{out}");
+    let runs = w.query(
+        &main,
+        "SELECT status FROM runs WHERE operation = 'apply' ORDER BY started_at DESC",
+    );
+    assert_eq!(runs[0]["status"], "failed", "{runs:?}\n{out}");
+}
+both!(
+    failed_outputs_leave_the_pin,
+    failed_outputs_leave_the_pin_sqlite,
+    failed_outputs_leave_the_pin_postgres
+);

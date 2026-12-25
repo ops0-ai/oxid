@@ -11,6 +11,14 @@ use super::models::{
 
 /// Pluggable state backend trait.
 /// Implemented by SQLite (local dev) and PostgreSQL (teams/production).
+///
+/// Every method that writes state (rows, their history, the journal, outputs, the lineage and
+/// serial, the pin) takes a `fence`: the lock holder writing (see `lock::process_holder`). The
+/// write's transaction first checks that an unexpired lock of that holder covers what it
+/// writes (an address: its own lock or the workspace's; a workspace-wide write: the
+/// workspace's lock, or for outputs any of its locks), and otherwise fails with
+/// `StateError::NotLocked`, writing nothing: once a run's lease is gone, nothing it sends is
+/// written. Locks, runs, workspaces, providers and key rows are not state and take none.
 #[async_trait]
 pub trait StateBackend: Send + Sync {
     // ─── Initialization ─────────────────────────────────────────────────────
@@ -55,6 +63,7 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
         pin: Option<&Pin>,
         only_if: Option<&str>,
+        fence: &str,
     ) -> Result<bool>;
 
     /// Adopt a Terraform state's `lineage` for the workspace and raise its serial to at least
@@ -65,6 +74,7 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
         lineage: &str,
         serial: i64,
+        fence: &str,
     ) -> Result<()>;
 
     /// For each of `addresses` whose newest history row is a `delete`, the revision of the run
@@ -94,12 +104,6 @@ pub trait StateBackend: Send + Sync {
         address: &str,
     ) -> Result<Option<ResourceState>>;
 
-    /// Insert or update a resource.
-    async fn upsert_resource(&self, resource: &ResourceState) -> Result<()>;
-
-    /// Delete a resource from state.
-    async fn delete_resource(&self, workspace_id: &str, address: &str) -> Result<()>;
-
     /// List resources with optional filtering.
     async fn list_resources(
         &self,
@@ -117,6 +121,7 @@ pub trait StateBackend: Send + Sync {
         &self,
         resource_id: &str,
         depends_on: &[(String, String)], // (depends_on_id, dep_type)
+        fence: &str,
     ) -> Result<()>;
 
     /// Get all resources that the given resource depends on.
@@ -199,6 +204,7 @@ pub trait StateBackend: Send + Sync {
         &self,
         resource: &ResourceState,
         expected_version: Option<i64>,
+        fence: &str,
     ) -> Result<i64>;
 
     /// Delete a resource only if it currently has `expected_version`.
@@ -208,11 +214,13 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
         address: &str,
         expected_version: i64,
+        fence: &str,
     ) -> Result<()>;
 
     /// Move the resource at `from`, only if it currently has `expected_version`, to `to`,
     /// as [`Self::move_resources`] with one move. `resource_name` and `index_key` are those
     /// of `to`, from which the row's are derived.
+    #[allow(clippy::too_many_arguments)]
     async fn move_resource(
         &self,
         workspace_id: &str,
@@ -221,6 +229,7 @@ pub trait StateBackend: Send + Sync {
         _resource_name: &str,
         _index_key: Option<&str>,
         expected_version: i64,
+        fence: &str,
     ) -> Result<i64> {
         let moves = [Move {
             from: from.to_string(),
@@ -228,7 +237,7 @@ pub trait StateBackend: Send + Sync {
             expected_version,
             revision: None,
         }];
-        let versions = self.move_resources(workspace_id, &moves).await?;
+        let versions = self.move_resources(workspace_id, &moves, fence).await?;
         Ok(versions[0])
     }
 
@@ -238,38 +247,43 @@ pub trait StateBackend: Send + Sync {
     /// address). Fails with `StateError::StaleResource` if a `from` changed or a `to` is taken
     /// (also by an earlier move), and on a `to` that is not an address. Returns each row's
     /// new version.
-    async fn move_resources(&self, workspace_id: &str, moves: &[Move]) -> Result<Vec<i64>>;
+    async fn move_resources(
+        &self,
+        workspace_id: &str,
+        moves: &[Move],
+        fence: &str,
+    ) -> Result<Vec<i64>>;
 
     // ─── Intent journal ─────────────────────────────────────────────────────
 
     /// Journal a provider operation before it is sent (see [`PendingOp`]).
-    async fn add_pending_op(&self, op: &PendingOp) -> Result<()>;
+    async fn add_pending_op(&self, op: &PendingOp, fence: &str) -> Result<()>;
 
     /// The workspace's pending operations left behind: those whose address (or the
     /// workspace) no unexpired lock of another holder than `holder` covers, i.e. no other
     /// run is working on it.
     async fn list_pending_ops(&self, workspace_id: &str, holder: &str) -> Result<Vec<PendingOp>>;
 
-    /// Remove the pending operations of an address. Returns how many were removed.
-    async fn clear_pending_ops(&self, workspace_id: &str, address: &str) -> Result<usize>;
+    /// Remove the pending operations of an address, and with `all` the objects journaled there
+    /// too (deposed, replace-destroy: they still exist, and no row tracks them). Returns how
+    /// many were removed.
+    async fn clear_pending_ops(
+        &self,
+        workspace_id: &str,
+        address: &str,
+        all: bool,
+        fence: &str,
+    ) -> Result<usize>;
 
     /// Remove one pending operation (its outcome is known: the provider answered).
-    async fn remove_pending_op(&self, id: &str) -> Result<()>;
+    async fn remove_pending_op(&self, id: &str, fence: &str) -> Result<()>;
 
     /// Save the outcome of a provider operation in one transaction (see [`ChangeCommit`]):
     /// the row write is checked as `upsert_resource_checked` / `delete_resource_checked`
     /// (failing with `StateError::StaleResource` and writing nothing). Returns the new row
-    /// version of an upsert.
-    ///
-    /// With `fence` (a lock holder, see `lock::process_holder`), the same transaction first
-    /// checks that an unexpired lock of that holder covers the address (its own lock, or the
-    /// workspace's), and otherwise fails with `StateError::NotLocked`, writing nothing: a run
-    /// whose locks expired or were unlocked must not write over another's.
-    async fn commit_change(
-        &self,
-        change: &ChangeCommit<'_>,
-        fence: Option<&str>,
-    ) -> Result<Option<i64>>;
+    /// version of an upsert. Fenced (see the trait's docs) on the address: a run whose locks
+    /// expired or were unlocked must not write over another's.
+    async fn commit_change(&self, change: &ChangeCommit<'_>, fence: &str) -> Result<Option<i64>>;
 
     /// Several writes in one transaction, all or none: each change as `commit_change` (a
     /// stale one fails the batch), each journal row as `add_pending_op`, every address
@@ -278,7 +292,7 @@ pub trait StateBackend: Send + Sync {
     async fn commit_batch(
         &self,
         writes: &[BatchWrite<'_>],
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<Vec<Option<i64>>>;
 
     /// `state replace-provider`: in one transaction, every row of the workspace whose provider
@@ -286,16 +300,15 @@ pub trait StateBackend: Send + Sync {
     /// instead, its alias and stored form kept (`models::replaced_provider`), its version
     /// bumped, and a history row (`replace-provider`, `{"from": old, "to": new}`) with
     /// `run_id`. Returns the changed addresses, sorted (none: nothing written). Fails on a
-    /// `from` or `to` that is not a provider source. With `fence`, every changed address is
-    /// first checked as `commit_change`'s, else fails with `StateError::NotLocked` and writes
-    /// nothing.
+    /// `from` or `to` that is not a provider source. Every changed address is fenced as
+    /// `commit_change`'s.
     async fn replace_provider(
         &self,
         workspace_id: &str,
         from: &str,
         to: &str,
         run_id: Option<&str>,
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<Vec<String>>;
 
     /// The row at `address` records the provider instance `to` instead of `from` (its stored
@@ -309,14 +322,13 @@ pub trait StateBackend: Send + Sync {
         address: &str,
         from: &str,
         to: &str,
+        fence: &str,
     ) -> Result<()>;
 
     // ─── Outputs ────────────────────────────────────────────────────────────
 
-    /// Set an output value. With `fence` (a lock holder, as `commit_change`'s), the same
-    /// transaction first checks that the holder still has an unexpired lock in the workspace
-    /// (any address: outputs belong to the whole workspace), else fails with
-    /// `StateError::NotLocked` and writes nothing.
+    /// Set an output value, fenced by any unexpired lock of the holder in the workspace
+    /// (outputs belong to the whole workspace).
     async fn set_output(
         &self,
         workspace_id: &str,
@@ -324,7 +336,7 @@ pub trait StateBackend: Send + Sync {
         name: &str,
         value: &str,
         sensitive: bool,
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<()> {
         self.set_output_typed(
             workspace_id,
@@ -349,7 +361,7 @@ pub trait StateBackend: Send + Sync {
         value: &str,
         sensitive: bool,
         output_type: Option<&str>,
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<()>;
 
     /// Get an output value.
@@ -374,11 +386,12 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
         module_path: &str,
         keep: &[String],
-        fence: Option<&str>,
+        fence: &str,
     ) -> Result<()>;
 
-    /// Clear all outputs for a module path.
-    async fn clear_outputs(&self, workspace_id: &str, module_path: &str) -> Result<()>;
+    /// Clear all outputs for a module path, fenced as `set_output`.
+    async fn clear_outputs(&self, workspace_id: &str, module_path: &str, fence: &str)
+        -> Result<()>;
 
     /// The workspace's serial, which every state write raises.
     async fn workspace_serial(&self, workspace_id: &str) -> Result<i64>;
@@ -391,7 +404,7 @@ pub trait StateBackend: Send + Sync {
         &self,
         workspace_id: &str,
         outputs: &[(String, String, bool, String)],
-        fence: Option<&str>,
+        fence: &str,
         serial: i64,
     ) -> Result<bool>;
 
@@ -467,6 +480,7 @@ pub trait StateBackend: Send + Sync {
         action: &str,
         attributes_json: Option<&str>,
         run_id: Option<&str>,
+        fence: &str,
     ) -> Result<()>;
 
     /// Get change history for a resource.
@@ -493,17 +507,24 @@ pub trait StateBackend: Send + Sync {
 
     // ─── Import ─────────────────────────────────────────────────────────────
 
-    /// Import resources from a terraform .tfstate JSON string.
-    async fn import_tfstate(&self, workspace_id: &str, state_json: &str) -> Result<ImportResult>;
+    /// Import resources from a terraform .tfstate JSON string, fenced by the workspace's lock.
+    async fn import_tfstate(
+        &self,
+        workspace_id: &str,
+        state_json: &str,
+        fence: &str,
+    ) -> Result<ImportResult>;
 
     /// Sync resources from a terraform .tfstate JSON string.
-    /// Unlike import, this upserts (overwrites existing) and removes resources
-    /// that are no longer present in the state file. History rows carry `run_id`.
+    /// Unlike import, this upserts (overwrites existing) and removes resources, root outputs
+    /// and deposed objects that are no longer present in the state file: the workspace's
+    /// deposed objects are the state's, journaled in `run_id`. History rows carry `run_id`.
     async fn sync_tfstate(
         &self,
         workspace_id: &str,
         state_json: &str,
         run_id: Option<&str>,
+        fence: &str,
     ) -> Result<SyncResult>;
 
     // ─── Providers ──────────────────────────────────────────────────────────

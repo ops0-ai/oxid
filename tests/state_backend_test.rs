@@ -46,6 +46,7 @@ async fn check_query_redacts_secrets(
     legacy: impl AsyncFnOnce(),
 ) {
     let ws = b.create_workspace("redact").await.unwrap();
+    b.lock_all(&ws).await;
     let mut r = ResourceState::new(&ws, "random_password", "p", "random_password.p");
     let attrs = serde_json::json!({
         "id": "p1", "length": 16, "result": "hunter2-attr",
@@ -54,11 +55,11 @@ async fn check_query_redacts_secrets(
     r.attributes_json = attrs.to_string();
     r.sensitive_attrs = s(&["result", r#"keepers["key"]"#]);
     r.private = b"hunter2-private".to_vec();
-    b.upsert_resource(&r).await.unwrap();
+    b.upsert(&r).await.unwrap();
     // History rows stored unmasked (as before 0.5.0), of this resource and of one since
     // deleted; a journal entry; a sensitive output.
     for address in [r.address.as_str(), "random_password.gone"] {
-        b.record_resource_history(&ws, address, "create", Some(&attrs.to_string()), None)
+        b.record_resource_history(&ws, address, "create", Some(&attrs.to_string()), None, H)
             .await
             .unwrap();
     }
@@ -133,14 +134,14 @@ async fn check_query_redacts_secrets(
     let mut t = ResourceState::new(&ws, "aws_thing", "a", "aws_thing.a");
     t.attributes_json = tagged.to_string();
     t.sensitive_attrs = s(&[r#"tags["token"]"#]);
-    b.upsert_resource(&t).await.unwrap();
+    b.upsert(&t).await.unwrap();
     for (address, attrs, marks, _) in &copied {
         let (ty, name) = address.split_once('.').unwrap();
         let mut c = ResourceState::new(&ws, ty, name, address);
         c.attributes_json = attrs.to_string();
         c.sensitive_attrs = marks.clone();
-        b.upsert_resource(&c).await.unwrap();
-        b.record_resource_history(&ws, address, "create", Some(&attrs.to_string()), None)
+        b.upsert(&c).await.unwrap();
+        b.record_resource_history(&ws, address, "create", Some(&attrs.to_string()), None, H)
             .await
             .unwrap();
     }
@@ -156,13 +157,14 @@ async fn check_query_redacts_secrets(
         "update",
         Some(&old.to_string()),
         None,
+        H,
     )
     .await
     .unwrap();
     // And history stored masked, as every row is now.
     for (address, attrs, marks, _) in &copied {
         let stored = oxid::executor::engine::history_attributes(attrs, marks).unwrap();
-        b.record_resource_history(&ws, address, "update", Some(&stored), None)
+        b.record_resource_history(&ws, address, "update", Some(&stored), None, H)
             .await
             .unwrap();
     }
@@ -203,6 +205,7 @@ async fn check_query_redacts_secrets(
         "delete",
         Some(&masked.to_string()),
         None,
+        H,
     )
     .await
     .unwrap();
@@ -213,21 +216,24 @@ async fn check_query_redacts_secrets(
     let row = |a: &str| &rows.iter().find(|r| r["address"] == a).unwrap()["attributes_json"];
     assert_eq!(row("random_pet.gone"), &masked, "{rows:?}");
     assert_eq!(row("random_password.gone")["length"], "(sensitive value)");
-    b.add_pending_op(&oxid::state::models::PendingOp {
-        id: "op-redact".into(),
-        workspace_id: ws.clone(),
-        run_id: None,
-        address: r.address.clone(),
-        action: "update".into(),
-        planned_json: Some(attrs.to_string()),
-        created_at: chrono::Utc::now().to_rfc3339(),
-    })
+    b.add_pending_op(
+        &oxid::state::models::PendingOp {
+            id: "op-redact".into(),
+            workspace_id: ws.clone(),
+            run_id: None,
+            address: r.address.clone(),
+            action: "update".into(),
+            planned_json: Some(attrs.to_string()),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        },
+        H,
+    )
     .await
     .unwrap();
-    b.set_output(&ws, "", "pw", "\"hunter2-output\"", true, None)
+    b.set_output(&ws, "", "pw", "\"hunter2-output\"", true, H)
         .await
         .unwrap();
-    b.set_output(&ws, "", "plain", "\"shown\"", false, None)
+    b.set_output(&ws, "", "plain", "\"shown\"", false, H)
         .await
         .unwrap();
 
@@ -284,6 +290,7 @@ async fn check_query_redacts_secrets(
 /// quick (a guard against matching every string against every mark's values again).
 async fn check_query_redaction_scales(b: &dyn StateBackend) {
     let ws = b.create_workspace("scale").await.unwrap();
+    b.lock_all(&ws).await;
     let marks: Vec<String> = (0..20).map(|j| format!(r#"input["k{j}"]"#)).collect();
     for i in 0..200 {
         let input: serde_json::Map<String, serde_json::Value> = (0..200)
@@ -303,9 +310,9 @@ async fn check_query_redaction_scales(b: &dyn StateBackend) {
         let mut r = ResourceState::new(&ws, "terraform_data", &format!("r{i}"), &address);
         r.attributes_json = attrs.to_string();
         r.sensitive_attrs = marks.clone();
-        b.upsert_resource(&r).await.unwrap();
+        b.upsert(&r).await.unwrap();
         let stored = oxid::executor::engine::history_attributes(&attrs, &marks).unwrap();
-        b.record_resource_history(&ws, &address, "create", Some(&stored), None)
+        b.record_resource_history(&ws, &address, "create", Some(&stored), None, H)
             .await
             .unwrap();
     }
@@ -326,10 +333,11 @@ async fn check_query_redaction_scales(b: &dyn StateBackend) {
 /// Provider private data and the resource schema version round-trip through every write path.
 async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let mut r = ResourceState::new(&ws, "random_password", "p", "random_password.p");
     r.private = vec![0, 1, 2, 255];
     r.schema_version = Some(3);
-    b.upsert_resource(&r).await.unwrap();
+    b.upsert(&r).await.unwrap();
     let got = b.get_resource(&ws, &r.address).await.unwrap().unwrap();
     assert_eq!(got.private, vec![0, 1, 2, 255]);
     assert_eq!(got.schema_version, Some(3));
@@ -338,7 +346,7 @@ async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
     let mut next = got.clone();
     next.private = vec![];
     next.schema_version = Some(4);
-    b.upsert_resource_checked(&next, Some(got.version))
+    b.upsert_resource_checked(&next, Some(got.version), H)
         .await
         .unwrap();
     let got = &b.list_resources(&ws, &Default::default()).await.unwrap()[0];
@@ -354,7 +362,7 @@ async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
     let tfstate = r#"{"version":4,"resources":[{"mode":"managed","type":"aws_sqs_queue","name":"q",
         "provider":"provider[\"registry.terraform.io/hashicorp/aws\"]",
         "instances":[{"schema_version":1,"private":"eyJhIjoxfQ==","attributes":{"id":"q1"}}]}]}"#;
-    b.import_tfstate(&ws, tfstate).await.unwrap();
+    b.import_tfstate(&ws, tfstate, H).await.unwrap();
     let q = b
         .get_resource(&ws, "aws_sqs_queue.q")
         .await
@@ -369,6 +377,7 @@ async fn check_private_and_schema_version(b: &dyn StateBackend, ws_name: &str) {
             .replace("eyJhIjoxfQ==", "eyJhIjoyfQ==")
             .replace("\"schema_version\":1", "\"schema_version\":2"),
         None,
+        H,
     )
     .await
     .unwrap();
@@ -397,6 +406,7 @@ async fn addresses(b: &dyn StateBackend, ws: &str) -> Vec<String> {
 /// to: `for_each` keys quoted, `count` indexes bare, data sources prefixed with `data.`.
 async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let tfstate = r#"{"version":4,"resources":[
         {"mode":"managed","type":"null_resource","name":"x","instances":[
             {"index_key":"a","attributes":{"id":"1"}},{"index_key":"b","attributes":{"id":"2"}}]},
@@ -410,7 +420,7 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
         "null_resource.x[\"a\"]",
         "null_resource.x[\"b\"]",
     ];
-    b.import_tfstate(&ws, tfstate).await.unwrap();
+    b.import_tfstate(&ws, tfstate, H).await.unwrap();
     assert_eq!(addresses(b, &ws).await, want);
     let a = b
         .get_resource(&ws, "null_resource.x[\"a\"]")
@@ -419,7 +429,7 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
         .unwrap();
     assert_eq!(a.index_key.as_deref(), Some("a"));
     // Syncing the same state finds every row where it is: nothing removed or added.
-    let synced = b.sync_tfstate(&ws, tfstate, None).await.unwrap();
+    let synced = b.sync_tfstate(&ws, tfstate, None, H).await.unwrap();
     assert_eq!((synced.added, synced.removed), (0, 0));
     assert_eq!(addresses(b, &ws).await, want);
 }
@@ -430,6 +440,7 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
 /// pre-0.12 state has no `resources`, so nothing would be imported).
 async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let root = r#"{"mode":"managed","type":"random_id","name":"x","instances":[{"attributes":{"id":"root"}}]}"#;
     let cases = [
         (
@@ -477,9 +488,9 @@ async fn check_tfstate_refusals(b: &dyn StateBackend, ws_name: &str) {
         ),
     ];
     for (state, names) in &cases {
-        let e = b.import_tfstate(&ws, state).await.unwrap_err();
+        let e = b.import_tfstate(&ws, state, H).await.unwrap_err();
         assert!(format!("{e:#}").contains(names), "{e:#}");
-        let e = b.sync_tfstate(&ws, state, None).await.unwrap_err();
+        let e = b.sync_tfstate(&ws, state, None, H).await.unwrap_err();
         assert!(format!("{e:#}").contains(names), "{e:#}");
         assert!(addresses(b, &ws).await.is_empty(), "{state}");
     }
@@ -510,11 +521,12 @@ fn instances_state(serial: u64, instances: &[(&str, Option<u64>, &str)]) -> Stri
 /// next to the rows: that would track `i-1` twice, and the next plan would destroy it as `x`.
 async fn check_reimport_moved(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
-    b.import_tfstate(&ws, &instances_state(10, &[("x", None, "i-1")]))
+    b.lock_all(&ws).await;
+    b.import_tfstate(&ws, &instances_state(10, &[("x", None, "i-1")]), H)
         .await
         .unwrap();
     let moved = instances_state(11, &[("x", Some(0), "i-1"), ("y", None, "i-2")]);
-    let e = b.import_tfstate(&ws, &moved).await.unwrap_err();
+    let e = b.import_tfstate(&ws, &moved, H).await.unwrap_err();
     let e = format!("{e:#}");
     assert!(
         e.contains("aws_instance.x -> aws_instance.x[0] (aws_instance \"i-1\")")
@@ -525,7 +537,7 @@ async fn check_reimport_moved(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(addresses(b, &ws).await, ["aws_instance.x"]);
     // Another object at a new address is imported as before.
     let other = instances_state(11, &[("x", None, "i-1"), ("z", None, "i-3")]);
-    b.import_tfstate(&ws, &other).await.unwrap();
+    b.import_tfstate(&ws, &other, H).await.unwrap();
     assert_eq!(
         addresses(b, &ws).await,
         ["aws_instance.x", "aws_instance.z"]
@@ -536,7 +548,8 @@ async fn check_reimport_moved(b: &dyn StateBackend, ws_name: &str) {
 /// versions above every earlier one.
 async fn check_import_into_emptied_workspace(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
-    b.import_tfstate(&ws, &instances_state(50, &[("x", None, "i-1")]))
+    b.lock_all(&ws).await;
+    b.import_tfstate(&ws, &instances_state(50, &[("x", None, "i-1")]), H)
         .await
         .unwrap();
     let old = b
@@ -544,10 +557,10 @@ async fn check_import_into_emptied_workspace(b: &dyn StateBackend, ws_name: &str
         .await
         .unwrap()
         .unwrap();
-    b.delete_resource(&ws, "aws_instance.x").await.unwrap();
+    b.delete(&ws, "aws_instance.x").await.unwrap();
     let before = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
     assert!(before >= 50, "{before}");
-    b.import_tfstate(&ws, &instances_state(3, &[("x", None, "i-9")]))
+    b.import_tfstate(&ws, &instances_state(3, &[("x", None, "i-9")]), H)
         .await
         .unwrap();
     let after = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
@@ -565,13 +578,302 @@ async fn check_import_into_emptied_workspace(b: &dyn StateBackend, ws_name: &str
     );
 }
 
+/// A mirror's state: `aws_instance.x` (with a deposed object, with `deposed`) and `outputs`.
+fn mirror_state(serial: i64, outputs: serde_json::Value, deposed: bool) -> String {
+    let mut instances = vec![json!({"schema_version": 0, "attributes": {"id": "i-1"}})];
+    if deposed {
+        instances
+            .push(json!({"deposed": "00000001", "schema_version": 0, "attributes": {"id": "i-0"}}));
+    }
+    json!({
+        "version": 4, "serial": serial, "lineage": "l-mirror", "outputs": outputs,
+        "resources": [{
+            "mode": "managed", "type": "aws_instance", "name": "x",
+            "provider": "provider[\"registry.terraform.io/hashicorp/aws\"]",
+            "instances": instances,
+        }],
+    })
+    .to_string()
+}
+
+/// A sync leaves the outputs and deposed objects of the state it syncs, not those of earlier
+/// ones: a removed output (a password) or a deposed object the source destroyed is gone.
+async fn check_sync_prunes_outputs_and_deposed(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
+    let both = json!({
+        "kept": {"value": "a", "type": "string"},
+        "gone": {"value": "b", "type": "string"},
+    });
+    let deposed = || async {
+        let ops = b.list_pending_ops(&ws, H).await.unwrap();
+        ops.iter().filter(|o| o.action == "deposed").count()
+    };
+    let names = || async {
+        let outputs = b.list_outputs(&ws, None).await.unwrap();
+        outputs
+            .into_iter()
+            .map(|o| o.output_name)
+            .collect::<Vec<_>>()
+    };
+    b.sync_tfstate(&ws, &mirror_state(1, both.clone(), true), None, H)
+        .await
+        .unwrap();
+    assert_eq!(deposed().await, 1);
+    // Synced again: still once.
+    b.sync_tfstate(&ws, &mirror_state(2, both, true), None, H)
+        .await
+        .unwrap();
+    assert_eq!(deposed().await, 1);
+    assert_eq!(names().await, ["gone", "kept"]);
+    let kept = json!({"kept": {"value": "a", "type": "string"}});
+    b.sync_tfstate(&ws, &mirror_state(3, kept, false), None, H)
+        .await
+        .unwrap();
+    assert_eq!(deposed().await, 0);
+    assert_eq!(names().await, ["kept"]);
+}
+
+/// One state's lineage goes into one workspace: of two imports of it at once into two
+/// workspaces (`a` and `b` are two connections, as two processes have), each in its run,
+/// exactly one succeeds, and a sync into the other is refused too.
+async fn check_one_lineage_one_workspace(a: &dyn StateBackend, b: &dyn StateBackend) {
+    let wa = a.create_workspace("a").await.unwrap();
+    a.lock_all(&wa).await;
+    let wb = a.create_workspace("b").await.unwrap();
+    a.lock_all(&wb).await;
+    let source = RunProvenance {
+        details: Some(json!({"state_source": {"lineage": "l-mirror"}})),
+        ..prov(H, None)
+    };
+    for ws in [&wa, &wb] {
+        a.start_run(ws, "import", 0, &source).await.unwrap();
+    }
+    let state = mirror_state(1, json!({}), false);
+    let (ra, rb) = tokio::join!(
+        a.import_tfstate(&wa, &state, H),
+        b.import_tfstate(&wb, &state, H)
+    );
+    let (loser, e) = match (ra, rb) {
+        (Ok(_), Err(e)) => (&wb, e),
+        (Err(e), Ok(_)) => (&wa, e),
+        (ra, rb) => panic!("{:?} {:?}", ra.map(drop), rb.map(drop)),
+    };
+    assert!(
+        format!("{e:#}").contains("is already imported as workspace"),
+        "{e:#}"
+    );
+    assert_eq!(a.count_resources(loser).await.unwrap(), 0);
+    let e = b.sync_tfstate(loser, &state, None, H).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("is already imported as workspace"),
+        "{e:#}"
+    );
+}
+
+/// Every state write is fenced: once the lease of holder `A` (its workspace lock) has expired,
+/// no mutating call of `A`'s succeeds, and nothing changes (the serial stays).
+async fn check_lost_lease_writes_nothing(b: &dyn StateBackend) {
+    use oxid::state::models::{
+        BatchWrite, ChangeCommit, JournalClear, Move, PendingOp, Pin, RowWrite,
+    };
+    let ws = b.create_workspace("ws").await.unwrap();
+    let all = s(&[WORKSPACE_LOCK_ADDRESS]);
+    let lease = b.acquire_locks(&ws, &all, "A", 600).await.unwrap();
+    let mut r = ResourceState::new(&ws, "t", "a", "t.a");
+    r.provider_source = "hashicorp/aws".into();
+    let v = b.upsert_resource_checked(&r, None, "A").await.unwrap();
+    let op = |address: &str| PendingOp {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: ws.clone(),
+        run_id: None,
+        address: address.into(),
+        action: "update".into(),
+        planned_json: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let journaled = op("t.a");
+    b.add_pending_op(&journaled, "A").await.unwrap();
+    b.set_output(&ws, "", "o", "1", false, "A").await.unwrap();
+    let id = b.get_resource(&ws, "t.a").await.unwrap().unwrap().id;
+    // The lease ends: released, then held again with a TTL that runs out.
+    let ids: Vec<String> = lease.into_iter().map(|l| l.lock_id).collect();
+    b.release_locks(&ids).await.unwrap();
+    b.acquire_locks(&ws, &all, "A", 1).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let serial = b.workspace_serial(&ws).await.unwrap();
+
+    let state = mirror_state(1, json!({"o": {"value": "2", "type": "string"}}), false);
+    let mut changed = r.clone();
+    changed.attributes_json = r#"{"id":"2"}"#.into();
+    let change = ChangeCommit {
+        workspace_id: &ws,
+        address: "t.a",
+        run_id: None,
+        write: RowWrite::Upsert(&changed, Some(v)),
+        history_action: "update",
+        history_attributes: None,
+        clears: JournalClear::Nothing,
+        journal: None,
+    };
+    let moves = [Move {
+        from: "t.a".into(),
+        to: "t.b".into(),
+        expected_version: v,
+        revision: None,
+    }];
+    let pin = Pin {
+        commit: "c".into(),
+        tree: None,
+        advance: false,
+    };
+    let outputs = [(
+        "o".to_string(),
+        "3".to_string(),
+        false,
+        "\"string\"".to_string(),
+    )];
+    let (new_op, deps) = (op("t.a"), [(id.clone(), "explicit".to_string())]);
+    let writes: Vec<(&str, anyhow::Result<()>)> = vec![
+        (
+            "set_workspace_pin",
+            b.set_workspace_pin(&ws, Some(&pin), None, "A")
+                .await
+                .map(drop),
+        ),
+        (
+            "set_workspace_lineage",
+            b.set_workspace_lineage(&ws, "l", 99, "A").await,
+        ),
+        (
+            "set_dependencies",
+            b.set_dependencies(&id, &deps, "A").await,
+        ),
+        (
+            "upsert_resource_checked",
+            b.upsert_resource_checked(&changed, Some(v), "A")
+                .await
+                .map(drop),
+        ),
+        (
+            "delete_resource_checked",
+            b.delete_resource_checked(&ws, "t.a", v, "A").await,
+        ),
+        (
+            "move_resources",
+            b.move_resources(&ws, &moves, "A").await.map(drop),
+        ),
+        ("add_pending_op", b.add_pending_op(&new_op, "A").await),
+        (
+            "clear_pending_ops",
+            b.clear_pending_ops(&ws, "t.a", true, "A").await.map(drop),
+        ),
+        (
+            "remove_pending_op",
+            b.remove_pending_op(&journaled.id, "A").await,
+        ),
+        (
+            "commit_change",
+            b.commit_change(&change, "A").await.map(drop),
+        ),
+        (
+            "commit_batch",
+            b.commit_batch(&[BatchWrite::Change(change)], "A")
+                .await
+                .map(drop),
+        ),
+        (
+            "replace_provider",
+            b.replace_provider(&ws, "hashicorp/aws", "example.com/a/aws", None, "A")
+                .await
+                .map(drop),
+        ),
+        (
+            "record_resource_provider",
+            b.record_resource_provider(&ws, "t.a", "hashicorp/aws", "x/aws", "A")
+                .await,
+        ),
+        (
+            "record_resource_history",
+            b.record_resource_history(&ws, "t.a", "update", None, None, "A")
+                .await,
+        ),
+        (
+            "set_output",
+            b.set_output(&ws, "", "o", "2", false, "A").await,
+        ),
+        ("retain_outputs", b.retain_outputs(&ws, "", &[], "A").await),
+        ("clear_outputs", b.clear_outputs(&ws, "", "A").await),
+        (
+            "set_outputs_if_serial",
+            b.set_outputs_if_serial(&ws, &outputs, "A", serial)
+                .await
+                .map(drop),
+        ),
+        (
+            "import_tfstate",
+            b.import_tfstate(&ws, &state, "A").await.map(drop),
+        ),
+        (
+            "sync_tfstate",
+            b.sync_tfstate(&ws, &state, None, "A").await.map(drop),
+        ),
+    ];
+    for (call, written) in writes {
+        let e = written
+            .err()
+            .unwrap_or_else(|| panic!("{call} wrote after the lease was lost"));
+        assert!(
+            matches!(
+                e.downcast_ref::<StateError>(),
+                Some(StateError::NotLocked { .. })
+            ),
+            "{call}: {e:#}"
+        );
+    }
+    assert_eq!(b.workspace_serial(&ws).await.unwrap(), serial);
+    let row = b.get_resource(&ws, "t.a").await.unwrap().unwrap();
+    assert_eq!(
+        (row.version, row.provider_source.as_str()),
+        (v, "hashicorp/aws")
+    );
+    assert_eq!(b.list_pending_ops(&ws, "A").await.unwrap().len(), 1);
+    assert_eq!(
+        b.get_output(&ws, "", "o")
+            .await
+            .unwrap()
+            .unwrap()
+            .output_value,
+        "1"
+    );
+    assert!(b.get_workspace("ws").await.unwrap().unwrap().pin.is_none());
+}
+
+/// Re-importing a state whose output became sensitive stores it sensitive.
+async fn check_reimport_output_sensitive(b: &dyn StateBackend, ws_name: &str) {
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
+    let plain = json!({"o": {"value": "v", "type": "string"}});
+    b.import_tfstate(&ws, &mirror_state(1, plain, false), H)
+        .await
+        .unwrap();
+    let secret = json!({"o": {"value": "v", "type": "string", "sensitive": true}});
+    b.import_tfstate(&ws, &mirror_state(2, secret, false), H)
+        .await
+        .unwrap();
+    let o = b.get_output(&ws, "", "o").await.unwrap().unwrap();
+    assert!(o.sensitive, "{o:?}");
+    assert_eq!(o.output_value, "\"v\"");
+}
+
 async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let serial0 = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
     let mut r = ResourceState::new(&ws, "aws_s3_bucket", "a", "aws_s3_bucket.a");
 
-    assert_eq!(b.upsert_resource_checked(&r, None).await.unwrap(), 1);
-    let e = b.upsert_resource_checked(&r, None).await.unwrap_err();
+    assert_eq!(b.upsert_resource_checked(&r, None, H).await.unwrap(), 1);
+    let e = b.upsert_resource_checked(&r, None, H).await.unwrap_err();
     assert!(matches!(
         state_err(&e),
         StateError::StaleResource {
@@ -582,8 +884,8 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     ));
 
     r.attributes_json = r#"{"id":"x"}"#.into();
-    assert_eq!(b.upsert_resource_checked(&r, Some(1)).await.unwrap(), 2);
-    let e = b.upsert_resource_checked(&r, Some(1)).await.unwrap_err();
+    assert_eq!(b.upsert_resource_checked(&r, Some(1), H).await.unwrap(), 2);
+    let e = b.upsert_resource_checked(&r, Some(1), H).await.unwrap_err();
     assert!(matches!(
         state_err(&e),
         StateError::StaleResource {
@@ -593,14 +895,14 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
         }
     ));
     let e = ResourceState::new(&ws, "aws_s3_bucket", "zz", "aws_s3_bucket.zz");
-    let err = b.upsert_resource_checked(&e, Some(3)).await.unwrap_err();
+    let err = b.upsert_resource_checked(&e, Some(3), H).await.unwrap_err();
     assert!(matches!(
         state_err(&err),
         StateError::StaleResource { actual: None, .. }
     ));
 
     // Unchecked writes bump the version too.
-    b.upsert_resource(&r).await.unwrap();
+    b.upsert(&r).await.unwrap();
     let got = b
         .get_resource(&ws, "aws_s3_bucket.a")
         .await
@@ -618,7 +920,7 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
     assert!(b.get_resource_versions(&ws, &[]).await.unwrap().is_empty());
 
     let e = b
-        .delete_resource_checked(&ws, "aws_s3_bucket.a", 2)
+        .delete_resource_checked(&ws, "aws_s3_bucket.a", 2, H)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -628,7 +930,7 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
             ..
         }
     ));
-    b.delete_resource_checked(&ws, "aws_s3_bucket.a", 3)
+    b.delete_resource_checked(&ws, "aws_s3_bucket.a", 3, H)
         .await
         .unwrap();
     assert!(b
@@ -650,11 +952,11 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
             .await
             .unwrap()
             .map_or(3, |r| r.version);
-        b.delete_resource(&ws, "aws_s3_bucket.a").await.unwrap();
+        b.delete(&ws, "aws_s3_bucket.a").await.unwrap();
         if checked {
-            b.upsert_resource_checked(&r, None).await.unwrap();
+            b.upsert_resource_checked(&r, None, H).await.unwrap();
         } else {
-            b.upsert_resource(&r).await.unwrap();
+            b.upsert(&r).await.unwrap();
         }
         let again = b
             .get_resource(&ws, "aws_s3_bucket.a")
@@ -669,14 +971,15 @@ async fn check_versions(b: &dyn StateBackend, ws_name: &str) {
 /// object at both addresses) or none.
 async fn check_move(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let mut r = ResourceState::new(&ws, "null_resource", "x", "null_resource.x");
     r.attributes_json = r#"{"id":"1"}"#.into();
-    let v = b.upsert_resource_checked(&r, None).await.unwrap();
-    b.record_resource_history(&ws, "null_resource.x", "create", None, None)
+    let v = b.upsert_resource_checked(&r, None, H).await.unwrap();
+    b.record_resource_history(&ws, "null_resource.x", "create", None, None, H)
         .await
         .unwrap();
     let taken = ResourceState::new(&ws, "null_resource", "y", "null_resource.y");
-    b.upsert_resource_checked(&taken, None).await.unwrap();
+    b.upsert_resource_checked(&taken, None, H).await.unwrap();
     let serial0 = b.get_workspace(ws_name).await.unwrap().unwrap().serial;
 
     // A stale version or a taken destination changes nothing.
@@ -688,12 +991,13 @@ async fn check_move(b: &dyn StateBackend, ws_name: &str) {
             "x",
             Some("0"),
             v + 1,
+            H,
         )
         .await
         .unwrap_err();
     assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
     let e = b
-        .move_resource(&ws, "null_resource.x", "null_resource.y", "y", None, v)
+        .move_resource(&ws, "null_resource.x", "null_resource.y", "y", None, v, H)
         .await
         .unwrap_err();
     assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
@@ -710,6 +1014,7 @@ async fn check_move(b: &dyn StateBackend, ws_name: &str) {
             "x",
             Some("0"),
             v,
+            H,
         )
         .await
         .unwrap();
@@ -853,7 +1158,8 @@ fn assert_held(r: anyhow::Result<Vec<oxid::state::models::Lock>>) {
 
 async fn check_query_read_only(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
-    b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+    b.lock_all(&ws).await;
+    b.upsert(&ResourceState::new(&ws, "t", "n", "t.n"))
         .await
         .unwrap();
     for sql in [
@@ -942,7 +1248,7 @@ async fn check_locked_by_others(b: &dyn StateBackend, ws_name: &str) {
         (&other, "b", Some(&alive)),
     ];
     for (workspace_id, address, run_id) in rows {
-        b.add_pending_op(&oxid::state::models::PendingOp {
+        b.journal(&oxid::state::models::PendingOp {
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: workspace_id.clone(),
             run_id: run_id.cloned(),
@@ -967,7 +1273,7 @@ async fn check_locked_by_others(b: &dyn StateBackend, ws_name: &str) {
 }
 
 async fn pending_addresses(b: &dyn StateBackend, ws: &str) -> Vec<String> {
-    let ops = b.list_pending_ops(ws, "me").await.unwrap();
+    let ops = b.list_pending_ops(ws, H).await.unwrap();
     ops.into_iter().map(|p| p.address).collect()
 }
 
@@ -985,21 +1291,18 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
         planned_json: Some(r#"{"id":null}"#.into()),
         created_at: chrono::Utc::now().to_rfc3339(),
     };
-    b.add_pending_op(&op("a")).await.unwrap();
-    b.add_pending_op(&op("b")).await.unwrap();
+    b.journal(&op("a")).await.unwrap();
+    b.journal(&op("b")).await.unwrap();
     assert_eq!(pending_addresses(b, &ws).await, ["a", "b"]);
-    let got = &b.list_pending_ops(&ws, "me").await.unwrap()[0];
+    let got = &b.list_pending_ops(&ws, H).await.unwrap()[0];
     assert_eq!(got.planned_json.as_deref(), Some(r#"{"id":null}"#));
     assert_eq!(got.run_id.as_deref(), Some("run1"));
     // An address another holder locks is a run at work on it: not left behind. One the
     // caller locks itself is.
     let held = b.acquire_locks(&ws, &s(&["b"]), "h", 60).await.unwrap();
     assert_eq!(pending_addresses(b, &ws).await, ["a"]);
-    let mine = b.acquire_locks(&ws, &s(&["a"]), "me", 60).await.unwrap();
+    b.acquire_locks(&ws, &s(&["a", "c"]), H, 60).await.unwrap();
     assert_eq!(pending_addresses(b, &ws).await, ["a"]);
-    b.release_locks(&mine.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
-        .await
-        .unwrap();
 
     // The row, its history and the end of its journal commit together.
     let r = ResourceState::new(&ws, "t", "a", "a");
@@ -1014,7 +1317,7 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
         journal: None,
     };
     let v = b
-        .commit_change(&commit(RowWrite::Upsert(&r, None), "create"), None)
+        .commit_change(&commit(RowWrite::Upsert(&r, None), "create"), H)
         .await
         .unwrap()
         .unwrap();
@@ -1026,9 +1329,9 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(history[0].run_id.as_deref(), Some("run1"));
 
     // A stale write saves nothing: no history, the journal stays.
-    b.add_pending_op(&op("a")).await.unwrap();
+    b.add_pending_op(&op("a"), H).await.unwrap();
     let e = b
-        .commit_change(&commit(RowWrite::Upsert(&r, Some(v + 100)), "update"), None)
+        .commit_change(&commit(RowWrite::Upsert(&r, Some(v + 100)), "update"), H)
         .await
         .unwrap_err();
     assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
@@ -1036,19 +1339,19 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert_eq!(pending_addresses(b, &ws).await, ["a"]);
 
     let e = b
-        .commit_change(&commit(RowWrite::Delete(v + 1), "delete"), None)
+        .commit_change(&commit(RowWrite::Delete(v + 1), "delete"), H)
         .await
         .unwrap_err();
     assert!(matches!(state_err(&e), StateError::StaleResource { .. }));
     assert_eq!(
-        b.commit_change(&commit(RowWrite::Delete(v), "delete"), None)
+        b.commit_change(&commit(RowWrite::Delete(v), "delete"), H)
             .await
             .unwrap(),
         None
     );
     assert!(b.get_resource(&ws, "a").await.unwrap().is_none());
     assert!(pending_addresses(b, &ws).await.is_empty());
-    b.commit_change(&commit(RowWrite::Keep, "replace-destroy"), None)
+    b.commit_change(&commit(RowWrite::Keep, "replace-destroy"), H)
         .await
         .unwrap();
     assert_eq!(b.get_resource_history(&ws, "a", 10).await.unwrap().len(), 3);
@@ -1056,8 +1359,8 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     // Clearing one operation leaves another run's at the address; a commit can journal the
     // next one (a replacement's old object) with it; an operation is removed by id.
     let (first, second, next) = (op("c"), op("c"), op("c"));
-    b.add_pending_op(&first).await.unwrap();
-    b.add_pending_op(&second).await.unwrap();
+    b.add_pending_op(&first, H).await.unwrap();
+    b.add_pending_op(&second, H).await.unwrap();
     b.commit_change(
         &ChangeCommit {
             address: "c",
@@ -1065,7 +1368,7 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
             journal: Some(&next),
             ..commit(RowWrite::Keep, "create")
         },
-        None,
+        H,
     )
     .await
     .unwrap();
@@ -1076,31 +1379,33 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     };
     let mut want = vec![second.id.clone(), next.id.clone()];
     want.sort();
-    assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
+    assert_eq!(ids(b.list_pending_ops(&ws, H).await.unwrap()), want);
     b.commit_change(
         &ChangeCommit {
             address: "c",
             clears: JournalClear::Nothing,
             ..commit(RowWrite::Keep, "update")
         },
-        None,
+        H,
     )
     .await
     .unwrap();
-    assert_eq!(ids(b.list_pending_ops(&ws, "me").await.unwrap()), want);
-    b.remove_pending_op(&second.id).await.unwrap();
+    assert_eq!(ids(b.list_pending_ops(&ws, H).await.unwrap()), want);
+    b.remove_pending_op(&second.id, H).await.unwrap();
     assert_eq!(
-        ids(b.list_pending_ops(&ws, "me").await.unwrap()),
+        ids(b.list_pending_ops(&ws, H).await.unwrap()),
         std::slice::from_ref(&next.id)
     );
-    b.clear_pending_ops(&ws, "c").await.unwrap();
+    b.clear_pending_ops(&ws, "c", true, H).await.unwrap();
 
     b.release_locks(&held.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
         .await
         .unwrap();
     assert_eq!(pending_addresses(b, &ws).await, ["b"]);
-    assert_eq!(b.clear_pending_ops(&ws, "b").await.unwrap(), 1);
+    b.acquire_locks(&ws, &s(&["b"]), H, 60).await.unwrap();
+    assert_eq!(b.clear_pending_ops(&ws, "b", true, H).await.unwrap(), 1);
     assert!(pending_addresses(b, &ws).await.is_empty());
+    b.release_holder(&ws, H).await.unwrap();
 
     // A dead holder: its locks go and its running runs become crashed; others stay.
     let run = b
@@ -1130,10 +1435,105 @@ async fn check_journal_and_holders(b: &dyn StateBackend, ws_name: &str) {
     assert!(dead.completed_at.is_none());
 }
 
+/// Clearing an address's operations (`state pending clear`, a commit's `JournalClear::Address`)
+/// keeps the objects journaled there (deposed, replace-destroy: they still exist and no row
+/// tracks them) unless `all`; any commit of an address also ends the updates and deletes that
+/// runs which crashed left there, but not their creates, nor a running run's rows.
+async fn check_journal_keeps_objects(b: &dyn StateBackend, ws_name: &str) {
+    use oxid::state::models::{ChangeCommit, JournalClear, PendingOp, RowWrite};
+    let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
+    let op = |address: &str, action: &str, run: &str| PendingOp {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: ws.clone(),
+        run_id: Some(run.into()),
+        address: address.into(),
+        action: action.into(),
+        planned_json: Some(r#"{"id":"old"}"#.into()),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let actions = |address: &'static str| {
+        let ws = ws.clone();
+        async move {
+            let mut v: Vec<String> = (b.list_pending_ops(&ws, H).await.unwrap().into_iter())
+                .filter(|o| o.address == address)
+                .map(|o| o.action)
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    b.add_pending_op(&op("a", "replace-create", "r1"), H)
+        .await
+        .unwrap();
+    b.add_pending_op(&op("a", "replace-destroy", "r1"), H)
+        .await
+        .unwrap();
+    b.add_pending_op(&op("a", "deposed", "r1"), H)
+        .await
+        .unwrap();
+    assert_eq!(b.clear_pending_ops(&ws, "a", false, H).await.unwrap(), 1);
+    assert_eq!(actions("a").await, ["deposed", "replace-destroy"]);
+    b.add_pending_op(&op("a", "create", "r1"), H).await.unwrap();
+    let r = ResourceState::new(&ws, "t", "a", "a");
+    let commit = |address, run_id, clears| ChangeCommit {
+        workspace_id: &ws,
+        address,
+        run_id,
+        write: RowWrite::Upsert(&r, None),
+        history_action: "import",
+        history_attributes: None,
+        clears,
+        journal: None,
+    };
+    b.commit_change(&commit("a", Some("r2"), JournalClear::Address), H)
+        .await
+        .unwrap();
+    assert_eq!(actions("a").await, ["deposed", "replace-destroy"]);
+    assert_eq!(b.clear_pending_ops(&ws, "a", true, H).await.unwrap(), 2);
+    assert!(actions("a").await.is_empty());
+
+    // A run that crashed (its process is known gone) left an update, a delete and a create at
+    // `t.b`, and a running run a delete: a later commit there ends the first two.
+    let crashed = b
+        .start_run(&ws, "apply", 1, &prov("gone", None))
+        .await
+        .unwrap();
+    b.release_holder(&ws, "gone").await.unwrap();
+    let running = b
+        .start_run(&ws, "apply", 1, &prov("alive", None))
+        .await
+        .unwrap();
+    for (action, run) in [
+        ("update", &crashed),
+        ("delete", &crashed),
+        ("create", &crashed),
+        ("delete", &running),
+    ] {
+        b.add_pending_op(&op("t.b", action, run), H).await.unwrap();
+    }
+    let rb = ResourceState::new(&ws, "t", "b", "t.b");
+    b.commit_change(
+        &ChangeCommit {
+            address: "t.b",
+            write: RowWrite::Upsert(&rb, None),
+            ..commit("t.b", Some("r3"), JournalClear::Nothing)
+        },
+        H,
+    )
+    .await
+    .unwrap();
+    assert_eq!(actions("t.b").await, ["create", "delete"]);
+    let left = b.list_pending_ops(&ws, H).await.unwrap();
+    let delete = left.iter().find(|o| o.action == "delete").unwrap();
+    assert_eq!(delete.run_id.as_deref(), Some(running.as_str()));
+}
+
 /// `commit_batch`: every write in one transaction, all or none.
 async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
     use oxid::state::models::{BatchWrite, ChangeCommit, JournalClear, PendingOp, RowWrite};
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let op = |address: &str| PendingOp {
         id: uuid::Uuid::new_v4().to_string(),
         workspace_id: ws.clone(),
@@ -1152,7 +1552,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
     op_c.planned_json = Some(
         serde_json::json!({"id": oxid::executor::unknown::UNKNOWN_SENTINEL, "n": 1}).to_string(),
     );
-    b.add_pending_op(&op_a).await.unwrap();
+    b.add_pending_op(&op_a, H).await.unwrap();
     let change = |address, write, clears| ChangeCommit {
         workspace_id: &ws,
         address,
@@ -1185,7 +1585,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
             JournalClear::Nothing,
         )),
     ];
-    let e = b.commit_batch(&stale, None).await.unwrap_err();
+    let e = b.commit_batch(&stale, H).await.unwrap_err();
     assert!(
         matches!(
             e.downcast_ref::<StateError>(),
@@ -1207,7 +1607,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
             JournalClear::Nothing,
         )),
     ];
-    let versions = b.commit_batch(&good, None).await.unwrap();
+    let versions = b.commit_batch(&good, H).await.unwrap();
     assert_eq!(versions.len(), 3);
     assert_eq!(versions[0], None);
     let va = b.get_resource(&ws, "a").await.unwrap().unwrap().version;
@@ -1227,8 +1627,8 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
         BatchWrite::Change(change("c", RowWrite::Keep, JournalClear::Address)),
         BatchWrite::Journal(&op_c2),
     ];
-    b.commit_batch(&ordered, None).await.unwrap();
-    let pending = b.list_pending_ops(&ws, "me").await.unwrap();
+    b.commit_batch(&ordered, H).await.unwrap();
+    let pending = b.list_pending_ops(&ws, H).await.unwrap();
     let ids: Vec<&str> = pending.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, [op_c2.id.as_str()]);
 }
@@ -1238,6 +1638,7 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
 async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
     use oxid::state::models::ResourceResult;
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let run = b
         .start_run(&ws, "apply", 2, &prov("me", None))
         .await
@@ -1286,6 +1687,7 @@ async fn check_run_results(b: &dyn StateBackend, ws_name: &str) {
 /// refusals and 60 plans is still among the last 50 runs (so it is still reaped).
 async fn check_agent_and_refused_runs(b: &dyn StateBackend, ws_name: &str) {
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     assert!(b.get_latest_run(&ws).await.unwrap().is_none());
     let crashed = b
         .start_run(&ws, "apply", 1, &prov("gone", Some("agent-a")))
@@ -1450,6 +1852,7 @@ async fn provenance_row(b: &dyn StateBackend, id: &str) -> serde_json::Value {
 /// workspace has run.
 async fn check_run_provenance(b: &dyn StateBackend, ws_name: &str, db_user: Option<&str>) {
     let ws = b.create_workspace(ws_name).await.unwrap();
+    b.lock_all(&ws).await;
     let p = full_prov("prov-holder");
     let check = |row: &serde_json::Value| {
         let field = |c: &str| row[c].as_str().map(String::from);
@@ -1637,6 +2040,7 @@ async fn sqlite_plan_run_never_waits() {
     let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
     b.initialize().await.unwrap();
     let ws = b.create_workspace("ws").await.unwrap();
+    b.lock_all(&ws).await;
     let other = rusqlite::Connection::open(&path).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     let started = std::time::Instant::now();
@@ -1720,14 +2124,10 @@ async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name:
     };
 
     // Unlocked (or another holder's lock): refused, nothing written.
-    not_locked(
-        a.commit_change(&change(&r1, None), Some("A"))
-            .await
-            .unwrap_err(),
-    );
+    not_locked(a.commit_change(&change(&r1, None), "A").await.unwrap_err());
     a.acquire_locks(&ws, &s(&["x"]), "A", 600).await.unwrap();
     let v = a
-        .commit_change(&change(&r1, None), Some("A"))
+        .commit_change(&change(&r1, None), "A")
         .await
         .unwrap()
         .unwrap();
@@ -1736,19 +2136,19 @@ async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name:
     assert!(b.force_unlock("x", &ws).await.unwrap());
     let b_locks = ids(b.acquire_locks(&ws, &s(&["x"]), "B", 600).await.unwrap());
     not_locked(
-        a.commit_change(&change(&r2, Some(v)), Some("A"))
+        a.commit_change(&change(&r2, Some(v)), "A")
             .await
             .unwrap_err(),
     );
     not_locked(
-        a.commit_batch(&[BatchWrite::Journal(&op)], Some("A"))
+        a.commit_batch(&[BatchWrite::Journal(&op)], "A")
             .await
             .unwrap_err(),
     );
     assert_eq!(b.get_resource(&ws, "x").await.unwrap().unwrap().version, v);
     assert!(b.list_pending_ops(&ws, "B").await.unwrap().is_empty());
     let v2 = b
-        .commit_change(&change(&r3, Some(v)), Some("B"))
+        .commit_change(&change(&r3, Some(v)), "B")
         .await
         .unwrap()
         .unwrap();
@@ -1758,7 +2158,7 @@ async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name:
     let a_locks = ids(a.acquire_locks(&ws, &s(&["x"]), "A", 1).await.unwrap());
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     not_locked(
-        a.commit_change(&change(&r4, Some(v2)), Some("A"))
+        a.commit_change(&change(&r4, Some(v2)), "A")
             .await
             .unwrap_err(),
     );
@@ -1775,19 +2175,15 @@ async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name:
         other => panic!("expected NotLocked, got {other:?}"),
     };
     out_lost(
-        a.set_output(&ws, "", "o", "1", false, Some("A"))
+        a.set_output(&ws, "", "o", "1", false, "A")
             .await
             .unwrap_err(),
     );
-    out_lost(a.retain_outputs(&ws, "", &[], Some("A")).await.unwrap_err());
+    out_lost(a.retain_outputs(&ws, "", &[], "A").await.unwrap_err());
     assert!(b.list_outputs(&ws, None).await.unwrap().is_empty());
     let z = ids(a.acquire_locks(&ws, &s(&["z"]), "A", 600).await.unwrap());
-    a.set_output(&ws, "", "o", "1", false, Some("A"))
-        .await
-        .unwrap();
-    a.retain_outputs(&ws, "", &s(&["o"]), Some("A"))
-        .await
-        .unwrap();
+    a.set_output(&ws, "", "o", "1", false, "A").await.unwrap();
+    a.retain_outputs(&ws, "", &s(&["o"]), "A").await.unwrap();
     assert_eq!(b.list_outputs(&ws, None).await.unwrap().len(), 1);
     a.release_locks(&z).await.unwrap();
 
@@ -1807,7 +2203,7 @@ async fn check_commit_fence(a: &dyn StateBackend, b: &dyn StateBackend, ws_name:
             BatchWrite::Journal(&op),
             BatchWrite::Change(change(&r5, Some(v2))),
         ],
-        Some("A"),
+        "A",
     )
     .await
     .unwrap();
@@ -1862,7 +2258,7 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
     for (address, provider) in stored {
         let mut r = ResourceState::new(&ws, "t", address, address);
         r.provider_source = provider.into();
-        b.upsert_resource(&r).await.unwrap();
+        b.upsert(&r).await.unwrap();
     }
     let rows = async || -> Vec<(String, String, i64)> {
         let mut rows: Vec<_> = b
@@ -1893,13 +2289,13 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
         ("hashicorp/aws", "bad\nhost/a/b"),
         ("hashicorp/aws", "a/b]c"),
     ] {
-        b.replace_provider(&ws, from, to, None, None)
+        b.replace_provider(&ws, from, to, None, H)
             .await
             .unwrap_err();
     }
     // No match, or the same provider: nothing changes.
     let none = b
-        .replace_provider(&ws, "hashicorp/google", to, None, None)
+        .replace_provider(&ws, "hashicorp/google", to, None, H)
         .await
         .unwrap();
     assert!(none.is_empty());
@@ -1909,7 +2305,7 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
             "hashicorp/aws",
             "registry.terraform.io/hashicorp/aws",
             None,
-            None,
+            H,
         )
         .await
         .unwrap();
@@ -1922,7 +2318,7 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
     let other = ids(b.acquire_locks(&ws, &all[..1], "B", 600).await.unwrap());
     let rest = ids(b.acquire_locks(&ws, &all[1..], "A", 600).await.unwrap());
     not_locked(
-        b.replace_provider(&ws, "hashicorp/aws", to, None, Some("A"))
+        b.replace_provider(&ws, "hashicorp/aws", to, None, "A")
             .await
             .unwrap_err(),
     );
@@ -1931,7 +2327,7 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
     // Locks on some of the addresses only: refused, none of them written.
     let some = ids(b.acquire_locks(&ws, &all[..7], "A", 600).await.unwrap());
     not_locked(
-        b.replace_provider(&ws, "hashicorp/aws", to, None, Some("A"))
+        b.replace_provider(&ws, "hashicorp/aws", to, None, "A")
             .await
             .unwrap_err(),
     );
@@ -1940,7 +2336,7 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
     let expired = ids(b.acquire_locks(&ws, &all, "A", 1).await.unwrap());
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     not_locked(
-        b.replace_provider(&ws, "hashicorp/aws", to, None, Some("A"))
+        b.replace_provider(&ws, "hashicorp/aws", to, None, "A")
             .await
             .unwrap_err(),
     );
@@ -1963,7 +2359,7 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
             "registry.terraform.io/hashicorp/aws",
             to,
             Some(&run),
-            Some("A"),
+            "A",
         )
         .await
         .unwrap();
@@ -2021,7 +2417,7 @@ async fn check_replace_provider(b: &dyn StateBackend, ws_name: &str) {
         .await
         .unwrap());
     let moved = b
-        .replace_provider(&ws, "hashicorp/random", "acme/random", None, Some("A"))
+        .replace_provider(&ws, "hashicorp/random", "acme/random", None, "A")
         .await
         .unwrap();
     b.release_locks(&whole).await.unwrap();
@@ -2111,12 +2507,13 @@ async fn check_replace_provider_short_rows(b: &dyn StateBackend) {
         ("short", "hashicorp/aws", ["s1", "s2", "tf"]),
     ] {
         let ws = b.create_workspace(ws_name).await.unwrap();
+        b.lock_all(&ws).await;
         for (address, provider) in stored {
             let mut r = ResourceState::new(&ws, "t", address, address);
             r.provider_source = provider.into();
-            b.upsert_resource(&r).await.unwrap();
+            b.upsert(&r).await.unwrap();
         }
-        let changed = b.replace_provider(&ws, from, to, None, None).await.unwrap();
+        let changed = b.replace_provider(&ws, from, to, None, H).await.unwrap();
         let mut want = s(&moved);
         want.sort();
         assert_eq!(changed, want, "{ws_name}");
@@ -2132,14 +2529,14 @@ async fn check_replace_provider_short_rows(b: &dyn StateBackend) {
             .unwrap();
         let mut r = ResourceState::new(&ws2, "t", "s", "s");
         r.provider_source = "hashicorp/aws".into();
-        b.upsert_resource(&r).await.unwrap();
+        b.upsert(&r).await.unwrap();
         let none = b
             .replace_provider(
                 &ws2,
                 "registry.opentofu.org/hashicorp/aws",
                 "hashicorp/aws",
                 None,
-                None,
+                H,
             )
             .await
             .unwrap();
@@ -2167,7 +2564,13 @@ async fn check_migrate(b: &dyn StateBackend, version: impl AsyncFn() -> i64, fro
     // A write on the migrated schema.
     let mut next = a.clone();
     next.attributes_json = r#"{"id":"y"}"#.into();
-    assert_eq!(b.upsert_resource_checked(&next, Some(7)).await.unwrap(), 8);
+    b.acquire_locks("w1", &s(&["random_pet.a"]), H, 60)
+        .await
+        .unwrap();
+    assert_eq!(
+        b.upsert_resource_checked(&next, Some(7), H).await.unwrap(),
+        8
+    );
 }
 
 #[tokio::test]
@@ -2224,6 +2627,7 @@ async fn sqlite() -> SqliteBackend {
 async fn check_revisions(b: &dyn StateBackend) {
     use oxid::state::models::{ChangeCommit, JournalClear, Move, Pin, Revision, RowWrite};
     let ws = b.create_workspace("rev").await.unwrap();
+    b.lock_all(&ws).await;
     let rev = |c: &str| Revision {
         commit: Some(c.repeat(40)),
         dirty: Some(false),
@@ -2234,7 +2638,7 @@ async fn check_revisions(b: &dyn StateBackend) {
     };
     let mut r = ResourceState::new(&ws, "terraform_data", "a", "terraform_data.a");
     r.revision = rev("a");
-    b.upsert_resource(&r).await.unwrap();
+    b.upsert(&r).await.unwrap();
     let got = b
         .get_resource(&ws, "terraform_data.a")
         .await
@@ -2245,7 +2649,7 @@ async fn check_revisions(b: &dyn StateBackend) {
     let mut next = got.clone();
     next.revision = rev("b");
     let v = b
-        .upsert_resource_checked(&next, Some(got.version))
+        .upsert_resource_checked(&next, Some(got.version), H)
         .await
         .unwrap();
     let listed = b.list_resources(&ws, &Default::default()).await.unwrap();
@@ -2258,7 +2662,11 @@ async fn check_revisions(b: &dyn StateBackend) {
         revision,
     };
     let v = b
-        .move_resources(&ws, &[mv("terraform_data.a", "terraform_data.m", v, None)])
+        .move_resources(
+            &ws,
+            &[mv("terraform_data.a", "terraform_data.m", v, None)],
+            H,
+        )
         .await
         .unwrap()[0];
     let got = b
@@ -2276,6 +2684,7 @@ async fn check_revisions(b: &dyn StateBackend) {
                 v,
                 Some(rev("c")),
             )],
+            H,
         )
         .await
         .unwrap()[0];
@@ -2301,12 +2710,12 @@ async fn check_revisions(b: &dyn StateBackend) {
         clears: JournalClear::Nothing,
         journal: None,
     };
-    b.commit_change(&delete("terraform_data.n", v, Some(&run)), None)
+    b.commit_change(&delete("terraform_data.n", v, Some(&run)), H)
         .await
         .unwrap();
     let mut other = ResourceState::new(&ws, "terraform_data", "o", "terraform_data.o");
     other.revision = rev("a");
-    b.upsert_resource(&other).await.unwrap();
+    b.upsert(&other).await.unwrap();
     let ov = b
         .get_resource(&ws, "terraform_data.o")
         .await
@@ -2317,7 +2726,7 @@ async fn check_revisions(b: &dyn StateBackend) {
         .start_run(&ws, "state rm", 1, &prov("h", None))
         .await
         .unwrap();
-    b.commit_change(&delete("terraform_data.o", ov, Some(&rm)), None)
+    b.commit_change(&delete("terraform_data.o", ov, Some(&rm)), H)
         .await
         .unwrap();
     let found = b
@@ -2343,26 +2752,26 @@ async fn check_revisions(b: &dyn StateBackend) {
         advance,
     };
     assert!(b
-        .set_workspace_pin(&ws, Some(&pin("1", true)), None)
+        .set_workspace_pin(&ws, Some(&pin("1", true)), None, H)
         .await
         .unwrap());
     let w = b.get_workspace("rev").await.unwrap().unwrap();
     assert_eq!(w.pin, Some(pin("1", true)));
     let stale = "9".repeat(40);
     assert!(!b
-        .set_workspace_pin(&ws, Some(&pin("2", true)), Some(&stale))
+        .set_workspace_pin(&ws, Some(&pin("2", true)), Some(&stale), H)
         .await
         .unwrap());
     let one = "1".repeat(40);
     assert!(b
-        .set_workspace_pin(&ws, Some(&pin("2", true)), Some(&one))
+        .set_workspace_pin(&ws, Some(&pin("2", true)), Some(&one), H)
         .await
         .unwrap());
     assert_eq!(
         b.list_workspaces().await.unwrap()[0].pin,
         Some(pin("2", true))
     );
-    assert!(b.set_workspace_pin(&ws, None, None).await.unwrap());
+    assert!(b.set_workspace_pin(&ws, None, None, H).await.unwrap());
     assert_eq!(b.get_workspace("rev").await.unwrap().unwrap().pin, None);
 }
 
@@ -2384,6 +2793,36 @@ async fn sqlite_journal_and_holders() {
 #[tokio::test]
 async fn sqlite_versions() {
     check_versions(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_sync_prunes_outputs_and_deposed() {
+    check_sync_prunes_outputs_and_deposed(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_reimport_output_sensitive() {
+    check_reimport_output_sensitive(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_journal_keeps_objects() {
+    check_journal_keeps_objects(&sqlite().await, "ws").await;
+}
+
+#[tokio::test]
+async fn sqlite_one_lineage_one_workspace() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let a = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    a.initialize().await.unwrap();
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    check_one_lineage_one_workspace(&a, &b).await;
+}
+
+#[tokio::test]
+async fn sqlite_lost_lease_writes_nothing() {
+    check_lost_lease_writes_nothing(&sqlite().await).await;
 }
 
 #[tokio::test]
@@ -2489,10 +2928,8 @@ async fn sqlite_query_read_only() {
     assert!(!dir.path().join("x.db").exists());
     // The authorizer is removed afterwards: normal writes still work.
     let ws = b.get_workspace("ws").await.unwrap().unwrap();
-    b.set_output(&ws.id, "", "o", "1", false, None)
-        .await
-        .unwrap();
-    b.clear_outputs(&ws.id, "").await.unwrap();
+    b.set_output(&ws.id, "", "o", "1", false, H).await.unwrap();
+    b.clear_outputs(&ws.id, "", H).await.unwrap();
     let after = b.get_workspace("ws").await.unwrap().unwrap();
     assert_eq!(after.serial, ws.serial + 2);
 }
@@ -2546,9 +2983,14 @@ async fn sqlite_upgrades_v044_in_place() {
     let r = b.get_resource("w1", "aws_vpc.main").await.unwrap().unwrap();
     assert_eq!(r.attributes_json, r#"{"id":"vpc-1"}"#);
     assert_eq!(r.version, 0);
-    assert!(b.is_locked("aws_vpc.main", "w1").await.unwrap().is_some());
-    // Pre-existing rows take part in optimistic concurrency from version 0.
-    assert_eq!(b.upsert_resource_checked(&r, Some(0)).await.unwrap(), 1);
+    let held = b.is_locked("aws_vpc.main", "w1").await.unwrap().unwrap();
+    // Pre-existing rows take part in optimistic concurrency from version 0 (written under the
+    // lock the old database holds).
+    let fence = held.locked_by.as_str();
+    assert_eq!(
+        b.upsert_resource_checked(&r, Some(0), fence).await.unwrap(),
+        1
+    );
 
     let rows = b
         .query_raw("SELECT MAX(version) AS v FROM schema_migrations")
@@ -2610,7 +3052,13 @@ async fn sqlite_upgrades_v2_to_v3() {
     let mut next = a.clone();
     next.private = b"p".to_vec();
     next.schema_version = Some(0);
-    assert_eq!(b.upsert_resource_checked(&next, Some(7)).await.unwrap(), 8);
+    b.acquire_locks("w1", &s(&["random_pet.a"]), H, 60)
+        .await
+        .unwrap();
+    assert_eq!(
+        b.upsert_resource_checked(&next, Some(7), H).await.unwrap(),
+        8
+    );
     let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
     assert_eq!(
         (a.private.as_slice(), a.schema_version),
@@ -3171,6 +3619,44 @@ mod pg {
     }
 
     #[tokio::test]
+    async fn pg_sync_prunes_outputs_and_deposed() {
+        let t = pg_or_skip!();
+        check_sync_prunes_outputs_and_deposed(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_reimport_output_sensitive() {
+        let t = pg_or_skip!();
+        let _one = SENSITIVE.lock().await;
+        set_key(Some("test-key-1"));
+        check_reimport_output_sensitive(&t.backend().await, "ws").await;
+        set_key(None);
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_journal_keeps_objects() {
+        let t = pg_or_skip!();
+        check_journal_keeps_objects(&t.backend().await, "ws").await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_one_lineage_one_workspace() {
+        let t = pg_or_skip!();
+        check_one_lineage_one_workspace(&t.backend().await, &t.backend().await).await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pg_lost_lease_writes_nothing() {
+        let t = pg_or_skip!();
+        check_lost_lease_writes_nothing(&t.backend().await).await;
+        t.drop().await;
+    }
+
+    #[tokio::test]
     async fn pg_reimport_moved() {
         let t = pg_or_skip!();
         check_reimport_moved(&t.backend().await, "ws").await;
@@ -3235,7 +3721,7 @@ mod pg {
             let mut r = ResourceState::new(&ws, "random_password", "q", &format!("q.p{i}"));
             r.attributes_json = r#"{"result":"hunter2-common"}"#.into();
             r.sensitive_attrs = s(&["result"]);
-            b.upsert_resource(&r).await.unwrap();
+            b.upsert(&r).await.unwrap();
         }
         let raw = t.raw().await;
         for table in ["resources", "resource_history"] {
@@ -3379,7 +3865,13 @@ mod pg {
         let mut next = a.clone();
         next.private = b"p".to_vec();
         next.schema_version = Some(0);
-        assert_eq!(b.upsert_resource_checked(&next, Some(7)).await.unwrap(), 8);
+        b.acquire_locks("w1", &s(&["random_pet.a"]), H, 60)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.upsert_resource_checked(&next, Some(7), H).await.unwrap(),
+            8
+        );
         let a = b.get_resource("w1", "random_pet.a").await.unwrap().unwrap();
         assert_eq!(
             (a.private.as_slice(), a.schema_version),
@@ -3433,6 +3925,7 @@ mod pg {
         // A NUL the sanitizer missed does not fail the run: PostgreSQL TEXT and JSONB reject it,
         // so it is dropped.
         let ws = b.create_workspace("nul").await.unwrap();
+        b.lock_all(&ws).await;
         let p = RunProvenance {
             holder: "h".into(),
             reason: Some("a\0b".into()),
@@ -3684,12 +4177,14 @@ mod pg {
             .unwrap();
         let rows = b.query_raw("SELECT agent_id FROM runs").await.unwrap();
         assert_eq!(rows[0]["agent_id"], "agent-a");
+        b.acquire_locks(&ws, &s(&["a.b"]), H, 60).await.unwrap();
         b.record_resource_history(
             &ws,
             "a.b",
             "create",
             Some(r#"{"id":"x","t":"shown"}"#),
             None,
+            H,
         )
         .await
         .unwrap();
@@ -3797,7 +4292,7 @@ mod pg {
                 // What B sees once it holds the lock: A's row only if A committed first.
                 b.get_resource(&ws, &address).await.unwrap().is_some()
             };
-            let (committed, seen) = tokio::join!(a.commit_change(&change, Some("A")), takeover);
+            let (committed, seen) = tokio::join!(a.commit_change(&change, "A"), takeover);
             // A's commit either landed before the takeover (B sees it) or was refused.
             assert_eq!(committed.is_ok(), seen, "round {round}: {committed:?}");
         }
@@ -4009,7 +4504,8 @@ mod pg {
         for t in [&a, &b] {
             let be = t.backend().await;
             let ws = be.create_workspace("w").await.unwrap();
-            be.set_output(&ws, "", "pw", "\"hunter2\"", true, None)
+            be.lock_all(&ws).await;
+            be.set_output(&ws, "", "pw", "\"hunter2\"", true, H)
                 .await
                 .unwrap();
             let got = be.get_output(&ws, "", "pw").await.unwrap().unwrap();
@@ -4049,8 +4545,9 @@ mod pg {
         set_key(None);
         let be = t.backend().await;
         let ws = be.create_workspace("w").await.unwrap();
+        be.lock_all(&ws).await;
         let e = be
-            .set_output(&ws, "", "pw", "\"hunter2\"", true, None)
+            .set_output(&ws, "", "pw", "\"hunter2\"", true, H)
             .await
             .unwrap_err();
         assert!(
@@ -4058,7 +4555,7 @@ mod pg {
             "{e:#}"
         );
         assert_eq!(stored().await, None, "nothing stored without a key");
-        be.set_output(&ws, "", "plain", "1", false, None)
+        be.set_output(&ws, "", "plain", "1", false, H)
             .await
             .unwrap();
 
@@ -4086,7 +4583,7 @@ mod pg {
                 .output_value,
             "\"old\""
         );
-        be.set_output(&ws, "", "pw", "\"new\"", true, None)
+        be.set_output(&ws, "", "pw", "\"new\"", true, H)
             .await
             .unwrap();
         let ciphertext = stored().await.unwrap();
@@ -4130,7 +4627,8 @@ mod pg {
         set_key(Some("k"));
         let be = t.backend().await;
         let ws = be.create_workspace("w").await.unwrap();
-        be.set_output(&ws, "", "pw", "\"hunter2\"", true, None)
+        be.lock_all(&ws).await;
+        be.set_output(&ws, "", "pw", "\"hunter2\"", true, H)
             .await
             .unwrap();
         let admin = sqlx::PgPool::connect(&t.url).await.unwrap();
@@ -4184,10 +4682,11 @@ mod pg {
         set_key(Some("right-key"));
         let be = t.backend().await;
         let ws = be.create_workspace("w").await.unwrap();
-        be.set_output(&ws, "", "pw", "\"hunter2\"", true, None)
+        be.lock_all(&ws).await;
+        be.set_output(&ws, "", "pw", "\"hunter2\"", true, H)
             .await
             .unwrap();
-        be.set_output(&ws, "", "plain", "1", false, None)
+        be.set_output(&ws, "", "plain", "1", false, H)
             .await
             .unwrap();
         set_key(Some("wrong-key"));
@@ -4265,7 +4764,8 @@ mod pg {
         let role = format!("oxid_qr_{}", uuid::Uuid::new_v4().simple());
         let b = t.backend().await.with_query_role(&role).unwrap();
         let ws = b.create_workspace("w").await.unwrap();
-        b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+        b.lock_all(&ws).await;
+        b.upsert(&ResourceState::new(&ws, "t", "n", "t.n"))
             .await
             .unwrap();
         let who = |rows: Vec<serde_json::Value>| rows[0]["u"].as_str().unwrap().to_string();
@@ -4338,7 +4838,8 @@ mod pg {
         let (_, host) = t.url.split_once('@').unwrap();
         let b = b.with_query_url(&format!("postgres://{role}:p%27w@{host}"));
         let ws = b.create_workspace("w").await.unwrap();
-        b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+        b.lock_all(&ws).await;
+        b.upsert(&ResourceState::new(&ws, "t", "n", "t.n"))
             .await
             .unwrap();
         let rows = b
@@ -4369,7 +4870,7 @@ mod pg {
         let role = format!("oxid_ql_{}", uuid::Uuid::new_v4().simple());
         let b = t.backend().await.with_query_role(&role).unwrap();
         let ws = b.create_workspace("w").await.unwrap();
-        b.upsert_resource(&ResourceState::new(&ws, "t", "n", "t.n"))
+        b.upsert(&ResourceState::new(&ws, "t", "n", "t.n"))
             .await
             .unwrap();
         b.setup_query_role(Some("pw")).await.unwrap();
@@ -4525,12 +5026,13 @@ mod pg {
         let t = pg_or_skip!();
         let b = Arc::new(t.backend().await);
         let ws = b.create_workspace("cw").await.unwrap();
+        b.lock_all(&ws).await;
         let r = ResourceState::new(&ws, "t", "n", "t.n");
-        b.upsert_resource_checked(&r, None).await.unwrap();
+        b.upsert_resource_checked(&r, None, H).await.unwrap();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (b, r) = (b.clone(), r.clone());
-                tokio::spawn(async move { b.upsert_resource_checked(&r, Some(1)).await })
+                tokio::spawn(async move { b.upsert_resource_checked(&r, Some(1), H).await })
             })
             .collect();
         let mut wins = 0;
@@ -4573,7 +5075,10 @@ mod pg {
         let r = b.get_resource("w1", "aws_vpc.main").await.unwrap().unwrap();
         assert_eq!(r.attributes_json, r#"{"id":"vpc-1"}"#);
         assert_eq!(r.version, 0);
-        assert_eq!(b.upsert_resource_checked(&r, Some(0)).await.unwrap(), 1);
+        b.acquire_locks("w1", &s(&["aws_vpc.main"]), H, 60)
+            .await
+            .unwrap();
+        assert_eq!(b.upsert_resource_checked(&r, Some(0), H).await.unwrap(), 1);
 
         // A newer schema is refused, not "repaired".
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (99, now())")
@@ -4602,7 +5107,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
     for a in ["t.a", "t.b", "t.c"] {
         let mut r = ResourceState::new(&ws, "t", a, a);
         r.schema_version = Some(0);
-        b.upsert_resource(&r).await.unwrap();
+        b.upsert(&r).await.unwrap();
     }
     let change = |address: &str| PlannedChange {
         address: address.into(),
@@ -4666,7 +5171,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         .into();
     // t.b written after the plan; t.c locked by another run
     let r = b.get_resource(&ws, "t.b").await.unwrap().unwrap();
-    b.upsert_resource(&r).await.unwrap();
+    b.upsert(&r).await.unwrap();
     b.acquire_locks(&ws, &s(&["t.c"]), "other", 60)
         .await
         .unwrap();
@@ -4685,5 +5190,73 @@ async fn upgraded_states_are_saved_only_when_safe() {
     for addr in ["t.b", "t.c"] {
         let r = b.get_resource(&ws, addr).await.unwrap().unwrap();
         assert_eq!(r.schema_version, Some(0), "{addr} must be left alone");
+    }
+}
+
+/// The lock holder these tests write as: every state write is fenced by its holder's locks.
+#[allow(dead_code)]
+const H: &str = "test-writer";
+
+/// Writes that set a test up: each under a lock `H` takes on the address for it (none when it
+/// cannot, e.g. `H` holds the workspace's), at the row's current version.
+#[allow(dead_code)]
+#[async_trait::async_trait]
+trait TestWrites {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()>;
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()>;
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()>;
+    /// `H` takes the workspace's lock, with no expiry.
+    async fn lock_all(&self, ws: &str);
+}
+
+#[async_trait::async_trait]
+impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&r.address);
+        let lock = self
+            .acquire_locks(&r.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let version = self.get_resource_versions(&r.workspace_id, address).await?;
+        let done = (self.upsert_resource_checked(r, version.get(&r.address).copied(), H)).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done.map(drop)
+    }
+
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()> {
+        let addresses = [address.to_string()];
+        let lock = self.acquire_locks(ws, &addresses, H, 60).await.ok();
+        let version = self.get_resource_versions(ws, &addresses).await?;
+        let done = match version.get(address) {
+            Some(&v) => self.delete_resource_checked(ws, address, v, H).await,
+            None => Ok(()),
+        };
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&op.address);
+        let lock = self
+            .acquire_locks(&op.workspace_id, address, H, 60)
+            .await
+            .ok();
+        let done = self.add_pending_op(op, H).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn lock_all(&self, ws: &str) {
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        self.acquire_locks(ws, &all, H, 0).await.unwrap();
     }
 }

@@ -899,10 +899,15 @@ enum StateCommands {
 #[derive(Subcommand)]
 enum PendingCommands {
     /// Forget the pending operations of an address (the object does not exist, or was
-    /// imported), so it can be created again
+    /// imported), so it can be created again. The objects journaled there (a deposed or
+    /// replaced old object, which still exists and no row tracks) are kept, unless -all
     Clear {
         /// Resource address
         address: String,
+
+        /// Also forget the objects journaled there: they are no longer destroyed or tracked
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -959,6 +964,12 @@ enum ImportCommands {
         /// read it (a partial configuration), as `init -backend-config`
         #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
         backend_config: Vec<String>,
+
+        /// Import into a workspace oxid wrote to since its last import (refused otherwise):
+        /// the import only adds rows, so objects oxid destroyed since come back and outputs
+        /// revert. For a human only (refused in agent mode)
+        #[arg(long)]
+        force: bool,
 
         /// Print the result as one JSON document on stdout (`-json` too); other output goes
         /// to stderr
@@ -1904,7 +1915,29 @@ fn load_selected_workspace(cli: &Cli) -> Result<config::types::WorkspaceConfig> 
     Ok(workspace)
 }
 
+/// The selected workspace (see [`load_selected_workspace`]), read once per command: a
+/// `workspace select` in another terminal meanwhile cannot give the configuration one
+/// workspace's name and the state another's.
 fn selected_workspace_name(cli: &Cli) -> Result<String> {
+    let mut selected = SELECTED_WORKSPACE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(name) = &*selected {
+        return Ok(name.clone());
+    }
+    let name = read_selected_workspace_name(cli)?;
+    // Debug builds: `reselect:default`, another terminal selects `default` right after.
+    if executor::test_fault("reselect", DEFAULT_WORKSPACE) {
+        std::fs::write(format!("{}/.workspace", cli.working_dir), DEFAULT_WORKSPACE)?;
+    }
+    *selected = Some(name.clone());
+    Ok(name)
+}
+
+/// The workspace this command selected, once read (or selected by it).
+static SELECTED_WORKSPACE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn read_selected_workspace_name(cli: &Cli) -> Result<String> {
     if let Some((_, name)) = workspace_override()? {
         return Ok(name);
     }
@@ -2962,7 +2995,12 @@ async fn adopt_backend_lineage(
         let provenance = with_state_source(run_provenance(None), Some(&source));
         let run = begin_run(backend, &ws.id, "import", 0, &provenance).await?;
         let set = backend
-            .set_workspace_lineage(&ws.id, &lineage, serial as i64)
+            .set_workspace_lineage(
+                &ws.id,
+                &lineage,
+                serial as i64,
+                state::lock::process_holder(),
+            )
             .await;
         let status = if set.is_ok() { "succeeded" } else { "failed" };
         let finished = finish_run(backend, &run, status, 0, 0, None, None).await;
@@ -2993,15 +3031,7 @@ async fn refuse_lineage_elsewhere(
     let name = (backend.list_workspaces().await?.into_iter())
         .find(|w| w.id == id)
         .map_or(id, |w| w.name);
-    Err(state::error::Refused::with_details(
-        "state_mismatch",
-        format!(
-            "This state (lineage {lineage}) is already imported as workspace \"{name}\": one \
-             state belongs in one workspace. Use that workspace (`OXID_WORKSPACE={name}`), or \
-             if this really is a copy that must live apart, import a copy with a new lineage."
-        ),
-        serde_json::json!({ "workspace": name, "lineage": lineage }),
-    ))
+    Err(state::error::Refused::lineage_taken(lineage, &name))
 }
 
 /// Refuse a state whose lineage is not the workspace's (another state, or one `tofu init
@@ -3396,8 +3426,11 @@ async fn import_in_run(
     source: Option<&state::source::Source>,
 ) -> Result<state::models::ImportResult> {
     let provenance = with_state_source(run_provenance(None), source);
+    warn_dropped_identity(state_json);
     let run = begin_run(backend, ws_id, "import", 0, &provenance).await?;
-    let mut result = backend.import_tfstate(ws_id, state_json).await;
+    let mut result = backend
+        .import_tfstate(ws_id, state_json, state::lock::process_holder())
+        .await;
     if result.is_ok() {
         if let Err(e) = journal_deposed(backend, ws_id, state_json, &run.id).await {
             result = Err(e);
@@ -3415,6 +3448,24 @@ async fn import_in_run(
         }
     }
     result
+}
+
+/// Resource identity in an imported or synced state is not stored yet: said, not dropped
+/// silently.
+fn warn_dropped_identity(state_json: &str) {
+    let Ok(state) = state::models::TfState::parse(state_json) else {
+        return;
+    };
+    let dropped = state.identity_addresses();
+    if let Some(first) = dropped.first() {
+        let more = if dropped.len() > 1 { ", ..." } else { "" };
+        eprintln!(
+            "{} the resource identity of {} object(s) ({first}{more}) is not kept: oxid does not \
+             store resource identity yet, so `oxid state export` writes them without it.",
+            "warning:".yellow().bold(),
+            dropped.len()
+        );
+    }
 }
 
 /// The deposed objects of imported state, journaled in run `run_id` (not twice), so that plan
@@ -3439,9 +3490,12 @@ async fn journal_deposed(
             .iter()
             .any(|k| k.address == op.address && DeposedObject::of(k).map(|d| d.key) == key);
         if !journaled {
-            backend.add_pending_op(&op).await.with_context(|| {
-                format!("Failed to record the deposed object of {}", op.address)
-            })?;
+            backend
+                .add_pending_op(&op, state::lock::process_holder())
+                .await
+                .with_context(|| {
+                    format!("Failed to record the deposed object of {}", op.address)
+                })?;
         }
     }
     Ok(())
@@ -3754,7 +3808,12 @@ async fn advance_pin(
         advance: true,
     };
     let moved = backend
-        .set_workspace_pin(&ws.id, Some(&new), Some(&pin.commit))
+        .set_workspace_pin(
+            &ws.id,
+            Some(&new),
+            Some(&pin.commit),
+            state::lock::process_holder(),
+        )
         .await
         .context("advancing the workspace pin failed")?;
     match moved {
@@ -5366,7 +5425,6 @@ async fn cmd_apply(
         }
         if !plan_opts.refresh_only {
             clear_dirty_marks(&*backend, &ws.id, &plan, &planned_versions).await;
-            advance_pin_unchanged(cli, &*backend, &ws, &plan_opts).await?;
         }
 
         // Still evaluate and show the outputs when no resource changes
@@ -5453,6 +5511,10 @@ async fn cmd_apply(
                 )
                 .await?;
             }
+        }
+        // Only once the outputs are stored: one that fails leaves the pin where it was.
+        if !plan_opts.refresh_only {
+            advance_pin_unchanged(cli, &*backend, &ws, &plan_opts).await?;
         }
         if plan_opts.refresh_only {
             emit_refreshed(&plan);
@@ -5710,6 +5772,11 @@ async fn cmd_apply(
             anyhow::Ok(())
         }
         .await;
+        // Every step's result: outputs not stored, or a pin not advanced, fail the run too.
+        let (status, message) = match &after {
+            Err(e) => ("failed", Some(run_error_message(&format!("{e:#}")))),
+            Ok(()) => (status, failure_message(&summary.results)),
+        };
         finish_run(
             &*backend,
             &run,
@@ -5717,7 +5784,7 @@ async fn cmd_apply(
             total_succeeded,
             summary.failed as i32,
             (status == "failed").then_some(failed_code()),
-            failure_message(&summary.results).as_deref(),
+            message.as_deref(),
         )
         .await?;
         after?;
@@ -6337,7 +6404,9 @@ async fn clear_dirty_marks(
             run_id: row.revision.run_id.take(),
             ..rev.clone()
         };
-        if let Err(e) = backend.upsert_resource_checked(&row, Some(expected)).await {
+        let saved =
+            backend.upsert_resource_checked(&row, Some(expected), state::lock::process_holder());
+        if let Err(e) = saved.await {
             tracing::debug!(address = %row.address, error = %format!("{e:#}"), "Not clearing the uncommitted-writer mark");
         }
         let ids: Vec<String> = lock.iter().map(|l| l.lock_id.clone()).collect();
@@ -6632,10 +6701,13 @@ async fn store_outputs(
     // A PostgreSQL writer login whose scopes do not cover the root outputs (a module's), or
     // that writes only inside a run (this one changed no resource), leaves them as they are,
     // once said (design 0008, 22.6).
-    let retained = backend
-        .retain_outputs(workspace_id, "", &configured, fence)
-        .await
-        .map(|()| write);
+    let retained = match fence {
+        Some(fence) => (backend.retain_outputs(workspace_id, "", &configured, fence))
+            .await
+            .map(|()| write),
+        // No lock, so nothing stored (unchanged outputs: none to remove either).
+        None => Ok(false),
+    };
     let store = match retained {
         // Unchanged outputs, and a login that may write only in a run: nothing to say.
         Err(e) if !write && agent::codes::resolve(&e) == "state_write_failed" => false,
@@ -6822,7 +6894,10 @@ async fn store_outputs(
         // Test hooks (debug builds): another run commits in between, once or every time.
         let set = match raced("outputs-raced") || (attempt == 0 && raced("outputs-raced-once")) {
             true => Ok(false),
-            false => (backend.set_outputs_if_serial(workspace_id, &stored, fence, serial)).await,
+            false => {
+                let fence = fence.unwrap_or(state::lock::process_holder());
+                (backend.set_outputs_if_serial(workspace_id, &stored, fence, serial)).await
+            }
         };
         match set {
             Ok(true) => break (values, json_outputs),
@@ -7040,14 +7115,16 @@ async fn cmd_sync_into(
         }
         // A run, as apply records, so the history rows of this sync share its id.
         let run = begin_run(backend, &ws.id, "sync", 0, &provenance).await?;
-        let mut synced = backend
-            .sync_tfstate(&ws.id, &state_json, Some(&run.id))
+        warn_dropped_identity(&state_json);
+        // Its deposed objects too, in the same transaction.
+        let synced = backend
+            .sync_tfstate(
+                &ws.id,
+                &state_json,
+                Some(&run.id),
+                state::lock::process_holder(),
+            )
             .await;
-        if synced.is_ok() {
-            if let Err(e) = journal_deposed(backend, &ws.id, &state_json, &run.id).await {
-                synced = Err(e);
-            }
-        }
         let (status, succeeded) = match &synced {
             Ok(r) => ("succeeded", (r.updated + r.removed) as i32),
             Err(_) => ("failed", 0),
@@ -7151,7 +7228,9 @@ async fn cmd_destroy(
         if whole {
             let clear = async {
                 let run = begin_run(&*backend, &ws.id, "destroy", 0, &run_provenance(None)).await?;
-                let cleared = backend.clear_outputs(&ws.id, "").await;
+                let cleared = backend
+                    .clear_outputs(&ws.id, "", state::lock::process_holder())
+                    .await;
                 let status = if cleared.is_ok() {
                     "succeeded"
                 } else {
@@ -7212,6 +7291,11 @@ async fn cmd_destroy(
         };
         output::json_ui::destroy_plan(&deletes, &forgotten, &outputs);
     }
+    // What depends on the targets in the configuration, locked with them (see below).
+    let dependents = match whole {
+        true => Vec::new(),
+        false => executor::engine::destroy_dependents(&workspace, targets, excludes, &rows)?,
+    };
     let planned_versions: std::collections::HashMap<String, i64> =
         rows.into_iter().map(|r| (r.address, r.version)).collect();
     let gone: Vec<&String> = to_destroy.iter().filter(|a| is_gone(a)).collect();
@@ -7276,8 +7360,10 @@ async fn cmd_destroy(
         }
     }
 
-    // A full destroy touches everything: the whole-workspace lock. A targeted one locks only
-    // the addresses it destroys (a moved one: both addresses), like apply.
+    // A full destroy touches everything: the whole-workspace lock. A targeted one locks the
+    // addresses it destroys (a moved one: both addresses), like apply, and every configured
+    // instance that depends on them, also one not in state yet: an apply creating one from a
+    // target would otherwise record it depending on a destroyed object.
     let lock_addresses = if whole {
         vec![state::models::WORKSPACE_LOCK_ADDRESS.to_string()]
     } else {
@@ -7285,6 +7371,7 @@ async fn cmd_destroy(
         (to_destroy.iter().chain(&forgotten))
             .chain(stored)
             .cloned()
+            .chain(dependents)
             .collect()
     };
     // Without the refresh, no provider has been configured yet: configured here, before the
@@ -7381,7 +7468,11 @@ async fn cmd_destroy(
         };
         // As OpenTofu, a whole destroy leaves no root outputs in state (in the run).
         let cleared = match whole && status == "succeeded" {
-            true => backend.clear_outputs(&ws.id, "").await,
+            true => {
+                backend
+                    .clear_outputs(&ws.id, "", state::lock::process_holder())
+                    .await
+            }
             false => Ok(()),
         };
         finish_run(
@@ -7947,7 +8038,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     true => Err(anyhow::anyhow!("injected commit failure")),
                     false => {
                         backend
-                            .commit_batch(&writes, Some(state::lock::process_holder()))
+                            .commit_batch(&writes, state::lock::process_holder())
                             .await
                     }
                 };
@@ -8002,7 +8093,9 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 let n = moves.len() as i32;
                 let run =
                     begin_run(&*backend, &ws.id, "state mv", n, &run_provenance(None)).await?;
-                let moved = backend.move_resources(&ws.id, &moves).await;
+                let moved = backend
+                    .move_resources(&ws.id, &moves, state::lock::process_holder())
+                    .await;
                 let finished = match &moved {
                     Ok(_) => finish_run(&*backend, &run, "succeeded", n, 0, None, None).await,
                     Err(_) => {
@@ -8195,7 +8288,12 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                         begin_run(&*backend, &ws.id, "state export", 0, &run_provenance(None))
                             .await?;
                     let set = backend
-                        .set_workspace_lineage(&ws.id, &ws.lineage, exported_serial)
+                        .set_workspace_lineage(
+                            &ws.id,
+                            &ws.lineage,
+                            exported_serial,
+                            state::lock::process_holder(),
+                        )
                         .await;
                     let status = if set.is_ok() { "succeeded" } else { "failed" };
                     let finished = finish_run(&*backend, &run, status, 0, 0, None, None).await;
@@ -8215,7 +8313,7 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         }
 
         StateCommands::Pending {
-            command: PendingCommands::Clear { address },
+            command: PendingCommands::Clear { address, all },
         } => {
             // Under the address's lock: a live run's journal row is not ours to remove.
             let locks = acquire_run_locks(
@@ -8228,7 +8326,9 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             let cleared = async {
                 let op = "state pending clear";
                 let run = begin_run(&*backend, &ws.id, op, 1, &run_provenance(None)).await?;
-                let cleared = backend.clear_pending_ops(&ws.id, address).await;
+                let cleared =
+                    backend.clear_pending_ops(&ws.id, address, *all, state::lock::process_holder());
+                let cleared = cleared.await;
                 let status = if cleared.is_ok() {
                     "succeeded"
                 } else {
@@ -8241,12 +8341,25 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             .await;
             release_run_locks(&*backend, &locks).await;
             let cleared = cleared?;
+            let kept = (backend
+                .list_pending_ops(&ws.id, state::lock::process_holder())
+                .await?)
+                .into_iter()
+                .filter(|o| o.address == *address)
+                .count();
             if cleared == 0 {
                 println!("No pending operation for {address}; nothing to clear.");
             } else {
                 output::formatter::print_success(&format!(
                     "Cleared {cleared} pending operation(s) for {address}."
                 ));
+            }
+            if kept > 0 {
+                println!(
+                    "Kept {kept} object(s) journaled at {address} (a deposed or replaced old \
+                     object, which still exists): the next apply destroys them. Pass -all to \
+                     forget them too."
+                );
             }
         }
 
@@ -8404,7 +8517,7 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
                     clears: state::models::JournalClear::Nothing,
                     journal: None,
                 },
-                Some(state::lock::process_holder()),
+                state::lock::process_holder(),
             )
             .await;
         let finished = match &committed {
@@ -8973,7 +9086,7 @@ async fn replace_provider(
         // is written, as nothing is when a lock was lost.
         let holder = state::lock::process_holder();
         let result = backend
-            .replace_provider(&ws.id, &from_fqn, &to_fqn, Some(&run.id), Some(holder))
+            .replace_provider(&ws.id, &from_fqn, &to_fqn, Some(&run.id), holder)
             .await;
         let finished = match &result {
             Ok(changed) => {
@@ -9085,15 +9198,23 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                     continue;
                 }
                 let current = backend.get_resource(ws_id, &o.address).await?;
-                // A replacement's old object, still to be destroyed: journaled with it.
-                let old_op = o.old_object.as_ref().map(|old| state::models::PendingOp {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    workspace_id: ws_id.clone(),
-                    run_id: Some(run.id.clone()),
-                    address: o.address.clone(),
-                    action: "replace-destroy".into(),
-                    planned_json: Some(old.to_string()),
-                    created_at: chrono::Utc::now().to_rfc3339(),
+                // A replacement's old object, still to be destroyed: journaled with it, once
+                // (a commit's clearing of the address keeps a row journaled already).
+                let journaled = backend
+                    .list_pending_ops(ws_id, state::lock::process_holder())
+                    .await?
+                    .iter()
+                    .any(|p| p.address == o.address && p.action == "replace-destroy");
+                let old_op = (o.old_object.as_ref().filter(|_| !journaled)).map(|old| {
+                    state::models::PendingOp {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        workspace_id: ws_id.clone(),
+                        run_id: Some(run.id.clone()),
+                        address: o.address.clone(),
+                        action: "replace-destroy".into(),
+                        planned_json: Some(old.to_string()),
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    }
                 });
                 let found = current.as_ref().map(|c| c.version);
                 match (o.resource(ws_id)?, current) {
@@ -9135,7 +9256,7 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                                     clears: state::models::JournalClear::Address,
                                     journal: old_op.as_ref(),
                                 },
-                                Some(state::lock::process_holder()),
+                                state::lock::process_holder(),
                             )
                             .await?;
                         saved += 1;
@@ -9157,7 +9278,7 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                                     clears: state::models::JournalClear::Address,
                                     journal: None,
                                 },
-                                Some(state::lock::process_holder()),
+                                state::lock::process_holder(),
                             )
                             .await?;
                         saved += 1;
@@ -9166,19 +9287,21 @@ async fn recover_unsaved(cli: &Cli, backend: &dyn StateBackend, file: &str) -> R
                         // A replacement's old object that still exists: journaled (once), so the
                         // next plan lists it, never cleared.
                         Some(op) => {
-                            let journaled = backend
-                                .list_pending_ops(ws_id, state::lock::process_holder())
-                                .await?
-                                .iter()
-                                .any(|p| p.address == o.address && p.action == "replace-destroy");
-                            if !journaled {
-                                let planned = op.planned_json.as_deref().unwrap_or_default();
-                                executor::journal::assert_no_ephemeral_bytes(planned)?;
-                                backend.add_pending_op(&op).await?;
-                            }
+                            let planned = op.planned_json.as_deref().unwrap_or_default();
+                            executor::journal::assert_no_ephemeral_bytes(planned)?;
+                            backend
+                                .add_pending_op(&op, state::lock::process_holder())
+                                .await?;
                         }
+                        None if o.old_object.is_some() => {}
                         None => {
-                            backend.clear_pending_ops(ws_id, &o.address).await?;
+                            let cleared = backend.clear_pending_ops(
+                                ws_id,
+                                &o.address,
+                                false,
+                                state::lock::process_holder(),
+                            );
+                            cleared.await?;
                         }
                     },
                 }
@@ -9529,10 +9652,31 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
     }
 
     match command {
-        ImportCommands::Tfstate { .. } => {
+        ImportCommands::Tfstate { force, .. } => {
             let (source, state_json) = read.expect("read above");
-            let (_, stored) = stored_source(&*backend, &ws).await?;
+            let (origin, stored) = stored_source(&*backend, &ws).await?;
             let mut checked = check_lineage(cli, &ws, stored.as_ref(), &source);
+            // Imported before, and written by oxid since: an import only adds rows, so it would
+            // track again what oxid destroyed and revert the outputs.
+            let owned =
+                (origin.last_write.as_ref()).filter(|(_, op)| stored.is_some() && op != "import");
+            if let (Ok(()), Some((_, op))) = (&checked, owned) {
+                checked = match force {
+                    true => agent::mode::refuse_in_agent_mode("-force"),
+                    false => Err(state::error::Refused::error(
+                        "mirror_workspace",
+                        format!(
+                            "Workspace \"{}\" was imported before, and oxid has written to it \
+                             since (its last write: {op}): importing again only adds rows, so \
+                             objects oxid destroyed since would be tracked again and its outputs \
+                             reverted. oxid owns this workspace; to keep a workspace that mirrors \
+                             Terraform state, use `oxid sync`. Pass -force to import anyway. \
+                             Nothing was imported.",
+                            ws.name
+                        ),
+                    )),
+                };
+            }
             if let (Ok(()), None, Some(lineage)) = (&checked, &stored, &source.lineage) {
                 checked = refuse_lineage_elsewhere(&*backend, lineage, Some(&ws.id)).await;
             }
@@ -9721,8 +9865,9 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                             clears: state::models::JournalClear::Address,
                             journal: None,
                         };
-                        let holder = Some(state::lock::process_holder());
-                        backend.commit_change(&change, holder).await
+                        backend
+                            .commit_change(&change, state::lock::process_holder())
+                            .await
                     }
                 };
                 let finished = match &saved {
@@ -9957,7 +10102,8 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                 tree: Some(tree),
                 advance: *advance,
             };
-            set_pin(&*backend, &ws, Some(&pin), "workspace pin").await?;
+            let pinned = set_pin(&*backend, &ws, Some(&pin), "workspace pin");
+            with_workspace_lock(cli, &*backend, &ws.id, pinned).await?;
             output::formatter::print_success(&format!(
                 "Pinned workspace \"{}\" to {commit}{}.",
                 ws.name,
@@ -9977,7 +10123,8 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             if let Err(e) = agent::mode::refuse_in_agent_mode("`oxid workspace unpin`") {
                 return Err(record_refusal(&*backend, &ws.id, "workspace unpin", None, e).await);
             }
-            set_pin(&*backend, &ws, None, "workspace unpin").await?;
+            let unpinned = set_pin(&*backend, &ws, None, "workspace unpin");
+            with_workspace_lock(cli, &*backend, &ws.id, unpinned).await?;
             output::formatter::print_success(&format!("Workspace \"{}\" is not pinned.", ws.name));
             cli_json::emit(cli_json::WorkspaceShow {
                 workspace: ws.name.clone(),
@@ -10022,7 +10169,8 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
     Ok(())
 }
 
-/// `workspace pin` and `unpin`: the pin written, and a run recording who did it.
+/// `workspace pin` and `unpin`, under the workspace lock: the pin written, and a run recording
+/// who did it.
 async fn set_pin(
     backend: &dyn StateBackend,
     ws: &state::models::Workspace,
@@ -10038,7 +10186,7 @@ async fn set_pin(
     };
     let provenance = with_pin_record(run_provenance(None), record);
     let run = begin_run(backend, &ws.id, operation, 0, &provenance).await?;
-    match backend.set_workspace_pin(&ws.id, pin, None).await {
+    match (backend.set_workspace_pin(&ws.id, pin, None, state::lock::process_holder())).await {
         Ok(_) => finish_run(backend, &run, "succeeded", 0, 0, None, None).await,
         Err(e) => {
             let message = format!("{e:#}");
@@ -10147,7 +10295,12 @@ fn write_selected_workspace(cli: &Cli, name: &str) -> Result<()> {
     // Replaced whole: a process stopped midway leaves the old selection, not an empty one.
     (private_fs::create_dir(dir).map_err(anyhow::Error::from))
         .and_then(|()| write_private_file(&dir.join(".workspace"), name.as_bytes()))
-        .with_context(|| format!("Failed to select workspace \"{name}\" in {}", dir.display()))
+        .with_context(|| format!("Failed to select workspace \"{name}\" in {}", dir.display()))?;
+    // Read again (an override still wins).
+    *SELECTED_WORKSPACE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    Ok(())
 }
 
 /// `p` with `record` as its `provenance_json.pin`.

@@ -477,6 +477,45 @@ fn test_upgrade_from_010_announced_and_backed_up() {
     assert!(!again.contains("upgraded the state database"), "{again}");
 }
 
+/// Two processes upgrading one 0.10 file at once leave one complete copy of it as it was (one
+/// could find the other's copy half made, fail to write its own, and delete the other's).
+#[test]
+fn concurrent_upgrades_keep_one_backup() {
+    for _ in 0..10 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("oxid.db");
+        std::fs::copy("tests/fixtures/upgrade/oxid-0.10.0.db", &db).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let upgrades: Vec<_> = (0..2)
+            .map(|_| {
+                let (db, barrier) = (db.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut conn = rusqlite::Connection::open(&db).unwrap();
+                    conn.busy_timeout(std::time::Duration::from_secs(30))
+                        .unwrap();
+                    barrier.wait();
+                    oxid::state::migration::migrate_sqlite(&mut conn, false).map(drop)
+                })
+            })
+            .collect();
+        for u in upgrades {
+            u.join().unwrap().unwrap();
+        }
+        let copy = rusqlite::Connection::open(dir.path().join("oxid.db.pre-0.11")).unwrap();
+        let v: i64 = copy
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, 10);
+        let left: Vec<_> = (std::fs::read_dir(dir.path()).unwrap().flatten())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
 // ─── Named workspaces, shared objects, serials, -adopt-lineage ───
 
 const LINEAGE_A: &str = "0b6e5c9e-4a39-4f7d-8b1e-3c2a1d0f9e8a";
@@ -663,4 +702,63 @@ fn test_postgres_sensitive_output_without_key_refused_early() {
     );
     let rows = p.query("SELECT name FROM workspaces");
     assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// A workspace imported before and written by oxid since is not imported into again: the
+/// import only adds rows, so it would track again an object oxid removed. `-force` imports
+/// anyway, and is refused in agent mode.
+fn reimport_into_owned_workspace(db: &Db) {
+    let p = Project::new(db, CONFIG);
+    p.write("adopt.tfstate", &tfstate(LINEAGE_A, 3));
+    p.ok(&["init"]);
+    p.ok(&["import", "tfstate", "adopt.tfstate"]);
+    // Imported again with no write between: as before.
+    p.write("adopt.tfstate", &tfstate(LINEAGE_A, 4));
+    p.ok(&["import", "tfstate", "adopt.tfstate"]);
+    // oxid removes the object (the configuration no longer has it).
+    p.write("main.tf", "");
+    p.ok(&["apply", "-auto-approve"]);
+    assert!(p.query("SELECT address FROM resources").is_empty());
+    p.write("adopt.tfstate", &tfstate(LINEAGE_A, 5));
+    let out = p.fails(&["import", "tfstate", "adopt.tfstate"]);
+    assert!(out.contains("oxid has written to it since"), "{out}");
+    assert!(p.query("SELECT address FROM resources").is_empty());
+    let out = project::fails(p.run(
+        &["import", "tfstate", "-force", "adopt.tfstate"],
+        &[("OXID_AGENT_ID", "agent-1")],
+    ));
+    assert!(out.contains("agent mode"), "{out}");
+    p.ok(&["import", "tfstate", "-force", "adopt.tfstate"]);
+    assert_eq!(
+        p.query("SELECT address FROM resources"),
+        [Some("terraform_data.cfg".to_string())]
+    );
+}
+
+#[test]
+fn test_reimport_into_owned_workspace_sqlite() {
+    reimport_into_owned_workspace(&Db::Sqlite);
+}
+
+#[test]
+fn test_reimport_into_owned_workspace_postgres() {
+    if let Some(db) = Db::pg() {
+        reimport_into_owned_workspace(&db);
+    }
+}
+
+/// Resource identity is not stored yet: an import that drops it says so.
+#[test]
+fn import_says_resource_identity_is_dropped() {
+    let p = Project::new(&Db::Sqlite, CONFIG);
+    let mut state: serde_json::Value = serde_json::from_str(&tfstate(LINEAGE_A, 3)).unwrap();
+    state["resources"][0]["instances"][0]["identity_schema_version"] = 0.into();
+    state["resources"][0]["instances"][0]["identity"] = serde_json::json!({"id": "x"});
+    p.write("adopt.tfstate", &state.to_string());
+    p.ok(&["init"]);
+    let out = p.ok(&["import", "tfstate", "adopt.tfstate"]);
+    assert!(
+        out.contains("resource identity of 1 object(s) (terraform_data.cfg) is not kept"),
+        "{out}"
+    );
 }

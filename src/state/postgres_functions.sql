@@ -526,7 +526,18 @@ BEGIN
     DELETE FROM @S@.pending_ops o WHERE o.id = op->'clears'->>'op' AND o.workspace_id = ws;
   ELSIF op->>'clears' = 'address' THEN
     DELETE FROM @S@.pending_ops o WHERE o.workspace_id = ws AND o.address = addr;
+  ELSIF op->>'clears' = 'operations' THEN
+    -- The address's operations, not the objects journaled there (deposed, replace-destroy):
+    -- those still exist and no row tracks them (bundle 3 on).
+    DELETE FROM @S@.pending_ops o WHERE o.workspace_id = ws AND o.address = addr
+      AND NOT o.action IN ('deposed', 'replace-destroy');
   END IF;
+  -- The address is committed under this run's lock: the updates and deletes runs that crashed
+  -- (and are known to be gone) left there are reconciled (bundle 3 on).
+  DELETE FROM @S@.pending_ops o WHERE o.workspace_id = ws AND o.address = addr
+    AND o.action IN ('update', 'delete') AND o.run_id IS DISTINCT FROM run
+    AND EXISTS (SELECT 1 FROM @S@.runs x WHERE x.id = o.run_id AND x.status = 'crashed'
+                AND x.error_code IS DISTINCT FROM 'lease_expired');
   IF jsonb_typeof(op->'journal') = 'object' THEN
     PERFORM @S@.oxid__journal_add(ws, run, scoped, op->'journal');
   END IF;
@@ -550,11 +561,11 @@ END $f$;
 
 -- Every state row write (design 22.5): `ops` is a JSON array of
 --   {"op":"change", address, write: upsert|delete|keep, row, expected, history_action,
---    history_attributes, clears: {"op": id} | "address" | null, journal}
+--    history_attributes, clears: {"op": id} | "address" | "operations" | null, journal}
 --   {"op":"move", from, to, expected, module_path, resource_name, index_key, revision}
 --   {"op":"provider", address, from, to}               (state replace-provider)
 --   {"op":"history", address, action, attributes}      (a scoped login: `deposed` only)
---   {"op":"journal_add", journal} | {"op":"journal_clear", id | address}
+--   {"op":"journal_add", journal} | {"op":"journal_clear", id | address [, all]}
 --   {"op":"deps", resource_id, depends_on: [[id, type], ...]}
 -- applied in order, all or none. `expected` is null (insert only), a version, or "any". A
 -- login that is not unscoped writes only in its own running run, under locks it holds, inside
@@ -729,7 +740,10 @@ BEGIN
       IF op ? 'id' THEN
         DELETE FROM @S@.pending_ops o WHERE o.id = op->>'id' AND o.workspace_id = ws;
       ELSE
-        DELETE FROM @S@.pending_ops o WHERE o.workspace_id = ws AND o.address = op->>'address';
+        -- `"all": false` keeps the objects journaled there (deposed, replace-destroy).
+        DELETE FROM @S@.pending_ops o WHERE o.workspace_id = ws AND o.address = op->>'address'
+          AND (COALESCE((op->>'all')::boolean, true)
+               OR NOT o.action IN ('deposed', 'replace-destroy'));
       END IF;
       GET DIAGNOSTICS n = ROW_COUNT;
       out := out || COALESCE(to_jsonb(n), 'null'::jsonb);
@@ -1169,6 +1183,18 @@ BEGIN
   RETURN n > 0;
 END $f$;
 
+-- oxid_set_pin fenced (bundle 3 on): every login needs `holder`'s unexpired workspace lock,
+-- held until the transaction ends.
+CREATE OR REPLACE FUNCTION @S@.oxid_set_pin(ws text, pin_commit text, pin_tree text,
+    advance boolean, only_if text, holder text) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
+#variable_conflict error
+BEGIN
+  PERFORM @S@.oxid__guard();
+  PERFORM @S@.oxid__fence(ws, holder, ARRAY['__workspace__'], NOT @S@.oxid__unscoped());
+  RETURN @S@.oxid_set_pin(ws, pin_commit, pin_tree, advance, only_if);
+END $f$;
+
 CREATE OR REPLACE FUNCTION @S@.oxid_create_workspace(id text, name text, lineage text)
 RETURNS void
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
@@ -1253,6 +1279,20 @@ BEGIN
       serial = GREATEST(w.serial, new_serial),
       updated_at = clock_timestamp()
   WHERE w.id = ws;
+END $f$;
+
+-- oxid_adopt_lineage fenced (bundle 3 on): with `fenced`, every login needs `holder`'s
+-- unexpired workspace lock, held until the transaction ends (a lease lost writes nothing).
+CREATE OR REPLACE FUNCTION @S@.oxid_adopt_lineage(ws text, run_id text, holder text,
+    new_lineage text, new_serial bigint, fresh boolean, fenced boolean) RETURNS void
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
+#variable_conflict error
+BEGIN
+  PERFORM @S@.oxid__guard();
+  IF fenced THEN
+    PERFORM @S@.oxid__fence(ws, holder, ARRAY['__workspace__'], NOT @S@.oxid__unscoped());
+  END IF;
+  PERFORM @S@.oxid_adopt_lineage(ws, run_id, holder, new_lineage, new_serial, fresh);
 END $f$;
 
 -- Re-encryption of a workspace's stored values (`oxid state encryption enable`, `rekey`,

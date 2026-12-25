@@ -932,6 +932,7 @@ pub fn sealed_in(s: &str) -> bool {
 
 /// How `reseal_workspace` rewrites values: opened with `from` (plain values pass), sealed with
 /// `to` (none: written plain), the workspace's stored secrets looked for (`secrets`).
+#[derive(Clone)]
 pub struct Reseal {
     pub from: Option<Arc<WorkspaceKeys>>,
     pub to: Option<Arc<WorkspaceKeys>>,

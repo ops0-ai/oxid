@@ -366,34 +366,44 @@ fn backup_before_upgrade(conn: &Connection) {
         return;
     }
     let copy = format!("{path}.pre-0.11");
-    // Created empty, new and owner-only first (never through a symlink planted there): VACUUM
-    // INTO fills an empty file, and WAL pages not yet checkpointed are in the copy.
-    match crate::private_fs::create_new(std::path::Path::new(&copy)) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::symlink_metadata(&copy).is_ok_and(|m| !m.is_file()) {
-                eprintln!("warning: {copy} is not a regular file, so no copy was saved there");
-            }
-            return; // a copy from an earlier attempt
+    // A copy from an earlier attempt is kept. The new copy never goes through a symlink planted
+    // at that path: it is linked into place, which fails on any existing name.
+    if let Ok(m) = std::fs::symlink_metadata(&copy) {
+        if !m.is_file() {
+            eprintln!("warning: {copy} is not a regular file, so no copy was saved there");
         }
-        Err(e) => {
-            eprintln!(
-                "warning: could not save a copy of the state database before upgrading it ({e:#})"
-            );
-            return;
-        }
-        Ok(_) => {}
+        return;
     }
-    let made = conn
-        .execute("VACUUM INTO ?1", [&copy])
-        .map_err(anyhow::Error::from);
+    // Written under a name of its own, then linked into place only while no copy is there:
+    // another process upgrading the same file at once keeps its copy, and only this one's
+    // temporary file is ever removed. Created empty and owner-only first: VACUUM INTO fills
+    // an empty file, and WAL pages not yet checkpointed are in the copy.
+    let tmp = format!("{copy}.{}.tmp", uuid::Uuid::new_v4().simple());
+    let made = crate::private_fs::open_append(std::path::Path::new(&tmp))
+        .map_err(anyhow::Error::from)
+        .and_then(|_| {
+            conn.execute("VACUUM INTO ?1", [&tmp])
+                .map_err(anyhow::Error::from)
+        })
+        .and_then(|_| {
+            std::fs::hard_link(&tmp, &copy)
+                .or_else(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => Err(e),
+                    // shortcut: a file system without hard links gets a check, then a rename, which
+                    // two upgrades at once can race (both copies are complete); fine for local disks.
+                    _ if !std::path::Path::new(&copy).exists() => std::fs::rename(&tmp, &copy),
+                    _ => Err(e),
+                })
+                .map_err(anyhow::Error::from)
+        });
+    let _ = std::fs::remove_file(&tmp);
     match made {
         Ok(_) => eprintln!("note: saved a copy of the state database before upgrading it: {copy}"),
-        Err(e) => {
-            let _ = std::fs::remove_file(&copy);
-            eprintln!(
-                "warning: could not save a copy of the state database before upgrading it ({e:#})"
-            );
-        }
+        // Another process upgrading it at once saved one.
+        Err(_) if std::path::Path::new(&copy).exists() => {}
+        Err(e) => eprintln!(
+            "warning: could not save a copy of the state database before upgrading it ({e:#})"
+        ),
     }
 }
 

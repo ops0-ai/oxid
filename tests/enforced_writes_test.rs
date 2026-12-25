@@ -301,7 +301,7 @@ impl Matrix {
         let prod = env.admin.create_workspace("prod").await.unwrap();
         let dev = env.admin.create_workspace("dev").await.unwrap();
         for (ws, address) in [(&prod, A), (&prod, B), (&dev, A)] {
-            env.admin.upsert_resource(&row(ws, address)).await.unwrap();
+            env.admin.upsert(&row(ws, address)).await.unwrap();
         }
         env.enforce().await;
         let w_star = env.writer("w_star", whole("*", true)).await;
@@ -648,7 +648,7 @@ async fn scopes_are_enforced() {
         planned_json: None,
         created_at: chrono::Utc::now().to_rfc3339(),
     };
-    m.env.admin.add_pending_op(&journal_b).await.unwrap();
+    m.env.admin.journal(&journal_b).await.unwrap();
     let before = m.snapshot().await;
     // Lock refusals, every address outside named.
     for addresses in [
@@ -1182,7 +1182,7 @@ async fn migrations_are_owner_only() {
     };
     m.w_all
         .backend
-        .commit_change(&change, Some(process_holder()))
+        .commit_change(&change, process_holder())
         .await
         .unwrap();
     m.w_all
@@ -1222,7 +1222,7 @@ async fn hijack_attempts_change_nothing() {
         assert_eq!(sql(&nobody.pool, q).await, "42501", "{q}");
     }
     let prod = env.admin.create_workspace("prod").await.unwrap();
-    env.admin.upsert_resource(&row(&prod, B)).await.unwrap();
+    env.admin.upsert(&row(&prod, B)).await.unwrap();
     env.enforce().await;
     for q in &calls {
         assert_eq!(sql(&nobody.pool, q).await, "42501", "{q}");
@@ -1494,13 +1494,13 @@ async fn before_setup_roles_dml_holders_keep_working() {
     env.admin.migrate(false).await.unwrap();
     let full = &logins[0].backend;
     full.initialize().await.unwrap();
-    full.upsert_resource(&row(&ws, A)).await.unwrap();
+    full.upsert(&row(&ws, A)).await.unwrap();
     let id = full.start_run(&ws, "apply", 0, &prov()).await.unwrap();
     full.complete_run(&id, "succeeded", 0, 0, None, None)
         .await
         .unwrap();
     let part = &logins[1].backend;
-    let e = part.upsert_resource(&row(&ws, B)).await.unwrap_err();
+    let e = part.upsert(&row(&ws, B)).await.unwrap_err();
     assert_eq!(code(&e), "write_not_permitted", "{e:#}");
     let run = part.start_run(&ws, "apply", 0, &prov()).await;
     assert!(run.is_err(), "nor begin a run");
@@ -1555,7 +1555,7 @@ async fn backend_writes_as_a_scoped_writer() {
         planned_json: Some("{\"id\":\"x\"}".into()),
         created_at: chrono::Utc::now().to_rfc3339(),
     };
-    b.add_pending_op(&op).await.unwrap();
+    b.add_pending_op(&op, h()).await.unwrap();
     let ry = row(&ws, y);
     let change = |address: &'static str, write, action| ChangeCommit {
         workspace_id: &ws,
@@ -1569,11 +1569,7 @@ async fn backend_writes_as_a_scoped_writer() {
     };
     let mut first = change(x, RowWrite::Upsert(&rx, None), "create");
     first.clears = JournalClear::Op(&op.id);
-    let v = b
-        .commit_change(&first, Some(holder))
-        .await
-        .unwrap()
-        .unwrap();
+    let v = b.commit_change(&first, holder).await.unwrap().unwrap();
     let out = b
         .commit_batch(
             &[BatchWrite::Change(change(
@@ -1581,7 +1577,7 @@ async fn backend_writes_as_a_scoped_writer() {
                 RowWrite::Upsert(&ry, None),
                 "create",
             ))],
-            Some(holder),
+            holder,
         )
         .await
         .unwrap();
@@ -1591,7 +1587,7 @@ async fn backend_writes_as_a_scoped_writer() {
     let e = b
         .commit_change(
             &change(x, RowWrite::Upsert(&rx, Some(v + 9)), "update"),
-            Some(holder),
+            holder,
         )
         .await
         .unwrap_err();
@@ -1602,12 +1598,12 @@ async fn backend_writes_as_a_scoped_writer() {
         ),
         "{e:#}"
     );
-    b.record_resource_history(&ws, x, "deposed", Some("{}"), Some(&run))
+    b.record_resource_history(&ws, x, "deposed", Some("{}"), Some(&run), h())
         .await
         .unwrap();
     let rid = b.get_resource(&ws, x).await.unwrap().unwrap().id;
     let yid = b.get_resource(&ws, y).await.unwrap().unwrap().id;
-    b.set_dependencies(&rid, &[(yid.clone(), "explicit".into())])
+    b.set_dependencies(&rid, &[(yid.clone(), "explicit".into())], h())
         .await
         .unwrap();
     let moved = b
@@ -1619,6 +1615,7 @@ async fn backend_writes_as_a_scoped_writer() {
                 expected_version: vy,
                 revision: None,
             }],
+            h(),
         )
         .await;
     // y and z differ in module: a move within its type is allowed across modules.
@@ -1632,10 +1629,10 @@ async fn backend_writes_as_a_scoped_writer() {
             .collect::<Vec<_>>(),
         ["move", "create"]
     );
-    b.set_output(&ws, "", "o", "\"1\"", false, Some(holder))
+    b.set_output(&ws, "", "o", "\"1\"", false, holder)
         .await
         .unwrap();
-    b.retain_outputs(&ws, "", &["o".into()], Some(holder))
+    b.retain_outputs(&ws, "", &["o".into()], holder)
         .await
         .unwrap();
     b.replace_provider(
@@ -1643,11 +1640,11 @@ async fn backend_writes_as_a_scoped_writer() {
         "hashicorp/aws",
         "registry.opentofu.org/hashicorp/aws",
         Some(&run),
-        Some(holder),
+        holder,
     )
     .await
     .unwrap();
-    b.delete_resource_checked(&ws, "aws_s3_bucket.z", vz)
+    b.delete_resource_checked(&ws, "aws_s3_bucket.z", vz, h())
         .await
         .unwrap();
     b.record_resource_results(
@@ -1664,18 +1661,7 @@ async fn backend_writes_as_a_scoped_writer() {
     )
     .await
     .unwrap();
-    b.set_workspace_pin(
-        &ws,
-        Some(&Pin {
-            commit: "c".repeat(40),
-            tree: None,
-            advance: false,
-        }),
-        None,
-    )
-    .await
-    .unwrap();
-    b.clear_outputs(&ws, "").await.unwrap();
+    b.clear_outputs(&ws, "", h()).await.unwrap();
     b.release_locks(&locks.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
         .await
         .unwrap();
@@ -1688,10 +1674,28 @@ async fn backend_writes_as_a_scoped_writer() {
         .acquire_locks(&ws, &["__workspace__".into()], holder, 300)
         .await
         .unwrap();
+    // The pin is the workspace's: written under its lock.
+    b.set_workspace_pin(
+        &ws,
+        Some(&Pin {
+            commit: "c".repeat(40),
+            tree: None,
+            advance: false,
+        }),
+        None,
+        h(),
+    )
+    .await
+    .unwrap();
     let tfstate = r#"{"version":4,"outputs":{"o":{"value":"v"}},"resources":[{"mode":"managed","type":"aws_sqs_queue","name":"q",
         "provider":"provider[\"registry.terraform.io/hashicorp/aws\"]","instances":[{"attributes":{"id":"q1"}}]}]}"#;
-    assert_eq!(b.import_tfstate(&ws, tfstate).await.unwrap().imported, 1);
-    b.sync_tfstate(&ws, tfstate, Some(&import)).await.unwrap();
+    assert_eq!(
+        b.import_tfstate(&ws, tfstate, h()).await.unwrap().imported,
+        1
+    );
+    b.sync_tfstate(&ws, tfstate, Some(&import), h())
+        .await
+        .unwrap();
     b.release_locks(&all.iter().map(|l| l.lock_id.clone()).collect::<Vec<_>>())
         .await
         .unwrap();
@@ -1699,10 +1703,10 @@ async fn backend_writes_as_a_scoped_writer() {
         .await
         .unwrap();
     // Without the run and the locks, the same writes are refused.
-    let e = b.import_tfstate(&ws, tfstate).await.unwrap_err();
+    let e = b.import_tfstate(&ws, tfstate, h()).await.unwrap_err();
     assert_eq!(code(&e), "state_write_failed", "{e:#}");
     let e = b
-        .set_output(&ws, "", "o", "\"2\"", false, None)
+        .set_output(&ws, "", "o", "\"2\"", false, h())
         .await
         .unwrap_err();
     assert_eq!(code(&e), "state_write_failed", "{e:#}");
@@ -1730,14 +1734,15 @@ async fn backend_writes_as_a_scoped_writer() {
 async fn history_follows_moves() {
     let Some(env) = Env::new().await else { return };
     let ws = env.admin.create_workspace("default").await.unwrap();
+    env.admin.lock_all(&ws).await;
     let (a, b) = ("terraform_data.a", "terraform_data.b");
     let v = env
         .admin
-        .upsert_resource_checked(&row(&ws, a), None)
+        .upsert_resource_checked(&row(&ws, a), None, h())
         .await
         .unwrap();
     env.admin
-        .record_resource_history(&ws, a, "create", None, None)
+        .record_resource_history(&ws, a, "create", None, None, h())
         .await
         .unwrap();
     env.admin
@@ -1749,16 +1754,17 @@ async fn history_follows_moves() {
                 expected_version: v,
                 revision: None,
             }],
+            h(),
         )
         .await
         .unwrap();
     // A new resource at the old address after the move is not mixed in.
     env.admin
-        .upsert_resource_checked(&row(&ws, a), None)
+        .upsert_resource_checked(&row(&ws, a), None, h())
         .await
         .unwrap();
     env.admin
-        .record_resource_history(&ws, a, "create", None, None)
+        .record_resource_history(&ws, a, "create", None, None, h())
         .await
         .unwrap();
     let at = |address: &'static str| {
@@ -2374,14 +2380,15 @@ async fn e2e_whole_workspace_writer() {
 async fn history_follows_a_round_trip_once() {
     let Some(env) = Env::new().await else { return };
     let ws = env.admin.create_workspace("default").await.unwrap();
+    env.admin.lock_all(&ws).await;
     let (a, b) = ("terraform_data.a", "terraform_data.b");
     let v = env
         .admin
-        .upsert_resource_checked(&row(&ws, a), None)
+        .upsert_resource_checked(&row(&ws, a), None, h())
         .await
         .unwrap();
     env.admin
-        .record_resource_history(&ws, a, "create", None, None)
+        .record_resource_history(&ws, a, "create", None, None, h())
         .await
         .unwrap();
     let mv = |from: &str, to: &str, v: i64| Move {
@@ -2390,8 +2397,15 @@ async fn history_follows_a_round_trip_once() {
         expected_version: v,
         revision: None,
     };
-    let v = env.admin.move_resources(&ws, &[mv(a, b, v)]).await.unwrap()[0];
-    env.admin.move_resources(&ws, &[mv(b, a, v)]).await.unwrap();
+    let v = env
+        .admin
+        .move_resources(&ws, &[mv(a, b, v)], h())
+        .await
+        .unwrap()[0];
+    env.admin
+        .move_resources(&ws, &[mv(b, a, v)], h())
+        .await
+        .unwrap();
     let got: Vec<(String, String)> = (env.admin.get_resource_history(&ws, a, 10).await.unwrap())
         .into_iter()
         .map(|h| (h.address, h.action))
@@ -2424,7 +2438,7 @@ async fn setup_roles_by_a_createrole_admin() {
     let a = env.login(&admin, &pw()).await;
     a.backend.initialize().await.unwrap();
     let ws = a.backend.create_workspace("prod").await.unwrap();
-    a.backend.upsert_resource(&row(&ws, B)).await.unwrap();
+    a.backend.upsert(&row(&ws, B)).await.unwrap();
     let done = a.backend.setup_roles().await.unwrap();
     assert_eq!(done.owner_role, env.owner());
     assert!(
@@ -2449,7 +2463,7 @@ async fn setup_roles_by_a_createrole_admin() {
     assert_eq!(code(&e), "write_not_permitted", "{e:#}");
     assert_eq!(sql(&w.pool, "DELETE FROM resources").await, "42501");
     // The administrator still writes, as a member of the owner role.
-    a.backend.upsert_resource(&row(&ws, A)).await.unwrap();
+    a.backend.upsert(&row(&ws, A)).await.unwrap();
     env.drop().await;
 }
 
@@ -3022,4 +3036,75 @@ async fn query_role_and_enforcement_names_are_checked() {
     ))
     .await;
     env.drop().await;
+}
+
+/// The lock holder these tests write as: every state write is fenced by its holder's locks
+/// (this process's, which the writers' locks here are taken as).
+#[allow(dead_code)]
+fn h() -> &'static str {
+    process_holder()
+}
+
+/// Writes that set a test up: each under a lock `h()` takes on the address for it (none when it
+/// cannot, e.g. `h()` holds the workspace's), at the row's current version.
+#[allow(dead_code)]
+#[async_trait::async_trait]
+trait TestWrites {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()>;
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()>;
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()>;
+    /// `h()` takes the workspace's lock, with no expiry.
+    async fn lock_all(&self, ws: &str);
+}
+
+#[async_trait::async_trait]
+impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
+    async fn upsert(&self, r: &oxid::state::models::ResourceState) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&r.address);
+        let lock = self
+            .acquire_locks(&r.workspace_id, address, h(), 60)
+            .await
+            .ok();
+        let version = self.get_resource_versions(&r.workspace_id, address).await?;
+        let done = (self.upsert_resource_checked(r, version.get(&r.address).copied(), h())).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done.map(drop)
+    }
+
+    async fn delete(&self, ws: &str, address: &str) -> anyhow::Result<()> {
+        let addresses = [address.to_string()];
+        let lock = self.acquire_locks(ws, &addresses, h(), 60).await.ok();
+        let version = self.get_resource_versions(ws, &addresses).await?;
+        let done = match version.get(address) {
+            Some(&v) => self.delete_resource_checked(ws, address, v, h()).await,
+            None => Ok(()),
+        };
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn journal(&self, op: &oxid::state::models::PendingOp) -> anyhow::Result<()> {
+        let address = std::slice::from_ref(&op.address);
+        let lock = self
+            .acquire_locks(&op.workspace_id, address, h(), 60)
+            .await
+            .ok();
+        let done = self.add_pending_op(op, h()).await;
+        if let Some(lock) = lock {
+            let ids: Vec<String> = lock.into_iter().map(|l| l.lock_id).collect();
+            self.release_locks(&ids).await?;
+        }
+        done
+    }
+
+    async fn lock_all(&self, ws: &str) {
+        let all = [oxid::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        self.acquire_locks(ws, &all, h(), 0).await.unwrap();
+    }
 }
