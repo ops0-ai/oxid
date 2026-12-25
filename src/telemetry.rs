@@ -4,7 +4,7 @@
 //! Spans use the target `run_span` and audit events `run_audit`. Only those two targets are
 //! exported, and they reach `--log-file` but never the console.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -427,6 +427,53 @@ mod otel {
     /// The first export failure: `<endpoint> (<kind>)`, never an error text.
     static FAILURE: OnceLock<String> = OnceLock::new();
 
+    /// Spans ended, and spans handed to the exporter: the rest were dropped (the batch queue
+    /// was full), which the exit warning counts.
+    static ENDED: AtomicU64 = AtomicU64::new(0);
+    static SENT: AtomicU64 = AtomicU64::new(0);
+
+    /// The OTLP span exporter, counting what it is given ([`SENT`]).
+    #[derive(Debug)]
+    struct Counted<E>(E);
+
+    impl<E: opentelemetry_sdk::trace::SpanExporter> opentelemetry_sdk::trace::SpanExporter
+        for Counted<E>
+    {
+        fn export(
+            &self,
+            batch: Vec<opentelemetry_sdk::trace::SpanData>,
+        ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+            SENT.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            self.0.export(batch)
+        }
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+            self.0.shutdown_with_timeout(timeout)
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            self.0.force_flush()
+        }
+        fn set_resource(&mut self, resource: &opentelemetry_sdk::Resource) {
+            self.0.set_resource(resource)
+        }
+    }
+
+    /// Counts the spans that end ([`ENDED`]), beside the batch processor.
+    #[derive(Debug)]
+    struct Ended;
+
+    impl opentelemetry_sdk::trace::SpanProcessor for Ended {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {
+            ENDED.fetch_add(1, Ordering::Relaxed);
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
     /// The one OpenTelemetry warning line a process prints (section 6.11): the first
     /// configuration problem, or else the first export failure.
     pub(super) fn warn_once(message: &str) {
@@ -505,10 +552,11 @@ mod otel {
                             .with_max_queue_size(sdk::OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT)
                             .with_max_export_batch_size(batch);
                     }
-                    let processor = sdk::BatchSpanProcessor::builder(exporter)
+                    let processor = sdk::BatchSpanProcessor::builder(Counted(exporter))
                         .with_batch_config(config.build())
                         .build();
                     let provider = SdkTracerProvider::builder()
+                        .with_span_processor(Ended)
                         .with_span_processor(processor)
                         .with_resource(resource.clone())
                         .build();
@@ -758,6 +806,21 @@ mod otel {
         if let Some(failure) = FAILURE.get() {
             warn_once(&format!(
                 "OpenTelemetry export to {failure} failed; some telemetry from this run was not sent"
+            ));
+        }
+        // Only when every export finished: spans a flush cut off are the failure's (above).
+        let (ended, sent) = (ENDED.load(Ordering::Relaxed), SENT.load(Ordering::Relaxed));
+        if FAILURE.get().is_none() && ended > sent {
+            use opentelemetry_sdk::trace as sdk;
+            let queue = env(sdk::OTEL_BSP_MAX_QUEUE_SIZE)
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(sdk::OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT);
+            warn_once(&format!(
+                "OpenTelemetry dropped {} of {ended} spans from this run: they ended faster than \
+                 the exporter sent them and its queue of {queue} was full \
+                 (OTEL_BSP_MAX_QUEUE_SIZE); set it higher to keep them",
+                ended - sent
             ));
         }
     }

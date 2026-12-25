@@ -122,6 +122,23 @@
 - A run that failed after it committed rows (a partly failed `destroy -target`) counts as oxid writing the workspace, as a succeeded one: a later `import tfstate` is refused without `-force` and `sync` is refused. The check that refuses the import runs under the workspace lock, and an import journals its deposed objects in its own transaction.
 - On SQLite, each batch of `oxid state encryption enable`, `rekey` and `disable` is fenced by the workspace lock, as on PostgreSQL: a lease lost between batches writes nothing more.
 - The next upgrade removes temporary database copies (`<db>.pre-0.11.<id>.tmp`) an hour old that a killed upgrade left.
+- A plan no longer marks `terraform_data`'s `triggers_replace` with `# forces replacement`, and a forced value becoming unknown is marked on both sides of the arrow (`time_static.rfc3339`), as OpenTofu 1.11.5 prints them. The JSON plan's `replace_paths` is unchanged. (#145)
+- `oxid query` masks only the marked part of an attribute (`input["pw"]`, not all of `input`) and the values that copy it, on SQLite and PostgreSQL, as `state show` does; an attribute where a copied map's key shows is masked whole. History rows written before 0.5.0 are still masked by whole attribute. On PostgreSQL a writer updates the query views (also ones a 0.11.1 `setup-query-role` made again), and 0.11.1 runners keep querying them. (#146)
+- `oxid query` shows dynamic values (`terraform_data`'s `input`, `output` and `triggers_replace`) as plain JSON, without oxid's internal type wrapper, so JSON functions over `attributes_json` give what `show -json` shows. (#147)
+- `oxid init` lists and counts a provider once when the state records it under the other default registry host (state another engine applied). (#148)
+- A configuration that names a provider's registry host moves rows imported from the other default host to it at the next apply, so `init` installs one provider and `state export` names one host. (#153)
+- A Cloud KMS key that refuses the data key is answered with the `gcloud kms keys versions restore` and `enable` hint, not the AWS one. (#149)
+- `oxid state export` with a configuration that does not load says so first, naming the file and line, and that the export uses the stored sensitive marks only. (#150)
+- `oxid query` shows no copy of a secret in a history row written before 0.11.1 whose resource is gone: such a row of a run before 0.11.1 (or of no run) shows only its `id`, on SQLite and PostgreSQL. (#151)
+- `host_key` is read as OpenTofu reads it: a key type and a base64 key (the type word is not checked; what follows the key is ignored). A key mismatch names the host and the presented and pinned keys by type and SHA256 fingerprint. (#152)
+- Behaviour change (deprecation): a `host_key` that is a bare base64 key, with no key type, still works in 0.11 but warns, and is refused from 0.12 as OpenTofu refuses it. Write it as `<key type> <base64 key>`, as a `.pub` file holds it. (#152)
+- A `dynamic` block that would generate `provisioner`, `connection` or `lifecycle` in an override file is refused naming the override file and line, not the file it merges into. (#154)
+- Writing to a mirror workspace points to `oxid sync` (or `oxid sync <file>`) when oxid read the mirrored state itself; only a mirror synced from standard input gets the `tofu state pull | oxid sync -` hint. (#155)
+- OpenTelemetry spans dropped because the export queue was full are counted in one warning at exit, naming the queue size in effect, and `docs/commands.md` names `OTEL_BSP_MAX_QUEUE_SIZE` as the limit. (#158)
+- `oxid state encryption rekey -drop-unreadable` drops each value no key opens (listing its row) and finishes; without it, a rekey stopped by such a value says so and keeps the old key. A command refused after an interrupted `enable` in mode full says to run `enable` again. (#132)
+- The run's first record is bounded on the client side, as its final record is; `docs/postgresql.md` says which settings a transaction pooler loses and to set them on the role. (part of #91)
+- The external key command and the YAML runner's `terraform_binary` are started as `local-exec` is: in their own process group (a Job Object on Windows), killed whole when their run is dropped or times out and, on Unix, when oxid is killed; the YAML runner's command gets no stdin. (part of #177)
+- `docs/state-and-safety.md` has a backup, restore and recovery runbook and a "Limits and sizing" section. (#96, #162)
 
 ## v0.11.1 (2026-12-24)
 

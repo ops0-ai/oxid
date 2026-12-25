@@ -3699,7 +3699,9 @@ impl ResourceEngine {
     }
 
     /// The provider instance `configured` to record for the unchanged stored `row`, when it is
-    /// another than the row's (on either default registry, one provider is the same).
+    /// another than the row's (on either default registry, one provider is the same, unless
+    /// the configuration names the registry: then rows imported from the other one move to it,
+    /// so the workspace keeps one).
     fn moved_provider(
         &self,
         row: &crate::state::models::ResourceState,
@@ -3708,11 +3710,23 @@ impl ResourceEngine {
     ) -> Option<String> {
         use crate::state::models::{DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST};
         let pm = &self.provider_manager;
+        let named_host = crate::provider::manager::split_instance(configured)
+            .0
+            .split('/')
+            .count()
+            == 3;
         let key = |i: &str| {
-            (pm.instance_key(i).ok())
-                .map(|k| k.replace(OPENTOFU_PROVIDER_HOST, DEFAULT_PROVIDER_HOST))
+            (pm.instance_key(i).ok()).map(|k| match named_host {
+                true => k,
+                false => k.replace(OPENTOFU_PROVIDER_HOST, DEFAULT_PROVIDER_HOST),
+            })
         };
-        let stored = key(&stored_provider_instance(row, provider_map))?;
+        // The row's own record (not the configured twin [`stored_provider_instance`] maps it to).
+        let recorded = crate::state::models::provider_instance(&row.provider_source);
+        let stored = match recorded.is_empty() {
+            true => key(&stored_provider_instance(row, provider_map))?,
+            false => key(&configured_instance(recorded))?,
+        };
         (key(configured)? != stored).then(|| configured.to_string())
     }
 
@@ -8224,19 +8238,49 @@ pub fn history_attributes(state: &serde_json::Value, marks: &[String]) -> Result
 /// The values `state` holds under the saved marks `marks`, to find the copies a provider makes
 /// of them (`terraform_data.output`): its strings, and its numbers and booleans.
 pub fn own_secrets(state: &serde_json::Value, marks: &[String]) -> Result<Secrets> {
+    secrets_of(state, marks, false)
+}
+
+/// [`own_secrets`], with `keys`: a marked map's keys too (a copy of the map shows them). Only
+/// for `oxid query`'s masking: history is stored without them, so a key word (`password`)
+/// does not mask every stored value containing it.
+fn secrets_of(state: &serde_json::Value, marks: &[String], keys: bool) -> Result<Secrets> {
     let mut strings = Vec::new();
     masked_strings(marks, state, &mut strings);
-    let mut secrets = Secrets::new(&strings)?;
-    if marks.iter().any(|k| k != "id") {
-        let mut plain = state.clone();
-        crate::cty::json::strip_wrappers(&mut plain);
-        for k in marks.iter().filter(|k| *k != "id") {
-            if let Some(v) = crate::cty::path::marked_value(&plain, k) {
-                scalars(v, &mut secrets.scalars);
-            }
-        }
+    let mut plain = state.clone();
+    crate::cty::json::strip_wrappers(&mut plain);
+    let marked: Vec<&serde_json::Value> = (marks.iter().filter(|k| *k != "id"))
+        .filter_map(|k| crate::cty::path::marked_value(&plain, k))
+        .collect();
+    if keys {
+        marked.iter().for_each(|v| object_keys(v, &mut strings));
     }
+    let mut secrets = Secrets::new(&strings)?;
+    marked.iter().for_each(|v| scalars(v, &mut secrets.scalars));
     Ok(secrets)
+}
+
+/// Whether an object key in `v`, at any depth, shows one of `secrets`.
+fn key_reveals(v: &serde_json::Value, secrets: &Secrets) -> bool {
+    match v {
+        serde_json::Value::Array(items) => items.iter().any(|i| key_reveals(i, secrets)),
+        serde_json::Value::Object(m) => m
+            .iter()
+            .any(|(k, v)| reveals(&k.as_str().into(), secrets) || key_reveals(v, secrets)),
+        _ => false,
+    }
+}
+
+/// The object keys in `v`, at every depth.
+fn object_keys(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Array(items) => items.iter().for_each(|i| object_keys(i, out)),
+        serde_json::Value::Object(m) => {
+            out.extend(m.keys().filter(|k| !k.is_empty()).cloned());
+            m.values().for_each(|i| object_keys(i, out));
+        }
+        _ => {}
+    }
 }
 
 /// The number and boolean leaves of `v`.
@@ -8249,42 +8293,48 @@ fn scalars(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
     }
 }
 
-/// What `oxid query` shows of `attrs` (a JSON object): each top-level attribute a mark in
-/// `marks` points into, and each other one but `id` showing a value `source` holds under
-/// `source_marks` (see [`own_secrets`]), read [`SENSITIVE_VALUE`]. `None` (shown as NULL)
-/// when `attrs` is not an object.
+/// What `oxid query` shows of `attrs` (a JSON object): plain JSON (each dynamic value without
+/// its type wrapper, as `show -json` gives it), with what each mark in `marks` points to, and
+/// each value outside `id` showing a value `source` holds under `source_marks` (see
+/// [`own_secrets`]), read [`SENSITIVE_VALUE`]. A mark whose path is not there masks its whole
+/// top-level attribute. `None` (shown as NULL) when `attrs` is not an object.
 pub fn query_redacted(
     attrs: &serde_json::Value,
     marks: &[String],
     source: &serde_json::Value,
     source_marks: &[String],
 ) -> Result<Option<serde_json::Value>> {
-    let Some(obj) = attrs.as_object() else {
+    if !attrs.is_object() {
         return Ok(None);
-    };
-    let mut keys: Vec<&str> = marks
-        .iter()
-        .map(|m| crate::cty::path::path_steps(m).0)
-        .collect();
-    let secrets = own_secrets(source, source_marks)?;
+    }
+    let mut shown = attrs.clone();
+    crate::cty::json::strip_wrappers(&mut shown);
+    let mut paths = marks.to_vec();
+    let secrets = secrets_of(source, source_marks, true)?;
     if !secrets.is_empty() {
-        for (k, v) in obj {
-            let mut found = Vec::new();
-            if k != "id" && !keys.contains(&k.as_str()) {
-                revealing(v, k, &secrets, &mut found);
-            }
-            if !found.is_empty() {
-                keys.push(k);
+        for (k, v) in shown.as_object().into_iter().flatten() {
+            match k != "id" && key_reveals(v, &secrets) {
+                // A key cannot be masked alone: its whole attribute is.
+                true => paths.push(k.clone()),
+                false if k != "id" => revealing(v, k, &secrets, &mut paths),
+                false => {}
             }
         }
     }
-    let mut shown = obj.clone();
-    for k in keys {
-        if let Some(v) = shown.get_mut(k) {
-            *v = SENSITIVE_VALUE.into();
-        }
+    crate::cty::path::mask(&mut shown, &paths, &SENSITIVE_VALUE.into());
+    Ok(Some(shown))
+}
+
+/// Whether a run by oxid `version` stored history with copies of secrets masked (0.11.1 on;
+/// a pre-release of 0.11.1, an unknown version or no run counts as before).
+pub fn masks_copies(version: Option<&str>) -> bool {
+    let Some(v) = version else { return false };
+    let (base, pre) = v.split_once('-').map_or((v, false), |(b, _)| (b, true));
+    let parts: Option<Vec<u64>> = base.split('.').map(|p| p.parse().ok()).collect();
+    match parts.as_deref() {
+        Some([a, b, c]) => (*a, *b, *c) > (0, 11, 1) || ((*a, *b, *c) == (0, 11, 1) && !pre),
+        _ => false,
     }
-    Ok(Some(shown.into()))
 }
 
 /// Secret values to mask, matched in one pass however many there are: a string shows one when
@@ -9610,6 +9660,31 @@ fn configured_instance(instance: String) -> String {
     }
 }
 
+/// `instance` as recorded, its provider on either default registry, as the configuration's
+/// source for that provider names it (on either default registry, one provider is the same, as
+/// `moved_provider` sees it): an orphan recorded under the other host is destroyed by the
+/// configured, installed provider. Others unchanged.
+fn twin_instance(instance: String, provider_map: &HashMap<String, String>) -> String {
+    use crate::provider::manager::{instance_module, instance_source, split_instance};
+    use crate::state::models::{provider_fqn, DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST};
+    let one =
+        |s: &str| provider_fqn(s).map(|f| f.replace(OPENTOFU_PROVIDER_HOST, DEFAULT_PROVIDER_HOST));
+    let (source, alias) = split_instance(&instance);
+    let default_host = [DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST]
+        .iter()
+        .any(|h| source.to_ascii_lowercase().starts_with(&format!("{h}/")));
+    if !default_host || instance_module(&instance).is_some() || is_keyed_instance(&instance) {
+        return instance;
+    }
+    let configured = (provider_map.values())
+        .filter(|c| one(c).is_some() && one(c) == one(source))
+        .min();
+    match configured {
+        Some(c) if c != source => instance_source(c, alias),
+        _ => instance,
+    }
+}
+
 /// The provider instance recorded for a stored resource: oxid's `hashicorp/aws[.alias]`, or
 /// imported Terraform state's `provider["registry.terraform.io/hashicorp/aws"][.alias]`.
 /// Rows without one use the provider their type prefix implies.
@@ -9619,7 +9694,7 @@ fn stored_provider_instance(
 ) -> String {
     let p = crate::state::models::provider_instance(&row.provider_source);
     if !p.is_empty() {
-        return configured_instance(p);
+        return twin_instance(configured_instance(p), provider_map);
     }
     let prefix = row.resource_type.split('_').next().unwrap_or_default();
     provider_map

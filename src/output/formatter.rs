@@ -652,6 +652,8 @@ fn attribute_lines(
         change.action == ResourceAction::Replace
             // A tainted object is replaced whatever changes, as OpenTofu shows it.
             && change.action_reason.as_deref() != Some("replace_because_tainted")
+            // OpenTofu 1.11.5 marks no dynamic value (`terraform_data`'s `triggers_replace`).
+            && !objects.contains(k)
             // A nested path marks its top-level attribute, the one shown here.
             && (change.requires_replace.iter()).any(|p| crate::cty::path::path_steps(p).0 == k)
     };
@@ -778,9 +780,17 @@ fn attribute_lines(
         .map(|(sign, k, v)| {
             let mut v = v;
             if forces(k) {
-                // After the first line: `= { # forces replacement`.
+                // After the first line: `= { # forces replacement`. A value becoming unknown
+                // marks its old value too, as OpenTofu 1.11.5 shows it (`time_static.rfc3339`).
+                let unknown = " -> (known after apply)";
+                let (old, end) = match v.strip_suffix(unknown) {
+                    Some(old) => (old.to_string(), format!("{unknown} # forces replacement")),
+                    None => (v, String::new()),
+                };
+                v = old;
                 let at = v.find('\n').unwrap_or(v.len());
                 v.insert_str(at, " # forces replacement");
+                v.push_str(&end);
             }
             format!("      {sign} {k:<width$} = {v}")
         })

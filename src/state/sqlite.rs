@@ -1772,9 +1772,10 @@ impl StateBackend for SqliteBackend {
                     )?
                     .query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
-                // History is redacted with the marks of its resource.
+                // History is redacted with the marks of its resource and its run's version.
                 let wanted = |t: &str| {
-                    lower.contains(t) || (t == "resources" && lower.contains("resource_history"))
+                    lower.contains(t)
+                        || (matches!(t, "resources" | "runs") && lower.contains("resource_history"))
                 };
                 // The others as empty tables, so `sqlite_master` lists every table.
                 // Wrapped data keys are never for queries : no such table.
@@ -2763,30 +2764,46 @@ fn register_redact(db: &Connection) -> rusqlite::Result<()> {
                 .flatten()
         })();
         Ok(redacted.map(|v| v.to_string()))
+    })?;
+    db.create_scalar_function("oxid_masks_copies", 1, flags, |ctx| {
+        Ok(crate::executor::engine::masks_copies(
+            ctx.get::<Option<String>>(0)?.as_deref(),
+        ))
     })
 }
 
 /// What `oxid query` sees of the tables that hold secrets, run on its copies (see
-/// `query_with_columns`), with [`register_redact`]: sensitive attributes (by
-/// `sensitive_attrs`, whole top-level attribute), the attributes showing their values, and
-/// sensitive outputs read `(sensitive value)`; provider private data and the journal's planned
+/// `query_with_columns`), with [`register_redact`]: sensitive values (by `sensitive_attrs`, each
+/// by its path), the values showing them, and sensitive outputs read `(sensitive value)`, and
+/// dynamic values lose their type wrapper; provider private data and the journal's planned
 /// objects read NULL. As `postgres::query_view_column`. History first: it reads the
 /// resources' values.
 const QUERY_REDACTIONS: &[(&str, &str)] = &[
     (
         // History is stored masked (0.5.0 on): rows marked so when written are shown as
         // stored, but for copies of the resource's sensitive values (rows written before
-        // 0.11.1 kept them). Older rows are masked by the resource's marks, or, once it is
-        // gone, show nothing but `id`.
+        // 0.11.1 kept them). Older rows, and rows of a run before 0.11.1 (or of no run) whose
+        // resource is gone, are masked by the resource's marks (each whole top-level attribute
+        // they point into: a mark's path may have moved since), or, once it is gone, show
+        // nothing but `id`.
         "resource_history",
         "CREATE INDEX oxid_redact_lookup ON resources (workspace_id, address);
-         UPDATE resource_history SET attributes_json = CASE WHEN stored_masked IS 1 THEN
-             COALESCE((SELECT oxid_redact(resource_history.attributes_json, '[]',
+         UPDATE resource_history SET attributes_json = CASE
+           WHEN stored_masked IS 1 AND EXISTS (SELECT 1 FROM resources r
+                 WHERE r.workspace_id = resource_history.workspace_id
+                   AND r.address = resource_history.address) THEN
+             (SELECT oxid_redact(resource_history.attributes_json, '[]',
                  r.attributes_json, r.sensitive_attrs) FROM resources r
                  WHERE r.workspace_id = resource_history.workspace_id
-                   AND r.address = resource_history.address), attributes_json)
+                   AND r.address = resource_history.address)
+           WHEN stored_masked IS 1 AND oxid_masks_copies((SELECT oxid_version FROM runs
+                 WHERE runs.id = resource_history.run_id)) THEN
+             oxid_redact(attributes_json, '[]', NULL, NULL)
            ELSE (SELECT oxid_redact(attributes_json, m, attributes_json, m) FROM (SELECT
-             COALESCE((SELECT r.sensitive_attrs FROM resources r
+             COALESCE((SELECT CASE WHEN json_type(r.sensitive_attrs) = 'array' THEN
+                   (SELECT json_group_array(DISTINCT CASE WHEN instr(value, '[') > 0
+                     THEN substr(value, 1, instr(value, '[') - 1) ELSE value END)
+                    FROM json_each(r.sensitive_attrs)) END FROM resources r
                  WHERE r.workspace_id = resource_history.workspace_id
                    AND r.address = resource_history.address),
                CASE WHEN json_valid(attributes_json) THEN (SELECT json_group_array(key)

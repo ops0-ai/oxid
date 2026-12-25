@@ -601,7 +601,7 @@ fn a_replacement_applies_the_create_plan_it_checked() {
     ok(o);
     let rows: serde_json::Value =
         serde_json::from_str(rows[rows.find('[').unwrap()..].trim()).unwrap();
-    let output = &rows[0]["attributes_json"]["output"]["\u{0}oxid:typed"][1];
+    let output = &rows[0]["attributes_json"]["output"];
     assert_eq!(output, "in", "{rows}\n{out}");
 }
 

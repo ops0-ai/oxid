@@ -386,6 +386,58 @@ fn test_wrong_missing_or_mismatched_key_fails_closed_postgres() {
     }
 }
 
+/// A value no key opens stops a rekey with its row named and the way past it (the old data key
+/// kept); the rekey resumed with `-drop-unreadable` drops it, lists its row and finishes.
+fn rekey_unreadable_value(db: &Db) {
+    let (mut p, _) = project(db);
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    // A sealed value moved to another row: no key opens it there.
+    let db_attrs =
+        p.query("SELECT attributes_json FROM resources WHERE address = 'terraform_data.db'");
+    let input = json(db_attrs[0].as_deref().unwrap())["input"].clone();
+    let derived =
+        p.query("SELECT attributes_json FROM resources WHERE address = 'terraform_data.derived'");
+    let mut derived = json(derived[0].as_deref().unwrap());
+    derived["output"] = input;
+    p.exec(&format!(
+        "UPDATE resources SET attributes_json = '{}' WHERE address = 'terraform_data.derived'",
+        derived.to_string().replace('\'', "''")
+    ));
+    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS2);
+    let out = p.fails(&["state", "encryption", "rekey", "-auto-approve"]);
+    assert!(
+        out.contains("a sealed value at resources terraform_data.derived attributes output"),
+        "{out}"
+    );
+    assert!(out.contains("rekey -drop-unreadable"), "{out}");
+    let out = p.ok(&[
+        "state",
+        "encryption",
+        "rekey",
+        "-drop-unreadable",
+        "-auto-approve",
+    ]);
+    assert!(out.contains("dropped: terraform_data.derived"), "{out}");
+    let keys = p.query("SELECT kid FROM encryption_keys");
+    assert_eq!(keys.len(), 1, "the old data key is deleted: {keys:?}");
+    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    p.ok(&["plan"]);
+}
+
+#[test]
+fn test_rekey_names_an_unreadable_row_sqlite() {
+    rekey_unreadable_value(&Db::Sqlite);
+}
+
+#[test]
+fn test_rekey_names_an_unreadable_row_postgres() {
+    if let Some(db) = Db::pg() {
+        rekey_unreadable_value(&db);
+    }
+}
+
 /// S8: rotate-key keeps every value and changes who opens it; rekey re-encrypts everything
 /// with a new data key; disable decrypts; -lost-key drops what no key opens.
 fn key_lifecycle(db: &Db) {
@@ -489,6 +541,35 @@ fn test_rotate_rekey_and_lost_key_postgres() {
     if let Some(db) = Db::pg() {
         key_lifecycle(&db);
     }
+}
+
+/// An `enable` in mode full killed midway leaves plain values the next command refuses: the
+/// refusal says to run enable again, and enable finishes it.
+#[test]
+fn test_interrupted_enable_refusal_says_to_run_enable_again() {
+    let (mut p, _) = project(&Db::Sqlite);
+    p.unset_env("OXID_STATE_PASSPHRASE");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
+    p.set_env("OXID_STATE_ENCRYPTION_MODE", "full");
+    let killed = p.run(
+        &["state", "encryption", "enable", "-auto-approve"],
+        &[
+            ("OXID_TEST_FAULT", "kill-encryption-batch:1"),
+            ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
+        ],
+    );
+    assert!(!killed.status.success());
+    killed_run_locks_expire();
+    let out = p.fails(&["plan"]);
+    assert!(
+        out.contains("an `oxid state encryption enable` was interrupted")
+            && out.contains("run `oxid state encryption enable` again"),
+        "{out}"
+    );
+    p.ok(&["state", "encryption", "enable", "-auto-approve"]);
+    p.ok(&["plan"]);
 }
 
 /// S3, S9: a workspace with rows and no key is warned about and never rewritten implicitly;
@@ -1209,6 +1290,9 @@ fn test_gcp_kms_with_adc_against_a_stub() {
     );
     let out = p.fails(&["plan"]);
     assert!(out.contains("Decryption failed"), "{out}");
+    // Cloud KMS's own command, not another cloud's.
+    assert!(out.contains("gcloud kms keys versions restore"), "{out}");
+    assert!(!out.contains("aws kms"), "{out}");
 }
 
 /// The variable a key provider reads its passphrase from (`passphrase = var.pass`) is not

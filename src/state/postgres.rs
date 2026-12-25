@@ -90,37 +90,43 @@ pub fn query_view_schema(schema: &str) -> Result<String> {
 /// refuses views made with another (an earlier one missed values copied from sensitive ones).
 const REDACT_VERSION: u32 = 2;
 const REDACT_COMMENT: &str = "oxid query redaction ";
+/// In this oxid's `oxid_redact` body (0.11.2 on): a body without it (made by 0.11.1's
+/// `setup-query-role`, whose comment says version 2 too) is made again by a writer.
+const REDACT_BODY: &str = "oxid query redaction body 3";
 
 /// `<views>.oxid_redact(attrs, marks, source, source_marks)`, as
-/// `engine::query_redacted` (which SQLite runs): `attrs` with each top-level attribute a mark
-/// in `marks` points into, and each other one but `id` showing a value `source` holds under
-/// `source_marks`, read `"(sensitive value)"`. A string shows a string value when it equals
-/// it or, for one of 4+ characters, contains it, also as JSON escapes it; a number or boolean
-/// when it equals one. The words of a dynamic value's type are no secret. Fails closed: NULL
-/// when `attrs` is not an object or a marks argument is not an array of strings (a NULL
-/// `source` has no secrets). Each row's secrets are read once (the long ones as `LIKE`
-/// patterns, matched in C by `LIKE ANY`). Its own search path: it sees raw values, so a caller's search path must not
-/// choose the functions and operators it runs.
+/// `engine::query_redacted` (which SQLite runs): `attrs` as plain JSON (each dynamic value
+/// without its type wrapper), with what each mark in `marks` points to (its whole top-level
+/// attribute when the path is not there), and each value outside `id` showing a value `source`
+/// holds under `source_marks`, read `"(sensitive value)"`. A string shows a string value when
+/// it equals it or, for one of 4+ characters, contains it, also as JSON escapes it; a number
+/// or boolean when it equals one. The words of a dynamic value's type are no secret. Fails
+/// closed: NULL when `attrs` is not an object or a marks argument is not an array of strings
+/// (a NULL `source` has no secrets). Each row's secrets are read once (the long ones as `LIKE`
+/// patterns, matched in C by `LIKE ANY`). Its own search path: it sees raw values, so a
+/// caller's search path must not choose the functions and operators it runs.
+/// [`REDACT_VERSION`] stays 2: this body masks the same secrets as 0.11.1's and shows more of
+/// the rest, so an earlier 0.11 binary keeps querying views made with it.
 fn redact_function_sql(views: &str) -> [String; 3] {
     [
         format!(
             r#"CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb,
   source jsonb, source_marks jsonb)
 RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $f$
+-- {REDACT_BODY}
 DECLARE
   typed text := chr(1) || 'oxid:typed';
-  masked text[] := '{{}}';
   exact text[] := '{{}}';
   long text[] := '{{}}';
   scalars jsonb[] := '{{}}';
-  w text; m text; top text; step text; v jsonb; leaf jsonb; s text; e text; k text; val jsonb;
+  steps text := E'\\[("(?:[^"\\\\]|\\\\.)*"|[0-9]+)\\]';
+  w text; m text; top text; step text; rest text; p text[]; v jsonb; leaf jsonb; s text; e text;
+  found text[];
 BEGIN
   IF jsonb_typeof(attrs) IS DISTINCT FROM 'object' OR jsonb_typeof(marks) IS DISTINCT FROM 'array'
     OR EXISTS (SELECT 1 FROM jsonb_array_elements(marks) x WHERE jsonb_typeof(x) <> 'string') THEN
     RETURN NULL;
   END IF;
-  SELECT coalesce(array_agg(split_part(x, '[', 1)), '{{}}') INTO masked
-    FROM jsonb_array_elements_text(marks) x;
   IF source IS NOT NULL THEN
     IF jsonb_typeof(source) IS DISTINCT FROM 'object'
       OR jsonb_typeof(source_marks) IS DISTINCT FROM 'array'
@@ -141,43 +147,91 @@ BEGIN
         EXIT WHEN v IS NULL;
       END LOOP;
       v := coalesce(v, source -> top);
+      found := '{{}}';
       FOR leaf IN SELECT jsonb_path_query(v, 'strict $.**') LOOP
         IF jsonb_typeof(leaf) IN ('number', 'boolean') THEN
           scalars := scalars || leaf;
         ELSIF jsonb_typeof(leaf) = 'string' THEN
-          s := leaf #>> '{{}}';
-          CONTINUE WHEN s IN ('', 'bool', 'number', 'string', 'dynamic', 'list', 'map', 'set',
-            'object', 'tuple');
-          -- As JSON escapes it too (a copy inside a JSON document).
-          e := to_jsonb(s)::text;
-          e := substr(e, 2, length(e) - 2);
-          FOREACH w IN ARRAY CASE WHEN e = s THEN ARRAY[s] ELSE ARRAY[s, e] END LOOP
-            exact := exact || w;
-            -- `LIKE '%<x>%'`, its `\`, `%` and `_` escaped.
-            IF char_length(s) >= 4 THEN
-              long := long || ('%' || replace(replace(replace(w, E'\\', E'\\\\'), '%', E'\\%'),
-                '_', E'\\_') || '%');
-            END IF;
-          END LOOP;
+          found := found || (leaf #>> '{{}}');
+        ELSIF jsonb_typeof(leaf) = 'object' THEN
+          -- A marked map's keys too: a copy of it shows them.
+          found := found || ARRAY(SELECT k FROM jsonb_object_keys(leaf) k WHERE k <> typed);
         END IF;
+      END LOOP;
+      FOREACH s IN ARRAY found LOOP
+        CONTINUE WHEN s IN ('', 'bool', 'number', 'string', 'dynamic', 'list', 'map', 'set',
+          'object', 'tuple');
+        -- As JSON escapes it too (a copy inside a JSON document).
+        e := to_jsonb(s)::text;
+        e := substr(e, 2, length(e) - 2);
+        FOREACH w IN ARRAY CASE WHEN e = s THEN ARRAY[s] ELSE ARRAY[s, e] END LOOP
+          exact := exact || w;
+          -- `LIKE '%<x>%'`, its `\`, `%` and `_` escaped.
+          IF char_length(s) >= 4 THEN
+            long := long || ('%' || replace(replace(replace(w, E'\\', E'\\\\'), '%', E'\\%'),
+              '_', E'\\_') || '%');
+          END IF;
+        END LOOP;
       END LOOP;
     END LOOP;
   END IF;
+  -- Plain JSON: each value written with its type replaced by the value, the deepest first
+  -- (a path holds the wrappers above it).
+  -- (Only where there is one: most rows hold none.)
+  FOR p IN WITH RECURSIVE t(tp, tv) AS (
+      SELECT ARRAY[]::text[], attrs WHERE strpos(attrs::text, 'oxid:typed') > 0
+      UNION ALL
+      SELECT t.tp || c.ck, c.cv FROM t, LATERAL (
+        SELECT key, value FROM jsonb_each(CASE WHEN jsonb_typeof(t.tv) = 'object' THEN t.tv END)
+        UNION ALL
+        SELECT (o - 1)::text, value FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(t.tv) = 'array' THEN t.tv END) WITH ORDINALITY a(value, o)
+      ) c(ck, cv))
+    SELECT tp FROM t WHERE cardinality(tp) > 0 AND jsonb_typeof(tv) = 'object' AND tv ? typed
+      AND jsonb_typeof(tv -> typed) = 'array' AND jsonb_array_length(tv -> typed) = 2
+    ORDER BY cardinality(tp) DESC LOOP
+    attrs := jsonb_set(attrs, p, attrs #> (p || ARRAY[typed, '1']));
+  END LOOP;
+  -- What each mark points to, else its whole attribute.
+  FOR m IN SELECT jsonb_array_elements_text(marks) LOOP
+    top := split_part(m, '[', 1);
+    CONTINUE WHEN NOT attrs ? top;
+    rest := substr(m, length(top) + 1);
+    p := ARRAY[top];
+    FOR step IN SELECT x[1] FROM regexp_matches(rest, steps, 'g') x LOOP
+      p := p || CASE WHEN left(step, 1) = '"' THEN step::jsonb #>> '{{}}' ELSE step END;
+    END LOOP;
+    IF regexp_replace(rest, steps, '', 'g') <> '' OR attrs #> p IS NULL THEN
+      p := ARRAY[top];
+    END IF;
+    attrs := jsonb_set(attrs, p, to_jsonb('(sensitive value)'::text));
+  END LOOP;
+  -- Each value outside `id` showing a secret.
   IF cardinality(exact) > 0 OR cardinality(scalars) > 0 THEN
-    FOR k, val IN SELECT key, value FROM jsonb_each(attrs) LOOP
-      CONTINUE WHEN k = 'id' OR k = ANY(masked);
-      IF EXISTS (SELECT 1 FROM jsonb_path_query(val, 'strict $.**') l WHERE
-          CASE jsonb_typeof(l)
-            WHEN 'string' THEN (l #>> '{{}}') = ANY(exact) OR (l #>> '{{}}') LIKE ANY(long)
-            WHEN 'number' THEN l = ANY(scalars)
-            WHEN 'boolean' THEN l = ANY(scalars)
-            ELSE false END) THEN
-        masked := masked || k;
-      END IF;
+    FOR p IN WITH RECURSIVE t(tp, tv) AS (
+        SELECT ARRAY[key], value FROM jsonb_each(attrs) WHERE key <> 'id'
+        UNION ALL
+        SELECT t.tp || c.ck, c.cv FROM t, LATERAL (
+          SELECT key, value FROM jsonb_each(CASE WHEN jsonb_typeof(t.tv) = 'object' THEN t.tv END)
+          UNION ALL
+          SELECT (o - 1)::text, value FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(t.tv) = 'array' THEN t.tv END) WITH ORDINALITY a(value, o)
+        ) c(ck, cv))
+      SELECT tp FROM t WHERE CASE jsonb_typeof(tv)
+          WHEN 'string' THEN (tv #>> '{{}}') = ANY(exact) OR (tv #>> '{{}}') LIKE ANY(long)
+          WHEN 'number' THEN tv = ANY(scalars)
+          WHEN 'boolean' THEN tv = ANY(scalars)
+          ELSE false END LOOP
+      attrs := jsonb_set(attrs, p, to_jsonb('(sensitive value)'::text));
+    END LOOP;
+    -- An attribute with an object key showing one, whole (a key cannot be masked alone).
+    FOR top IN SELECT key FROM jsonb_each(attrs) WHERE key <> 'id' AND EXISTS (
+        SELECT 1 FROM jsonb_path_query(value, 'strict $.** ? (@.type() == "object").keyvalue()') kv
+        WHERE (kv ->> 'key') = ANY(exact) OR (kv ->> 'key') LIKE ANY(long)) LOOP
+      attrs := jsonb_set(attrs, ARRAY[top], to_jsonb('(sensitive value)'::text));
     END LOOP;
   END IF;
-  RETURN attrs || coalesce((SELECT jsonb_object_agg(x, to_jsonb('(sensitive value)'::text))
-    FROM unnest(masked) x WHERE attrs ? x), '{{}}'::jsonb);
+  RETURN attrs;
 END
 $f$"#
         ),
@@ -212,19 +266,33 @@ fn query_view_column(
         ("resources", "private") => "NULL::bytea".to_string(),
         // History is stored masked (0.5.0 on): rows marked so when written are shown as
         // stored, but for copies of the resource's sensitive values (rows written before
-        // 0.11.1 kept them). Older rows are masked by the resource's marks, or, once it is
-        // gone, show nothing but `id`.
+        // 0.11.1 kept them). Older rows, and rows of a run before 0.11.1 (or of no run) whose
+        // resource is gone, are masked by the resource's marks (each whole top-level attribute
+        // they point into: a mark's path may have moved since), or, once it is gone, show
+        // nothing but `id`. The run's version is read from its whole row: a view made before
+        // migration 10 has no `oxid_version` column to name.
         ("resource_history", "attributes_json") => format!(
-            "CASE WHEN {} THEN COALESCE((SELECT {views}.oxid_redact(r.attributes_json, \
+            // In order: a run's version is looked up only for a row whose resource is gone.
+            "CASE WHEN {stored} AND EXISTS (SELECT 1 FROM {schema}.resources x \
+             WHERE x.workspace_id = r.workspace_id AND x.address = r.address) \
+             THEN (SELECT {views}.oxid_redact(r.attributes_json, \
              '[]'::jsonb, x.attributes_json, x.sensitive_attrs) FROM {schema}.resources x \
-             WHERE x.workspace_id = r.workspace_id AND x.address = r.address), \
-             r.attributes_json) ELSE (SELECT {views}.oxid_redact(r.attributes_json, m.m, \
-             r.attributes_json, m.m) FROM (SELECT COALESCE((SELECT x.sensitive_attrs FROM \
+             WHERE x.workspace_id = r.workspace_id AND x.address = r.address) \
+             WHEN {stored} AND COALESCE(( \
+             SELECT v ~ '^[0-9]+[.][0-9]+[.][0-9]+' AND (string_to_array(substring(v FROM \
+             '^[0-9]+[.][0-9]+[.][0-9]+'), '.')::numeric[] > ARRAY[0, 11, 1]::numeric[] \
+             OR v = '0.11.1') FROM (SELECT to_jsonb(x) ->> 'oxid_version' AS v \
+             FROM {schema}.runs x WHERE x.id = r.run_id) q), false) \
+             THEN {views}.oxid_redact(r.attributes_json, '[]'::jsonb, NULL, NULL) ELSE (SELECT {views}.oxid_redact(r.attributes_json, m.m, \
+             r.attributes_json, m.m) FROM (SELECT COALESCE((SELECT CASE WHEN \
+             jsonb_typeof(x.sensitive_attrs) = 'array' THEN (SELECT COALESCE(jsonb_agg(DISTINCT \
+             split_part(e, '[', 1)), '[]'::jsonb) FROM jsonb_array_elements_text(\
+             x.sensitive_attrs) e) END FROM \
              {schema}.resources x WHERE x.workspace_id = r.workspace_id AND x.address = \
              r.address), (SELECT COALESCE(jsonb_agg(k), '[]'::jsonb) FROM jsonb_object_keys(\
              CASE WHEN jsonb_typeof(r.attributes_json) = 'object' THEN r.attributes_json END) k \
              WHERE k <> 'id')) AS m) m) END",
-            match columns.iter().any(|c| c == "stored_masked") {
+            stored = match columns.iter().any(|c| c == "stored_masked") {
                 true => "r.stored_masked = 1",
                 false => "false",
             }
@@ -236,6 +304,19 @@ fn query_view_column(
         _ => format!("r.{quoted}"),
     };
     format!("{expr} AS {quoted}")
+}
+
+/// Whether the query views of `schema` exist with an `oxid_redact` another oxid made (its body
+/// lacks [`REDACT_BODY`]).
+async fn views_stale(conn: &mut sqlx::PgConnection, schema: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = to_regnamespace($1)
+           AND proname = 'oxid_redact' AND strpos(prosrc, $2) = 0)",
+    )
+    .bind(query_view_schema(schema)?)
+    .bind(REDACT_BODY)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// The SELECT of the query view of `table`, from its columns as they are now.
@@ -1000,6 +1081,32 @@ impl PostgresBackend {
         Ok(())
     }
 
+    /// [`views_stale`]'s views made again under the migrators' lock, as the owner role when
+    /// roles are set up and this login is a member of it.
+    async fn refresh_stale_views(&self) -> Result<()> {
+        let enforced = self.enforcement().await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(7364913829101)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(&format!(
+            "SET LOCAL search_path = {}, pg_catalog, pg_temp",
+            super::backends::pg::quote_ident(&self.schema)
+        ))
+        .execute(&mut *tx)
+        .await?;
+        if let Some(e) = &enforced {
+            sqlx::query(&format!("SET LOCAL ROLE {}", e.owner_role))
+                .execute(&mut *tx)
+                .await?;
+        }
+        if views_stale(&mut tx, &self.schema).await? {
+            refresh_views(&mut tx, &self.schema, &["resources", "resource_history"]).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The migrations still pending, and the write functions when the database's are older
     /// than [`postgres_schema::PG_FUNCTIONS_VERSION`], in one transaction under the lock that
     /// serializes migrators (so two binaries starting together install them once). Returns the
@@ -1132,6 +1239,10 @@ impl PostgresBackend {
             run_batch(&mut tx, &functions)
                 .await
                 .context("Failed to install oxid's PostgreSQL write functions")?;
+            // Bundle 3 (0.11.2): the query views mask by path and show dynamic values plain.
+            refresh_views(&mut tx, &self.schema, &["resources", "resource_history"])
+                .await
+                .context("Failed to update the query views")?;
         }
         if let Some(e) = enforced {
             // `harden` grants them again (CREATE OR REPLACE made them SECURITY INVOKER).
@@ -1732,6 +1843,20 @@ impl StateBackend for PostgresBackend {
             && functions_version(&mut *self.pool.acquire().await?, &self.schema).await?
                 < postgres_schema::PG_FUNCTIONS_VERSION;
         if dry_run || (pending.is_empty() && !old_functions) {
+            // Query views another oxid made again (0.11.1's `setup-query-role` after this one
+            // updated them): made again with this redaction, best effort (a login that may
+            // not leaves them; they mask as that oxid did).
+            let stale = match dry_run {
+                true => false,
+                false => views_stale(&mut *self.pool.acquire().await?, &self.schema)
+                    .await
+                    .unwrap_or(false),
+            };
+            if stale {
+                if let Err(e) = self.refresh_stale_views().await {
+                    tracing::debug!(error = %format!("{e:#}"), "Query views not updated");
+                }
+            }
             return Ok(pending);
         }
         // After setup-roles only the owner role's members migrate, as that role.

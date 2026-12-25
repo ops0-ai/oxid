@@ -370,6 +370,15 @@ fn merge_resource(base: &mut Block, o: Block, kind: &str, at: &str) -> Result<bo
                     merge_lifecycle(&mut base.body, lc.body);
                 }
             }
+            // Refused here, so the error names the override file (the parser sees it merged).
+            Structure::Block(d)
+                if d.identifier() == "dynamic"
+                    && (d.labels.first()).is_some_and(|l| {
+                        ["lifecycle", "provisioner", "connection"].contains(&l.as_str())
+                    }) =>
+            {
+                bail!("{at}: dynamic blocks cannot generate meta-argument blocks")
+            }
             s => items.push(s),
         }
     }

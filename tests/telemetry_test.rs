@@ -1148,3 +1148,35 @@ fn test_tf_log_keeps_provider_stderr_quiet_without_tf_log_provider() {
         assert!(err.contains(&format!("plain {CANARY}")), "{env:?}: {err}");
     }
 }
+
+/// Spans the batch queue had no room for are counted in one warning at exit (here a queue of
+/// one, exported only at exit): the dropped ones and those the collector got add up.
+#[test]
+fn test_otel_dropped_spans_are_counted_in_a_warning() {
+    let _serial = serial();
+    let collector = Collector::start(Answer::Ok);
+    let dir = workspace(20, "");
+    let mut env = otel_env(&collector.endpoint());
+    env.push(("OTEL_LOGS_EXPORTER", "none".to_string()));
+    env.push(("OTEL_BSP_MAX_QUEUE_SIZE", "1".to_string()));
+    env.push(("OTEL_BSP_SCHEDULE_DELAY", "600000".to_string()));
+    let (o, _) = apply(dir.path(), &refs(&env));
+    succeeded(&o);
+    let err = stderr(&o);
+    let line = (err.lines())
+        .find(|l| l.contains("OpenTelemetry dropped"))
+        .unwrap_or_else(|| panic!("{err}"));
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let at = words.iter().position(|w| *w == "dropped").unwrap();
+    let (dropped, ended): (usize, usize) = (
+        words[at + 1].parse().unwrap(),
+        words[at + 3].parse().unwrap(),
+    );
+    assert!(dropped > 0, "{line}");
+    assert_eq!(dropped + collector.spans().len(), ended, "{line}");
+    assert!(
+        line.contains("its queue of 1 was full (OTEL_BSP_MAX_QUEUE_SIZE)"),
+        "{line}"
+    );
+    assert_eq!(warnings(&o), 1, "{err}");
+}

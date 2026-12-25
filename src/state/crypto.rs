@@ -165,11 +165,22 @@ impl WorkspaceKeys {
         let Some(dek) = self.deks.get(kid) else {
             return Err(missing_kid(&self.workspace_id, kid));
         };
+        // Named by its place, as a value that does not open is.
+        let corrupt = || {
+            Refused::with_details(
+                "encryption_value_invalid",
+                format!(
+                    "the sealed value at {} is corrupt. Nothing was written.",
+                    at.join(" ")
+                ),
+                unreadable_at(at),
+            )
+        };
         let data = base64::engine::general_purpose::STANDARD
             .decode(data)
-            .map_err(|_| anyhow!("a sealed value is corrupt"))?;
+            .map_err(|_| corrupt())?;
         if data.len() < 12 + 16 {
-            bail!("a sealed value is corrupt");
+            return Err(corrupt());
         }
         let (nonce, msg) = data.split_at(12);
         let aad = aad(kid, &self.workspace_id, at);
@@ -179,16 +190,23 @@ impl WorkspaceKeys {
                 Payload { msg, aad: &aad },
             )
             .map_err(|_| {
-                Refused::error(
+                Refused::with_details(
                     "encryption_value_invalid",
                     format!(
                         "a sealed value at {} does not open with its key: it was changed, or \
                          copied from another row or attribute. Nothing was written.",
                         at.join(" ")
                     ),
+                    unreadable_at(at),
                 )
             })
     }
+}
+
+/// A refusal's details for a sealed value that does not open: where it is, and `unreadable`
+/// (what `rekey -drop-unreadable` drops, unlike a plain value where a sealed one belongs).
+pub fn unreadable_at(at: &[&str]) -> serde_json::Value {
+    serde_json::json!({ "unreadable": true, "at": at.join(" ") })
 }
 
 /// The associated data of a value at `at` (table, row, column, attribute), in workspace `ws`,
@@ -524,6 +542,11 @@ pub fn seal_imported(
     Ok((attrs, private))
 }
 
+/// Why an encrypted workspace holds a plain value where only sealed ones belong.
+const PLAIN_WHY: &str = "an `oxid state encryption enable` was interrupted (every command but \
+    enable is refused until it finishes: run `oxid state encryption enable` again), or it was \
+    changed by hand. Nothing was written.";
+
 /// A stored resource row's values opened. In an encrypted workspace provider private data is
 /// always sealed: plain data was written by hand (or by an `enable` that has not finished).
 pub fn open_resource(k: Option<&WorkspaceKeys>, r: &mut ResourceState) -> Result<()> {
@@ -536,9 +559,8 @@ pub fn open_resource(k: Option<&WorkspaceKeys>, r: &mut ResourceState) -> Result
         return Err(Refused::error(
             "encryption_value_invalid",
             format!(
-                "{}'s provider private data is stored in plain text in an encrypted workspace: it \
-                 was changed by hand, or an `oxid state encryption enable` has not finished (run \
-                 it again). Nothing was written.",
+                "{}'s provider private data is stored in plain text in an encrypted workspace: \
+                 {PLAIN_WHY}",
                 r.address
             ),
         ));
@@ -589,8 +611,7 @@ fn refuse_plain(k: &WorkspaceKeys, address: &str, attributes: &str) -> Result<()
             "encryption_value_invalid",
             format!(
                 "{address}.{key} is stored in plain text in workspace {}, which is encrypted in \
-                 mode full: it was changed by hand, or an `oxid state encryption enable` has not \
-                 finished (run it again). Nothing was written.",
+                 mode full: {PLAIN_WHY}",
                 k.workspace_id
             ),
         ));
@@ -760,8 +781,7 @@ pub fn open_op(k: Option<&WorkspaceKeys>, op: &mut PendingOp) -> Result<()> {
                     "encryption_value_invalid",
                     format!(
                         "the pending operation at {} is stored in plain text in workspace {}, \
-                         which is encrypted in mode full: it was changed by hand. Nothing was \
-                         written.",
+                         which is encrypted in mode full: {PLAIN_WHY}",
                         op.address, op.workspace_id
                     ),
                 ));
@@ -811,8 +831,8 @@ pub fn open_output(k: Option<&WorkspaceKeys>, o: &mut OutputValue) -> Result<()>
             return Err(Refused::error(
                 "encryption_value_invalid",
                 format!(
-                    "output {} is stored in plain text in a workspace encrypted in mode full: it \
-                     was changed by hand. Nothing was written.",
+                    "output {} is stored in plain text in a workspace encrypted in mode full: \
+                     {PLAIN_WHY}",
                     o.output_name
                 ),
             ));

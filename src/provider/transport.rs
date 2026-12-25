@@ -434,6 +434,59 @@ pub(crate) fn spawn_watchdog(pgid: u32) -> Option<Child> {
         .ok()
 }
 
+/// A child of [`spawn_tracked`]: dropped before [`Self::reaped`] (an interrupt, a timeout, the
+/// future dropped early or by a panic: `kill_on_drop` kills only the child itself), its whole
+/// process group dies; untracked then, and the watchdog (`kill_on_drop`) goes with it.
+pub(crate) struct GroupGuard {
+    pid: Option<u32>,
+    #[cfg(unix)]
+    _watchdog: Option<Child>,
+}
+
+impl GroupGuard {
+    /// The child was reaped: what it left running keeps running.
+    pub(crate) fn reaped(mut self) {
+        if let Some(pid) = self.pid.take() {
+            untrack_child(pid);
+        }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            // Not reaped yet (`pid` is taken once it is).
+            crate::os_process::kill_group(pid);
+            untrack_child(pid);
+        }
+    }
+}
+
+/// Start `cmd` as a provider is started: in its own process group, one start at a time (see
+/// [`SPAWNING`]), with the watchdog that kills the group if oxid is killed (unix), and tracked
+/// so an interrupted run kills it.
+pub(crate) fn spawn_tracked(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, GroupGuard)> {
+    let spawning = SPAWNING.lock().unwrap_or_else(|p| p.into_inner());
+    let child = crate::os_process::spawn_in_group(cmd)?;
+    let pid = child.id();
+    #[cfg(unix)]
+    let watchdog = pid.and_then(spawn_watchdog);
+    drop(spawning);
+    if let Some(pid) = pid {
+        track_child(pid);
+    }
+    Ok((
+        child,
+        GroupGuard {
+            pid,
+            #[cfg(unix)]
+            _watchdog: watchdog,
+        },
+    ))
+}
+
 /// PIDs of running provider processes. An interrupted run kills them before it exits:
 /// `process::exit` skips `kill_on_drop`, and go-plugin providers ignore SIGINT.
 static LIVE_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());

@@ -131,3 +131,24 @@ fn one_workspace_holds_one_state() {
     let t = fails(oxid(&b, &shared, &["init"], &c));
     assert!(t.contains("already imported as workspace \"b\""), "{t}");
 }
+
+/// A mirror of a state oxid reads itself (the local backend's file) is kept current by `oxid
+/// sync`, as the refusal of a write to it says; no pipe.
+#[test]
+fn mirror_of_a_readable_backend_names_oxid_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, state) = two_workspaces(root.path());
+    let net = [("OXID_WORKSPACE", "net")];
+    let env = [("TF_WORKSPACE", "stage"), ("OXID_WORKSPACE", "net")];
+    ok(oxid(&dir, &state, &["sync"], &env));
+    let t = fails(oxid(
+        &dir,
+        &state,
+        &["state", "rm", "terraform_data.a"],
+        &net,
+    ));
+    assert!(t.contains("mirrors"), "{t}");
+    let again = "`oxid sync ./terraform.tfstate.d/stage/terraform.tfstate` reads it again";
+    assert!(t.replace('\\', "/").contains(again), "{t}");
+    assert!(!t.contains("state pull"), "{t}");
+}

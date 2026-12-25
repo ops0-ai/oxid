@@ -65,8 +65,8 @@ export OXID_QUERY_DATABASE_URL='postgres://oxid_query_<database>_<schema>:...@ho
 oxid's tables (any it had is revoked). Instead, the schema `<schema>_redacted` holds one view
 per table, under the same name, which `oxid query` reads (it sets `search_path` to that schema):
 sensitive attributes in `resources.attributes_json` and `resource_history.attributes_json`
-(each top-level attribute a `sensitive_attrs` mark points into, and each one showing a value
-those marks point to, as [`oxid query`](commands.md) describes) and sensitive outputs read
+(each value a `sensitive_attrs` mark points to, and each one showing such a value, dynamic
+values as plain JSON, as [`oxid query`](commands.md) describes) and sensitive outputs read
 `"(sensitive value)"`, and `resources.private` and `pending_ops.planned_json` read NULL. The
 role gets `USAGE` on that schema and `SELECT` on its views, nothing else (oxid's user needs `CREATE` on the database to make that schema). With
 `OXID_QUERY_DATABASE_URL` set, `oxid query` logs in as that role. The password is sent in an
@@ -103,7 +103,8 @@ Each oxid process opens at most 10 connections to PostgreSQL in its pool (`oxid 
 `OXID_QUERY_DATABASE_URL` opens one more, as its own role). From 0.10.0,
 `OXID_PG_POOL_MAX` sets that limit, a whole number from 1 to 100 (unset or empty: 10; anything
 else is refused before connecting). Lower it when many runners share a server with a small
-`max_connections`, or when a pooler in front limits clients.
+`max_connections`, or when a pooler in front limits clients. Memory, database growth and the
+other limits to plan for: [limits and sizing](state-and-safety.md#limits-and-sizing).
 
 `OXID_PG_ACQUIRE_TIMEOUT_SECS` sets how long oxid waits for a connection from the pool, the
 first connect included, a whole number of seconds from 1 to 600 (unset or empty: 30; anything
@@ -122,10 +123,16 @@ Behind PgBouncer or RDS Proxy in transaction pooling mode:
   checks the connection's `search_path` when it connects and refuses one whose first schema is
   not `OXID_DATABASE_SCHEMA` (a pooler that dropped the parameter, or a role setting), before
   any read or write.
-- The statement timeout and keepalives oxid sets after connecting are session settings, which
-  stay on whichever server connection ran them. Set `statement_timeout` on the role instead
-  (`ALTER ROLE ... SET statement_timeout = ...`). Locks are transaction-scoped advisory locks,
-  which transaction pooling keeps.
+- The statement timeout (5 minutes) and server TCP keepalives oxid sets after connecting are
+  session settings, which a transaction pooler loses: they stay on whichever server connection
+  ran them. Set them on the role or database instead
+  (`ALTER ROLE ... SET statement_timeout = '5min'`, and the same for `tcp_keepalives_idle`,
+  `tcp_keepalives_interval` and `tcp_keepalives_count`). The connection URL cannot turn on
+  client-side TCP keepalives (oxid's driver ignores `keepalives` parameters); oxid bounds its
+  own calls instead: state writes, the run's first and final records and the lock release have
+  client-side deadlines (5.5 minutes for a state write by default), so a database that stops
+  answering cannot hang the start or end of a run. Other reads have no client-side deadline.
+  Locks are transaction-scoped advisory locks, which transaction pooling keeps.
 
 From 0.11.2, oxid also sets `default_transaction_isolation = 'read committed'` after connecting
 (unless the URL sets it): its write functions run only at READ COMMITTED, so a database or role

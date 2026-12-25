@@ -25,6 +25,11 @@ fn sync_from_stdin_mirror_and_take_over() {
         &net,
     ));
     assert!(t.contains("mirrors"), "{t}");
+    // Synced from standard input: piped again to keep it current.
+    assert!(
+        t.contains("`tofu state pull | oxid sync -` keeps it current"),
+        "{t}"
+    );
     // Plan and query work on a mirror.
     ok(oxid(&dir, &state, &["plan"], &net));
     // Synced from standard input, with no state oxid can read where the configuration says:
