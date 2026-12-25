@@ -431,8 +431,14 @@ async fn check_query_redacts_secrets(
             !text.contains("hunter2") && !text.contains(&private_hex),
             "{table}: {text}"
         );
+        // The digit secrets in the columns that hold values only: a timestamp or row id can
+        // hold the same digits by chance (`captured_at` 16:32:37.619378 holds 61937).
+        let values: Vec<&serde_json::Value> = (all.iter())
+            .flat_map(|r| ["attributes_json", "output_value", "planned_json"].map(|c| &r[c]))
+            .collect();
+        let values = serde_json::to_string(&values).unwrap();
         for secret in ["4821377", "61937", "5550123", "flag-is-true"] {
-            assert!(!text.contains(secret), "{table}: {secret}: {text}");
+            assert!(!values.contains(secret), "{table}: {secret}: {values}");
         }
     }
     for sql in bypasses {
