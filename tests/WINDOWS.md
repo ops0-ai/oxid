@@ -60,3 +60,4 @@ File modes, symbolic links and devices:
 Not for Windows CI at all: `provisioner_remote_test` (`#![cfg(all(unix, feature = "postgres"))]`)
 needs Docker with Linux containers and `ssh-keygen`; Windows runners have no Linux containers.
 | `crash_points_test` (whole file) | A killed run's locks are reclaimed at once only by same-host reaping, which is Unix-only; on Windows they wait out the lease, so "run the command again" cannot succeed right after the kill | Same-host holder reaping on Windows (process handle check), or a short test lease plus a wait |
+| `ephemeral_test` `test_ephemeral_allowed_sinks_{sqlite,postgres}` | Its `cmd /C` local-exec form fails on Windows CI ("Error running" the command); kept Unix-only until it is debugged on a Windows host | The command form for an ephemeral value in `cmd /C` |
