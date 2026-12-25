@@ -2218,12 +2218,10 @@ pub(crate) fn parse_body(content: &str) -> Result<hcl::Body> {
 /// unchanged, columns may shift); map positions back if that ever confuses anyone.
 fn parse_repeated_keys<T>(src: &str) -> Result<(T, String)>
 where
-    T: std::str::FromStr<Err = hcl::edit::parser::Error> + 'static,
+    T: std::str::FromStr<Err = hcl::edit::parser::Error>,
 {
-    let template = std::any::TypeId::of::<T>() == std::any::TypeId::of::<hcl::Template>();
-    check_operand_nesting(src, template)?;
     let mut src = src.to_string();
-    loop {
+    for _ in 0..=MAX_RESPELLED {
         let e = match src.parse::<T>() {
             Ok(t) => return Ok((t, src)),
             Err(e) => e,
@@ -2237,170 +2235,14 @@ where
         };
         src.replace_range(at..at + len, &key);
     }
+    bail!("more than {MAX_RESPELLED} repeated object keys, which oxid does not parse")
 }
 
-/// The deepest nesting parsed inside the operands of binary operators: brackets, strings and
-/// heredocs opened after an operator at their level (`a % {`, `a + f(`, `a * "${`), one within
-/// another. hcl-edit 0.10 parses an operand that fails (an unclosed bracket, a string broken
-/// by a line end) twice, so the time doubles with each level: 360 bytes took minutes.
-// shortcut: a bound on hcl-edit's backtracking, not a fix; drop it (and the budget) once
-// hcl-edit parses a failed operand once.
-const MAX_OPERAND_NESTING: usize = 16;
+/// The most repeated object keys respelled in one text: each one parses the text again.
+const MAX_RESPELLED: usize = 256;
 
-/// The parse work allowed: each byte costs 2^d at operand nesting depth d, as hcl-edit may
-/// parse it that many times. A 5 MB file nested 4 levels deep fits.
-const OPERAND_BUDGET: u64 = 5 << 24;
-
-/// Refuses `src` (a body, or a template when `template`) nesting deeper than
-/// [`MAX_OPERAND_NESTING`] inside operators, or holding more text in such operands than
-/// [`OPERAND_BUDGET`] allows, before hcl-edit parses it. The strings, heredocs and templates
-/// are read as hcl-edit reads them.
-#[doc(hidden)] // public for the tests
-pub fn check_operand_nesting(src: &str, template: bool) -> Result<()> {
-    use hcl_primitives::ident::{is_id_continue, is_id_start};
-    enum Frame<'a> {
-        /// `op`: an operator came since the last separator; `lines`: a line end separates (a
-        /// body or an object; not inside parentheses, brackets or an interpolation).
-        Code {
-            op: bool,
-            lines: bool,
-        },
-        Str,
-        Heredoc(&'a str),
-    }
-    let b = src.as_bytes();
-    let root = match template {
-        true => Frame::Heredoc(""),
-        false => Frame::Code {
-            op: false,
-            lines: true,
-        },
-    };
-    // Each open frame, and whether it opened inside an operand.
-    let mut stack = vec![(root, false)];
-    let (mut depth, mut cost, mut i) = (0, 0u64, 0);
-    let refuse = |i: usize, what: &str| {
-        let line = b[..i].iter().filter(|c| **c == b'\n').count() + 1;
-        anyhow::anyhow!(
-            "line {line} nests {what} inside operators, which oxid does not parse (each level \
-             doubles the parse time)"
-        )
-    };
-    while i < b.len() {
-        let (c, next) = (b[i], b.get(i + 1).copied());
-        let top = stack.len() - 1;
-        let (mut open, mut close, mut step) = (None, false, 1);
-        match &mut stack[top].0 {
-            Frame::Str | Frame::Heredoc(_)
-                if (c == b'$' || c == b'%') && next == Some(c) && b.get(i + 2) == Some(&b'{') =>
-            {
-                step = 3
-            }
-            Frame::Str | Frame::Heredoc(_) if (c == b'$' || c == b'%') && next == Some(b'{') => {
-                (open, step) = (
-                    Some(Frame::Code {
-                        op: false,
-                        lines: false,
-                    }),
-                    2,
-                )
-            }
-            // A quoted string may hold a line end, as hcl-edit reads it.
-            Frame::Str => match c {
-                b'\\' => step = 2,
-                b'"' => close = true,
-                _ => {}
-            },
-            Frame::Heredoc(end) if !end.is_empty() && b[i - 1] == b'\n' => {
-                let indent = b[i..]
-                    .iter()
-                    .take_while(|c| matches!(c, b' ' | b'\t'))
-                    .count();
-                let rest = &src[i + indent..];
-                if rest.starts_with(*end)
-                    && !rest[end.len()..].chars().next().is_some_and(is_id_continue)
-                {
-                    (close, step) = (true, indent + end.len());
-                }
-            }
-            Frame::Heredoc(_) => {}
-            Frame::Code { op, lines } => match (c, next) {
-                (b'#', _) | (b'/', Some(b'/')) => {
-                    step = b[i..]
-                        .iter()
-                        .position(|c| *c == b'\n')
-                        .unwrap_or(b.len() - i)
-                }
-                (b'/', Some(b'*')) => {
-                    step = (b[i + 2..].windows(2).position(|w| w == b"*/"))
-                        .map_or(b.len() - i, |p| p + 4)
-                }
-                (b'"', _) => open = Some(Frame::Str),
-                (b'<', Some(b'<')) => {
-                    let start = i + 2 + usize::from(b.get(i + 2) == Some(&b'-'));
-                    let mut chars = src[start..].char_indices();
-                    let len = match chars.next() {
-                        Some((_, ch)) if is_id_start(ch) => chars
-                            .find(|(_, ch)| !is_id_continue(*ch))
-                            .map_or(src.len() - start, |(at, _)| at),
-                        _ => 0,
-                    };
-                    let after = &b[start + len..];
-                    let nl = match (after.first(), after.get(1)) {
-                        (Some(b'\n'), _) => 1,
-                        (Some(b'\r'), Some(b'\n')) => 2,
-                        _ => 0,
-                    };
-                    match len > 0 && nl > 0 {
-                        true => {
-                            open = Some(Frame::Heredoc(&src[start..start + len]));
-                            step = start + len + nl - i;
-                        }
-                        false => *op = true,
-                    }
-                }
-                (b'{' | b'[' | b'(', _) => {
-                    open = Some(Frame::Code {
-                        op: false,
-                        lines: c == b'{',
-                    })
-                }
-                (b'}' | b']' | b')', _) => close = top > 0,
-                (b'=', Some(b'=')) => (*op, step) = (true, 2),
-                (b'=', Some(b'>')) => (*op, step) = (false, 2),
-                // `!=`, `<=` and `>=` are operators; a lone `=` separates.
-                (b'=', _) => *op &= i > 0 && matches!(b[i - 1], b'!' | b'<' | b'>'),
-                (b',' | b':' | b'?', _) => *op = false,
-                (b'\n', _) if *lines => *op = false,
-                (b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'&' | b'|' | b'!', _) => {
-                    *op = true
-                }
-                _ => {}
-            },
-        }
-        let step = step.max(1);
-        cost += (step as u64) << depth;
-        if cost > OPERAND_BUDGET {
-            return Err(refuse(i, "too much text too deep"));
-        }
-        if close {
-            depth -= usize::from(stack.pop().is_some_and(|(_, inside)| inside));
-        }
-        if let Some(frame) = open {
-            let inside = matches!(stack[top].0, Frame::Code { op: true, .. });
-            depth += usize::from(inside);
-            if depth > MAX_OPERAND_NESTING {
-                let levels = format!(
-                    "brackets, strings or templates more than {MAX_OPERAND_NESTING} levels deep"
-                );
-                return Err(refuse(i, &levels));
-            }
-            stack.push((frame, inside));
-        }
-        i += step;
-    }
-    Ok(())
-}
+/// The most `=` or `:` tried as the end of one repeated key (each is parsed as a key).
+const MAX_KEY_ENDS: usize = 16;
 
 /// The object key at the start of `rest` (the shortest text before a lone `=` or `:` that is
 /// a key, with any comments after it) and its respelling: an identifier quoted, anything else
@@ -2421,6 +2263,7 @@ fn respell_key(rest: &str) -> Option<(usize, String)> {
             }
             _ => false,
         })
+        .take(MAX_KEY_ENDS)
         .find_map(|i| {
             let key = &rest[..i];
             let Expression::Object(o) =

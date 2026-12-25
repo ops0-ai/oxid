@@ -2423,8 +2423,6 @@ dependencies = [
 [[package]]
 name = "hcl-edit"
 version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b90ff70648711bc9c1da61147a59f95f6b4649aadf188a30e7589d208b6cdbe9"
 dependencies = [
  "fnv",
  "hcl-primitives",
@@ -3470,7 +3468,6 @@ dependencies = [
  "flate2",
  "futures",
  "glob",
- "hcl-primitives",
  "hcl-rs",
  "hex",
  "hmac 0.12.1",
