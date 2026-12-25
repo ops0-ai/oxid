@@ -122,15 +122,58 @@ fn lifecycle(db: &Db) {
         plan.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
         "{plan}"
     );
-    let plan_file = std::fs::read(p.path().join("p.bin")).unwrap();
-    // It holds the configuration (which names them), but no instance of them.
-    let plan_text = String::from_utf8_lossy(&plan_file);
-    for instance in ["tls_private_key.k[\"a\"]", "tls_private_key.k[\\\"a\\\"]"] {
-        assert!(
-            !plan_text.contains(instance),
-            "the plan file has {instance}"
-        );
-    }
+    // Its JSON lists each instance as OpenTofu does: opened, without a value; configured
+    // (references to one name the instance, as to a data source).
+    let o = p.run(&["show", "--json", "p.bin"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let shown = String::from_utf8_lossy(&o.stdout).to_string();
+    let json: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    let opened: Vec<&str> = (json["resource_changes"].as_array().unwrap().iter())
+        .filter(|c| c["mode"] == "ephemeral")
+        .inspect(|c| assert_eq!(c["change"]["actions"], serde_json::json!(["open"]), "{c}"))
+        .inspect(|c| assert!(c["change"]["after"].is_null(), "{c}"))
+        .map(|c| c["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            "ephemeral.random_password.many[0]",
+            "ephemeral.random_password.many[1]",
+            "ephemeral.random_password.p",
+            "ephemeral.tls_private_key.k[\"a\"]",
+            "ephemeral.tls_private_key.k[\"b\"]",
+        ],
+        "{json:#}"
+    );
+    let planned = &json["planned_values"]["root_module"]["resources"];
+    let many = (planned.as_array().unwrap().iter())
+        .find(|r| r["address"] == "ephemeral.random_password.many[1]")
+        .unwrap();
+    assert_eq!(many["index"], 1, "{many}");
+    assert_eq!(many["sensitive_values"], false, "{many}");
+    assert!(many.get("values").is_none(), "{many}");
+    let configured = &json["configuration"]["root_module"]["resources"];
+    let modes: Vec<(&str, &str)> = (configured.as_array().unwrap().iter())
+        .map(|r| (r["mode"].as_str().unwrap(), r["address"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("managed", "terraform_data.w"),
+            ("ephemeral", "ephemeral.random_password.many"),
+            ("ephemeral", "ephemeral.random_password.none"),
+            ("ephemeral", "ephemeral.random_password.p"),
+            ("ephemeral", "ephemeral.tls_private_key.k"),
+        ]
+    );
+    let refs = &configured[0]["provisioners"][0]["expressions"]["environment"]["references"];
+    assert!(
+        refs.as_array()
+            .unwrap()
+            .contains(&"ephemeral.random_password.p".into()),
+        "{refs}"
+    );
+    assert!(!shown.contains("\"ephemeral.random_password\""), "{shown}");
 
     let log = p.path().join("oxid.log");
     let log_file = format!("--log-file={}", log.display());

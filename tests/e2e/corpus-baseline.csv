@@ -203,16 +203,16 @@ bp-ipv6,same plan
 check-conditions,same plan
 check-fail-warns,same plan
 check-pass,same plan
-check-scoped-data,planned with differences
+check-scoped-data,same plan
 check-unknown,same plan
 count-and-splat,same plan
 data-terraform-remote-state,same plan
 dependencies,same plan
-ephemeral-as-null,planned with differences
-ephemeral-count,planned with differences
+ephemeral-as-null,same plan
+ephemeral-count,same plan
 ephemeral-module-input,same plan
-ephemeral-module-output,planned with differences
-ephemeral-random-password,planned with differences
+ephemeral-module-output,same plan
+ephemeral-random-password,same plan
 ephemeral-variable,same plan
 for-expressions,same plan
 import-for-each,same plan
@@ -222,8 +222,8 @@ import-random-id,same plan
 import-random-integer,same plan
 import-random-string,same plan
 import-random-uuid,same plan
-import-time-static,planned with differences
-import-with-replace,planned with differences
+import-time-static,same plan
+import-with-replace,same plan
 local-files,same plan
 module-count,same plan
 module-for-each,same plan

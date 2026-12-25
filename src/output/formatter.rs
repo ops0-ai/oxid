@@ -368,10 +368,11 @@ fn print_refresh_only(plan: &PlanSummary, outputs: &[&crate::executor::engine::P
 }
 
 /// OpenTofu's order of resource instances (`AbsResourceInstance.Less`), in which it lists
-/// changes: shorter module paths first, then by module call and key, data sources before
-/// managed resources, then type, name and key (none, then numbers, then strings).
+/// changes: shorter module paths first, then by module call and key, data sources, then
+/// ephemeral resources, then managed resources, then type, name and key (none, then numbers,
+/// then strings).
 pub(crate) fn tofu_order(address: &str) -> impl Ord {
-    use crate::config::address::{Address, Key, Mode};
+    use crate::config::address::{Key, Mode};
     fn key(k: &Option<Key>) -> (u8, u64, String) {
         match k {
             None => (0, 0, String::new()),
@@ -379,20 +380,34 @@ pub(crate) fn tofu_order(address: &str) -> impl Ord {
             Some(Key::Str(s)) => (2, 0, s.clone()),
         }
     }
-    match Address::parse(address) {
-        Ok(a) => {
+    match parse_instance(address) {
+        Some((a, ephemeral)) => {
             let steps: Vec<_> = (a.module_instance().0.iter())
                 .map(|(name, k)| (name.clone(), key(k)))
                 .collect();
-            let leaf = (a.mode == Mode::Managed, a.type_, a.name, key(&a.key));
-            (0, steps.len(), steps, leaf)
+            let mode = match (ephemeral, a.mode) {
+                (true, _) => 1,
+                (false, Mode::Data) => 0,
+                (false, Mode::Managed) => 2,
+            };
+            (0, steps.len(), steps, (mode, a.type_, a.name, key(&a.key)))
         }
-        Err(_) => (
+        None => (
             1,
             0,
             Vec::new(),
-            (true, address.to_string(), String::new(), key(&None)),
+            (2, address.to_string(), String::new(), key(&None)),
         ),
+    }
+}
+
+/// A resource, data source or ephemeral resource instance address, parsed (an ephemeral one
+/// as a data source's, with `true`).
+fn parse_instance(address: &str) -> Option<(crate::config::address::Address, bool)> {
+    use crate::config::address::{ephemeral_as_data, Address};
+    match Address::parse(address) {
+        Ok(a) => Some((a, false)),
+        Err(_) => Some((Address::parse(&ephemeral_as_data(address)?).ok()?, true)),
     }
 }
 
@@ -583,6 +598,10 @@ fn print_resource_change(change: &PlannedChange) {
         let line = format!("(imported from \"{}\")", i.id);
         println!("  {} {}", "#".dimmed(), line.dimmed());
     }
+    if change.importing.is_some() && change.action == ResourceAction::Replace {
+        let line = "Warning: this will destroy the imported resource";
+        println!("  {} {}", "#".dimmed(), line.yellow());
+    }
 
     // Block: `+ resource "aws_vpc" "main" {`, the type and name without module or key.
     let parsed = crate::config::address::Address::parse(&change.address).ok();
@@ -666,10 +685,10 @@ fn attribute_lines(
             && (change.sensitive_attrs.iter().chain(&change.new_sensitive))
                 .any(|p| crate::cty::path::path_steps(p).0 == k)
     };
-    // An import that changes nothing shows the whole object, as OpenTofu 1.11.5 does.
-    let whole = change.action == ResourceAction::NoOp
-        && change.importing.is_some()
-        && change.moved_from.is_none();
+    // An import shows the whole object, unchanged attributes too, as OpenTofu 1.11.5 does
+    // (one that only moves too says it moved instead).
+    let whole = change.importing.is_some()
+        && (change.action != ResourceAction::NoOp || change.moved_from.is_none());
     // (sign, name, value) of each attribute shown.
     let mut lines: Vec<(char, &str, String)> = Vec::new();
     let mut hidden = 0;
@@ -1307,16 +1326,17 @@ fn build_after_unknown(planned: Option<&serde_json::Value>) -> serde_json::Value
 /// The module address, mode, type and name of a resource instance address, as plan JSON
 /// writes them (`module.a[0]`, `managed`, `aws_vpc`, `main`).
 fn address_parts(address: &str) -> (String, &'static str, String, String) {
-    use crate::config::address::{Address, Mode};
-    match Address::parse(address) {
-        Ok(a) => {
-            let mode = match a.mode {
-                Mode::Data => "data",
-                Mode::Managed => "managed",
+    use crate::config::address::Mode;
+    match parse_instance(address) {
+        Some((a, ephemeral)) => {
+            let mode = match (ephemeral, a.mode) {
+                (true, _) => "ephemeral",
+                (false, Mode::Data) => "data",
+                (false, Mode::Managed) => "managed",
             };
             (a.module, mode, a.type_, a.name)
         }
-        Err(_) => (String::new(), "managed", address.to_string(), String::new()),
+        None => (String::new(), "managed", address.to_string(), String::new()),
     }
 }
 
@@ -1563,6 +1583,23 @@ fn resource_change_json(c: &PlannedChange) -> serde_json::Value {
     entry
 }
 
+/// An ephemeral resource instance in plan JSON: its address, mode, type, name, key and
+/// provider, never its result.
+fn ephemeral_json(e: &crate::executor::engine::PlannedEphemeral) -> serde_json::Value {
+    let (_, mode, resource_type, name) = address_parts(&e.address);
+    let mut entry = serde_json::json!({
+        "address": e.address,
+        "mode": mode,
+        "type": resource_type,
+        "name": name,
+        "provider_name": normalize_provider_name(&e.provider_source),
+    });
+    if let Some(ref idx) = e.index {
+        entry["index"] = idx.clone();
+    }
+    entry
+}
+
 /// Print the plan as JSON, as `tofu show -json <plan>` writes it.
 pub fn print_plan_json(plan: &PlanSummary) {
     println!(
@@ -1581,11 +1618,31 @@ pub fn plan_json(plan: &PlanSummary) -> serde_json::Value {
     let after = after_value;
 
     // A refresh-only plan lists no change, only what it found changed outside (`resource_drift`).
-    let resource_changes: Vec<serde_json::Value> = (changes.iter())
+    // Ephemeral instances among the changes, opened and never with a value, as OpenTofu lists
+    // them; the deposed objects last.
+    let ephemerals = plan.ephemerals.iter().filter(|_| !plan.refresh_only);
+    let mut resource_changes: Vec<serde_json::Value> = (changes.iter())
         .filter(|c| !read_in_plan(c) && !plan.refresh_only)
-        .chain(&plan.deposed)
         .map(resource_change_json)
+        .chain(ephemerals.clone().map(|e| {
+            let mut entry = ephemeral_json(e);
+            entry["change"] = json!({
+                "actions": ["open"],
+                "before": null,
+                "after": null,
+                "after_unknown": {},
+                "before_sensitive": false,
+                "after_sensitive": false,
+            });
+            let module = address_parts(&e.address).0;
+            if !module.is_empty() {
+                entry["module_address"] = json!(module);
+            }
+            entry
+        }))
         .collect();
+    resource_changes.sort_by_cached_key(|c| tofu_order(c["address"].as_str().unwrap_or_default()));
+    resource_changes.extend(plan.deposed.iter().map(resource_change_json));
     let resource_drift: Vec<serde_json::Value> = (changes.iter())
         .filter(|c| plan.refresh_only && drifted(c))
         .map(|c| resource_change_json(&drift_change(c)))
@@ -1606,6 +1663,12 @@ pub fn plan_json(plan: &PlanSummary) -> serde_json::Value {
                 resource_json(c, values.as_ref()),
             )
         })
+        .chain(ephemerals.map(|e| {
+            let mut entry = ephemeral_json(e);
+            entry["schema_version"] = json!(0);
+            entry["sensitive_values"] = json!(false);
+            (address_parts(&e.address).0, entry)
+        }))
         .collect();
     let mut planned_resources = planned_resources;
     // `planned_values` sorts by address text (`x[10]` before `x[2]`), as OpenTofu does.

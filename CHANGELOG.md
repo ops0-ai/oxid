@@ -2,6 +2,9 @@
 
 ## Unreleased (0.11.2)
 
+- Plan JSON lists ephemeral resource instances as OpenTofu does: in `resource_changes` (action `open`) and `planned_values`, never with a value, and in `configuration`; a reference to one names the instance (`ephemeral.random_password.p`), no longer also its type. (#86)
+- Plan JSON's `configuration` lists the data source scoped to a `check` block. (#86)
+- The human plan of an import that must be replaced prints OpenTofu's `# Warning: this will destroy the imported resource` line, and an import shows every attribute, unchanged ones too, as OpenTofu does. (#86)
 - An `oxid init` killed before its import committed no longer counts as an import: the next `init` imports the state (before, it imported nothing and `plan` proposed creating every object). Only a run that wrote state counts.
 - `oxid state encryption enable` records that it finished only after it compacted the database: one stopped before that is reported by `status` and warned by every command, and running `enable` again removes the plain copies (before, `status` said every value was encrypted while the SQLite file's free pages still held them).
 - Tests: a debug-only `OXID_TEST_FAULT=kill-at:<operation>:<step>` kills oxid at each commit boundary of `import tfstate`, `init` adoption, `sync`, `state mv`, `state rm`, `taint`, `import resource`, `state export`, the key changes and the SQLite and PostgreSQL migrations; tests/crash_points_test.rs kills each step on SQLite and PostgreSQL and checks that the state opens, no row is lost or duplicated, a second run completes, the plan is as expected, the locks are taken back and no canary secret is left in plain text. (#49)

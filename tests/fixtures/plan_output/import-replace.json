@@ -1,0 +1,60 @@
+[
+  {
+    "address": "random_string.s",
+    "mode": "managed",
+    "type": "random_string",
+    "name": "s",
+    "provider_name": "registry.opentofu.org/hashicorp/random",
+    "change": {
+      "actions": [
+        "delete",
+        "create"
+      ],
+      "before": {
+        "id": "abc",
+        "keepers": null,
+        "length": 3,
+        "lower": true,
+        "min_lower": 0,
+        "min_numeric": 0,
+        "min_special": 0,
+        "min_upper": 0,
+        "number": true,
+        "numeric": true,
+        "override_special": null,
+        "result": "abc",
+        "special": true,
+        "upper": true
+      },
+      "after": {
+        "keepers": null,
+        "length": 5,
+        "lower": true,
+        "min_lower": 0,
+        "min_numeric": 0,
+        "min_special": 0,
+        "min_upper": 0,
+        "number": true,
+        "numeric": true,
+        "override_special": null,
+        "special": true,
+        "upper": true
+      },
+      "after_unknown": {
+        "id": true,
+        "result": true
+      },
+      "before_sensitive": {},
+      "after_sensitive": {},
+      "replace_paths": [
+        [
+          "length"
+        ]
+      ],
+      "importing": {
+        "id": "abc"
+      }
+    },
+    "action_reason": "replace_because_cannot_update"
+  }
+]
