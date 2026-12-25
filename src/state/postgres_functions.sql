@@ -691,7 +691,7 @@ BEGIN
       END IF;
       UPDATE @S@.resources r SET address = op->>'to', module_path = op->>'module_path',
           resource_name = op->>'resource_name', index_key = op->>'index_key',
-          updated_at = now(),
+          updated_at = clock_timestamp(),
           version = COALESCE((SELECT w.serial FROM @S@.workspaces w WHERE w.id = ws), 0) + 1
       WHERE r.workspace_id = ws AND r.address = op->>'from'
         AND r.version = (op->>'expected')::bigint

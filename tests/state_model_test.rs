@@ -24,8 +24,9 @@
 //! write a row: that row must stay as written.
 //!
 //! Cases come from seeded `rand` (no property-testing crate: the driver needs async steps
-//! against two databases, which a shrinker would not help with). Failing seeds are appended
-//! to `tests/fixtures/state_model/seeds.txt`, replayed first on every run.
+//! against two databases, which a shrinker would not help with). The seeds in
+//! `tests/fixtures/state_model/seeds.txt` are replayed first on every run; failing seeds are
+//! written to `target/state_model_failed_seeds.txt` and printed, to add to it by hand.
 //! `OXID_TEST_STATE_MODEL_CASES` (12) and `OXID_TEST_STATE_MODEL_STEPS` (50) size a run (a
 //! nightly job raises both), `OXID_TEST_STATE_MODEL_SEED` is the first seed (0).
 
@@ -107,25 +108,29 @@ fn seeds(default_cases: u64) -> Vec<u64> {
     out
 }
 
-/// Record failing seeds in the fixture and fail with what broke.
+/// Fail with what broke, the failing seeds written to an untracked file (to add to
+/// [`seeds_file`] by hand once fixed or understood).
 fn report(failures: Vec<String>) {
     if failures.is_empty() {
         return;
     }
-    let mut saved = std::fs::read_to_string(seeds_file()).unwrap_or_default();
-    for f in &failures {
-        let seed = f.split(':').next().unwrap().trim_start_matches("seed ");
-        if !saved
-            .lines()
-            .any(|l| l.split('#').next().unwrap().trim() == seed)
-        {
-            saved.push_str(&format!("{seed}\n"));
-        }
-    }
-    let _ = std::fs::write(seeds_file(), saved);
+    let seeds: String = (failures.iter())
+        .map(|f| f.split(':').next().unwrap().trim_start_matches("seed "))
+        .map(|seed| format!("{seed}\n"))
+        .collect();
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let file = target.join("state_model_failed_seeds.txt");
+    let saved = std::fs::create_dir_all(&target).and_then(|()| std::fs::write(&file, &seeds));
     panic!(
-        "the state backends broke the model (seeds saved to {}):\n{}",
-        seeds_file().display(),
+        "the state backends broke the model (failing seeds: {}; written to {}{}):\n{}",
+        seeds.trim_end().replace('\n', ", "),
+        file.display(),
+        saved
+            .err()
+            .map(|e| format!(", not saved: {e}"))
+            .unwrap_or_default(),
         failures.join("\n")
     );
 }

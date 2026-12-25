@@ -451,8 +451,9 @@ fn plain_copies(p: &Project, canary: &str) -> Vec<String> {
     found
 }
 
-/// Steps a product bug fails, each with its `#[ignore]`d test below; skipped by the others.
-/// (case, step, SQLite only: PostgreSQL's dead tuples are not visible to the canary scan).
+/// Steps of product bugs this file found (fixed in 0.11.2), each run by its own test below and
+/// skipped by the others. (case, step, SQLite only: PostgreSQL's dead tuples are not visible to
+/// the canary scan.)
 const KNOWN_BUGS: &[(&str, &str, bool)] = &[
     ("init_adoption", "begun", false),
     ("encryption_enable", "batch:1", true),
@@ -612,11 +613,11 @@ fn migrate_postgres() {
     case("migrate_postgres", true)
 }
 
-/// Found by this file. `init` killed after its import run started, before the import committed
-/// (`kill-at:import:begun`): the next `init` imports nothing ("0 of 2 are" in the workspace,
-/// "Nothing was changed"), the crashed import run counts as an import, and `oxid plan` plans
-/// every object of the Terraform state as a create (expected: the next `init` imports, or plan
-/// refuses as for a state never imported).
+/// Found by this file, fixed in 0.11.2. `init` killed after its import run started, before the
+/// import committed (`kill-at:import:begun`): the next `init` imported nothing ("0 of 2 are" in
+/// the workspace, "Nothing was changed"), since the crashed import run counted as an import, and
+/// `oxid plan` planned every object of the Terraform state as a create. Now only a run that
+/// wrote state counts: the next `init` imports.
 #[test]
 fn init_killed_before_its_import_commits_sqlite() {
     case_steps("init_adoption", false, true)
@@ -627,12 +628,48 @@ fn init_killed_before_its_import_commits_postgres() {
     case_steps("init_adoption", true, true)
 }
 
-/// Found by this file. `encryption enable` killed after its last batch committed, before it
-/// compacted the database (`kill-encryption-batch:1` with one batch, `kill-at:encryption
-/// enable:resealed`, `:unlocked`): every row is sealed, so `status` says "Every stored value is
-/// encrypted" and running `enable` again is not called for, but the plain values stay in the
-/// SQLite file's free pages until something compacts it (on PostgreSQL, likely in dead tuples
-/// until a VACUUM, which a query cannot see).
+/// `init` killed before its import committed, then `plan` and `apply` (not `init` again): both
+/// refuse the state as never imported. Before, they planned every object as a create.
+fn plan_after_a_killed_import(pg: bool) {
+    let db = match pg {
+        true => match Db::pg() {
+            Some(db) => db,
+            None => return,
+        },
+        false => Db::Sqlite,
+    };
+    let p = base(&db, &format!("canary-{}", uuid::Uuid::new_v4().simple()));
+    let src = exported(&p);
+    std::fs::copy(src.join("x.tfstate"), p.join("terraform.tfstate")).unwrap();
+    let o = p.run(&["init"], &[("OXID_TEST_FAULT", "kill-at:import:begun")]);
+    assert!(!o.status.success() && project::text(&o).contains("killed "));
+    for args in [&["plan"][..], &["apply", "-auto-approve"]] {
+        let o = p.run(args, &[]);
+        let out = project::text(&o);
+        assert!(
+            !o.status.success() && out.contains("was never imported"),
+            "{args:?}:\n{out}"
+        );
+    }
+    assert!(!has(&p, "terraform_data.a"));
+}
+
+#[test]
+fn plan_after_a_killed_import_refuses_sqlite() {
+    plan_after_a_killed_import(false)
+}
+
+#[test]
+fn plan_after_a_killed_import_refuses_postgres() {
+    plan_after_a_killed_import(true)
+}
+
+/// Found by this file, fixed in 0.11.2. `encryption enable` killed after its last batch
+/// committed, before it compacted the database (`kill-encryption-batch:1` with one batch,
+/// `kill-at:encryption enable:resealed`, `:unlocked`): every row was sealed, so `status` said
+/// "Every stored value is encrypted" while the plain values stayed in the SQLite file's free
+/// pages. Now `status` (`enable_unfinished`) and every command say to run `enable` again, which
+/// compacts.
 #[test]
 fn enable_killed_before_it_compacts_sqlite() {
     case_steps("encryption_enable", false, true)

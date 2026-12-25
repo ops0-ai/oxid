@@ -1434,7 +1434,16 @@ const ENABLE_UNFINISHED: &str = "an `oxid state encryption enable` stopped befor
 static ENABLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UNFINISHED_WARNED: OnceLock<()> = OnceLock::new();
 
-/// Set or clear [`COMPACT`] on the workspace's current key row.
+/// Compact the database and, once that fully succeeded, clear [`COMPACT`]: under the key
+/// change's workspace lock, so no other key change rewrites the key row meanwhile.
+async fn compact_and_clear(b: &dyn StateBackend, ws: &str) -> Result<()> {
+    if b.compact().await? {
+        set_compact_pending(b, ws, false).await?;
+    }
+    Ok(())
+}
+
+/// Set or clear [`COMPACT`] on the workspace's current key row (under the key change's lock).
 async fn set_compact_pending(b: &dyn StateBackend, ws: &str, on: bool) -> Result<()> {
     let rows = b.encryption_keys(ws).await?;
     let Some(row) = rows.iter().find(|r| r.retired_at.is_none()) else {
@@ -1650,23 +1659,24 @@ pub async fn enable(
         rows = b.encryption_keys(ws).await?;
         let keys = unlock(b, ws, &rows, Some(&cfg)).await?;
         let secrets = stored_secrets_with(b, ws, Some(&keys)).await?;
-        b.reseal_workspace(
-            ws,
-            &Reseal {
-                from: Some(keys.clone()),
-                to: Some(keys),
-                drop_unreadable: false,
-                dry_run: false,
-                secrets,
-            },
-        )
-        .await
-        .inspect(|_| crate::executor::kill_at("encryption enable", "resealed"))
+        let report = b
+            .reseal_workspace(
+                ws,
+                &Reseal {
+                    from: Some(keys.clone()),
+                    to: Some(keys),
+                    drop_unreadable: false,
+                    dry_run: false,
+                    secrets,
+                },
+            )
+            .await
+            .inspect(|_| crate::executor::kill_at("encryption enable", "resealed"))?;
+        compact_and_clear(b, ws).await?;
+        Ok(report)
     })
     .await?;
     crate::executor::kill_at("encryption enable", "unlocked");
-    b.compact().await?;
-    set_compact_pending(b, ws, false).await?;
     Ok(report)
 }
 
@@ -1716,6 +1726,10 @@ pub async fn rotate_key(b: &dyn StateBackend, ws: &str) -> Result<String> {
             let (wrapped, meta) = wrap(&new.provider, ws, &row.kid, &dek).await?;
             let mut meta: serde_json::Value = serde_json::from_str(&meta)?;
             meta["rotated_at"] = now.clone().into();
+            // An unfinished enable stays unfinished.
+            if meta_flag(row, COMPACT) {
+                meta[COMPACT] = true.into();
+            }
             rewrapped.push(KeyRow {
                 wrapped_dek: wrapped,
                 key_provider: new.provider.name().to_string(),
@@ -1747,6 +1761,8 @@ pub async fn rekey(
         if rows.is_empty() {
             bail!("this workspace is not encrypted: run `oxid state encryption enable`");
         }
+        // Read before the old rows are re-wrapped (their metadata replaced).
+        let pending = rows.iter().any(|r| meta_flag(r, COMPACT));
         let resuming = rows.iter().any(|r| r.retired_at.is_some())
             && unlock(b, ws, &rows, Some(&new)).await.is_ok();
         if !resuming {
@@ -1758,6 +1774,10 @@ pub async fn rekey(
             }
             new_key(b, ws, &new, &retire).await?;
             crate::executor::kill_at("encryption rekey", "key-written");
+        }
+        // An unfinished enable's flag moves to the new current key, cleared once compacted.
+        if pending {
+            set_compact_pending(b, ws, true).await?;
         }
         let rows = b.encryption_keys(ws).await?;
         let keys = unlock(b, ws, &rows, Some(&new)).await?;
@@ -1800,10 +1820,10 @@ pub async fn rekey(
             .collect();
         b.delete_encryption_keys(ws, &retired).await?;
         crate::executor::kill_at("encryption rekey", "keys-deleted");
+        compact_and_clear(b, ws).await?;
         Ok((keys.kid().to_string(), report))
     })
     .await?;
-    b.compact().await?;
     Ok(out)
 }
 

@@ -769,7 +769,12 @@ impl StateBackend for SqliteBackend {
         // that (a slow batch, VACUUM, a busy wait) must not make the lease lapse. SQLite lets it
         // write between other transactions (busy_timeout waits for one to end).
         let ran = tokio::task::spawn_blocking(move || {
-            let mut conn = Connection::open(&path)
+            // Never created here: a state database removed meanwhile is an error, not a new one.
+            use rusqlite::OpenFlags;
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let mut conn = Connection::open_with_flags(&path, flags)
                 .with_context(|| format!("Failed to open state database at {path}"))?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
             renew(&mut conn)
@@ -2474,7 +2479,7 @@ impl StateBackend for SqliteBackend {
         Ok(report)
     }
 
-    async fn compact(&self) -> Result<()> {
+    async fn compact(&self) -> Result<bool> {
         self.call(|conn| {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
                 .context("Failed to compact the state database")?;
@@ -2486,7 +2491,7 @@ impl StateBackend for SqliteBackend {
                      enable` again when nothing else uses it"
                 );
             }
-            Ok(())
+            Ok(busy == 0)
         })
         .await
     }
