@@ -970,7 +970,7 @@ fn the_selected_workspace_is_read_once() {
     );
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["name"], "other", "{rows:?}");
-    let input = &rows[0]["attributes_json"]["input"]["\u{0}oxid:typed"][1];
+    let input = &rows[0]["attributes_json"]["input"];
     assert_eq!(input, "other", "{rows:?}");
 }
 

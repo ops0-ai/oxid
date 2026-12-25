@@ -299,12 +299,27 @@ impl Keys {
                     .map_err(|e| anyhow!("failed to parse certificate: {e}"))?,
             ),
         };
-        let host_key = match l.host_key.trim() {
-            "" => None,
-            k => Some(
-                PublicKey::from_openssh(k)
-                    .or_else(|_| russh::keys::parse_public_key_base64(k))
-                    .map_err(|e| anyhow!("invalid host key: {e}"))?,
+        // As OpenTofu reads it (a known_hosts entry it writes): a word (the key type, not
+        // checked: the key names its own) and the base64 key; anything after is ignored.
+        let host_key = match l.host_key.split_whitespace().collect::<Vec<_>>()[..] {
+            [] => None,
+            // Accepted by 0.11 before 0.11.2: kept for 0.11, with a warning.
+            [key] => match russh::keys::parse_public_key_base64(key) {
+                Ok(k) => {
+                    eprintln!(
+                        "warning: connection to {}: a host_key without its key type (a bare \
+                         base64 key) is deprecated and refused from oxid 0.12, as OpenTofu \
+                         refuses it: write it as \"{} {key}\"",
+                        ip_format(&l.host),
+                        k.algorithm().as_str()
+                    );
+                    Some(k)
+                }
+                Err(_) => bail!("knownhosts: host_key: knownhosts: missing key type pattern"),
+            },
+            [_, key, ..] => Some(
+                russh::keys::parse_public_key_base64(key)
+                    .map_err(|e| anyhow!("knownhosts: host_key: {e}"))?,
             ),
         };
         Ok(Keys {
@@ -340,8 +355,18 @@ impl Keys {
     }
 }
 
-/// Accepts the server's key when no host key is pinned (as OpenTofu), else only that key.
-struct Check(Option<PublicKey>);
+/// Accepts the server's key when no host key is pinned (as OpenTofu), else only that key; a
+/// refused one is kept for the error ([`handshake`]).
+struct Check(Option<PublicKey>, Arc<std::sync::Mutex<Option<String>>>);
+
+/// A key as a mismatch names it: its type and SHA256 fingerprint.
+fn key_text(k: &PublicKey) -> String {
+    format!(
+        "{} {}",
+        k.algorithm().as_str(),
+        k.fingerprint(HashAlg::Sha256)
+    )
+}
 
 impl client::Handler for Check {
     type Error = russh::Error;
@@ -353,11 +378,17 @@ impl client::Handler for Check {
         use russh::keys::PublicKeyOrCertificate as K;
         // shortcut: a host certificate signed by a CA given as `host_key` is not accepted
         // (OpenTofu's `@cert-authority` path); pin the host's own key instead.
-        Ok(match (&self.0, key) {
-            (None, _) => true,
-            (Some(want), K::PublicKey { key, .. }) => key.key_data() == want.key_data(),
-            (Some(_), K::Certificate(_)) => false,
-        })
+        let (ok, seen) = match (&self.0, key) {
+            (None, _) => (true, None),
+            (Some(want), K::PublicKey { key, .. }) => {
+                (key.key_data() == want.key_data(), Some(key_text(key)))
+            }
+            (Some(_), K::Certificate(_)) => (false, Some("a host certificate".to_string())),
+        };
+        if !ok {
+            *self.1.lock().unwrap_or_else(|e| e.into_inner()) = seen;
+        }
+        Ok(ok)
     }
 }
 
@@ -453,11 +484,31 @@ async fn tcp(l: &Login) -> Result<tokio::net::TcpStream> {
     }
 }
 
-/// A handshake error as OpenTofu words the host key one.
-fn handshake(e: russh::Error) -> anyhow::Error {
+/// A handshake error as OpenTofu words the host key one, naming the host, the pinned key and
+/// the one `check` refused.
+fn handshake(e: russh::Error, host: &str, check: &Check) -> anyhow::Error {
     match e {
-        russh::Error::UnknownKey => anyhow!("ssh: handshake failed: knownhosts: key mismatch"),
+        russh::Error::UnknownKey => {
+            let seen = check.1.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            anyhow!(
+                "ssh: handshake failed: knownhosts: key mismatch: {host} presented {}, host_key \
+                 pins {}",
+                seen.as_deref().unwrap_or("another key"),
+                check.0.as_ref().map_or("no key".to_string(), key_text)
+            )
+        }
         e => anyhow!("ssh: handshake failed: {e}"),
+    }
+}
+
+impl Check {
+    fn new(key: &Option<PublicKey>) -> Self {
+        Check(key.clone(), Arc::default())
+    }
+
+    /// Another handle on the same refused key (`self` goes to the connection).
+    fn twin(&self) -> Self {
+        Check(self.0.clone(), self.1.clone())
     }
 }
 
@@ -467,14 +518,17 @@ async fn dial(c: &Conn, keys: &Keys, bastion_keys: Option<&Keys>) -> Result<Sess
     let t = &c.target;
     let addr = format!("{}:{}", ip_format(&t.host), t.port);
     let failed = |e: anyhow::Error| anyhow!("SSH authentication failed ({}@{addr}): {e:#}", t.user);
-    let check = Check(keys.host_key.clone());
+    let check = Check::new(&keys.host_key);
+    let seen = check.twin();
     let (mut handle, bastion) = match (&c.bastion, bastion_keys) {
         (Some(b), Some(bk)) => {
             let at_bastion = |e: anyhow::Error| anyhow!("Error connecting to bastion: {e:#}");
             let stream = tcp(b).await.map_err(at_bastion)?;
-            let mut bh = client::connect_stream(bk.config(), stream, Check(bk.host_key.clone()))
+            let bastion_check = Check::new(&bk.host_key);
+            let bastion_seen = bastion_check.twin();
+            let mut bh = client::connect_stream(bk.config(), stream, bastion_check)
                 .await
-                .map_err(|e| at_bastion(handshake(e)))?;
+                .map_err(|e| at_bastion(handshake(e, &b.host, &bastion_seen)))?;
             login(&mut bh, b, bk, c).await.map_err(at_bastion)?;
             let ch = bh
                 .channel_open_direct_tcpip(bare(&t.host), u32::from(t.port), "127.0.0.1", 0)
@@ -484,14 +538,14 @@ async fn dial(c: &Conn, keys: &Keys, bastion_keys: Option<&Keys>) -> Result<Sess
                 })?;
             let h = client::connect_stream(keys.config(), ch.into_stream(), check)
                 .await
-                .map_err(|e| failed(handshake(e)))?;
+                .map_err(|e| failed(handshake(e, &t.host, &seen)))?;
             (h, Some(bh))
         }
         _ => {
             let stream = tcp(t).await?;
             let h = client::connect_stream(keys.config(), stream, check)
                 .await
-                .map_err(|e| failed(handshake(e)))?;
+                .map_err(|e| failed(handshake(e, &t.host, &seen)))?;
             (h, None)
         }
     };

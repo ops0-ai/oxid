@@ -659,11 +659,20 @@ pub async fn unwrap(p: &Provider, row: &KeyRow) -> Result<Dek> {
 }
 
 fn kms_refused(provider: &Provider, reason: String) -> anyhow::Error {
+    let hint = match provider {
+        Provider::AwsKms { .. } => {
+            "policy (a key scheduled for deletion is undone with `aws kms cancel-key-deletion`)"
+        }
+        Provider::GcpKms { .. } => {
+            "permissions (a destroyed or disabled key version is restored with `gcloud kms keys \
+             versions restore` and `gcloud kms keys versions enable`)"
+        }
+        _ => "policy",
+    };
     Refused::with_details(
         "encryption_key_missing",
         format!(
-            "{} refused the data key: {reason}. Check the credentials and the key \
-             policy (a key scheduled for deletion is undone with `aws kms cancel-key-deletion`). \
+            "{} refused the data key: {reason}. Check the credentials and the key {hint}. \
              Nothing was written.",
             provider.describe()
         ),
@@ -1666,7 +1675,13 @@ pub async fn rotate_key(b: &dyn StateBackend, ws: &str) -> Result<String> {
 /// `oxid state encryption rekey`: a new data key under a new key encryption key, every value
 /// sealed again with it in batches, the old data keys deleted after the last row. Resumes an
 /// interrupted rekey (the new key opens the retired ones, re-wrapped with it at the start).
-pub async fn rekey(b: &dyn StateBackend, ws: &str) -> Result<(String, ResealReport)> {
+/// `drop_unreadable`: a value no key opens is dropped (null) and its row reported, as
+/// `disable -lost-key` drops them; otherwise it stops the rekey, naming its row.
+pub async fn rekey(
+    b: &dyn StateBackend,
+    ws: &str,
+    drop_unreadable: bool,
+) -> Result<(String, ResealReport)> {
     let new = need_config()?;
     let out = with_lock(b, ws, async {
         let rows = b.encryption_keys(ws).await?;
@@ -1686,19 +1701,37 @@ pub async fn rekey(b: &dyn StateBackend, ws: &str) -> Result<(String, ResealRepo
         }
         let rows = b.encryption_keys(ws).await?;
         let keys = unlock(b, ws, &rows, Some(&new)).await?;
-        let secrets = stored_secrets_with(b, ws, Some(&keys)).await?;
-        let report = b
-            .reseal_workspace(
-                ws,
-                &Reseal {
-                    from: Some(keys.clone()),
-                    to: Some(keys.clone()),
-                    drop_unreadable: false,
-                    dry_run: false,
-                    secrets,
-                },
-            )
-            .await?;
+        let reseal = |secrets, drop_unreadable| Reseal {
+            from: Some(keys.clone()),
+            to: Some(keys.clone()),
+            drop_unreadable,
+            dry_run: false,
+            secrets,
+        };
+        // First what no key opens is dropped (the stored secrets cannot be read past it); a
+        // value sealed before stays sealed, so no secret is written plain meanwhile.
+        let first = match drop_unreadable {
+            true => b.reseal_workspace(ws, &reseal(Vec::new(), true)).await?,
+            false => ResealReport::default(),
+        };
+        let unreadable = |e: anyhow::Error| match e.downcast_ref::<Refused>() {
+            Some(r) if r.details.as_ref().is_some_and(|d| d["unreadable"] == true) => e.context(
+                "the rekey stopped at it and keeps the old data key: restore that value, or run \
+                 `oxid state encryption rekey -drop-unreadable` to drop each value no key opens \
+                 (its row is listed) and finish",
+            ),
+            _ => e,
+        };
+        let secrets = stored_secrets_with(b, ws, Some(&keys))
+            .await
+            .map_err(unreadable)?;
+        let mut report = b
+            .reseal_workspace(ws, &reseal(secrets, false))
+            .await
+            .map_err(unreadable)?;
+        // shortcut: a row both passes rewrote counts twice.
+        report.rows += first.rows;
+        report.dropped.splice(0..0, first.dropped);
         let retired: Vec<String> = rows
             .iter()
             .filter(|r| r.retired_at.is_some())

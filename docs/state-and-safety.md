@@ -283,3 +283,110 @@ schema, so whoever holds that login can too. The records that hold up are: Postg
 with one database login per person or pipeline; an OpenTelemetry collector the runner does not
 control; and the cloud's own audit log, joined to a run through the
 [user-agent tag](commands.md#run-provenance-who-and-what-ran-it).
+
+### Backup, restore and recovery
+
+**What to back up.** The state (`.oxid/oxid.db`, or the PostgreSQL schema named by
+`OXID_DATABASE_SCHEMA`) and, if [encryption at rest](encryption.md) is on, the key with it: the
+passphrase (`OXID_STATE_PASSPHRASE` or the `pbkdf2` one), or access to the same KMS, OpenBao or
+external key, plus the `encryption` block that names it. A backup restored without its key cannot
+be read: oxid fails closed. A backup taken before `oxid state encryption enable` holds the secrets
+in plain text.
+
+**SQLite.** oxid keeps the database in WAL mode, so recent writes can sit in `oxid.db-wal` and a
+plain `cp` of `oxid.db` can miss them. Take a consistent copy with SQLite itself, while no run
+holds locks (`oxid query "SELECT * FROM resource_locks"` returns nothing):
+
+```bash
+sqlite3 .oxid/oxid.db "VACUUM INTO '/backups/oxid-$(date +%Y%m%d%H%M).db'"
+```
+
+(`.backup` in the `sqlite3` shell, or the SQLite backup API, works too.) The copy is a whole
+database oxid opens as it is.
+
+**PostgreSQL.** Dump oxid's schema, with the database's own tools, as a login that can read it:
+
+```bash
+pg_dump --schema="${OXID_DATABASE_SCHEMA:-public}" --format=custom --file=oxid-state.dump "$OXID_DATABASE_URL"
+```
+
+A dump is consistent on its own (one snapshot), runs alongside applies, and includes oxid's
+write functions and its key table. Three things it leaves out or ties down:
+
+- **The schema name.** oxid's write functions name their schema inside their bodies: restore
+  into a schema of the same name (`OXID_DATABASE_SCHEMA` unchanged).
+- **Roles.** Roles live outside the schema. Create them on the new server before restoring (the
+  dump's owners and grants name them), or restore with `pg_restore --no-owner --no-privileges`
+  and then run `oxid state setup-roles` as the database owner.
+- **The query views and `pgcrypto`.** `--schema` dumps only oxid's schema: the query views in
+  `<schema>_redacted` and the `pgcrypto` extension (in `public` by default) are not in it.
+  After restoring, run `oxid state setup-query-role` to make the views again, and
+  `CREATE EXTENSION IF NOT EXISTS pgcrypto` if the server lacks it.
+
+**What restoring an older copy means.** State goes back to the moment of the backup, and the
+cloud does not:
+
+- serials and row versions go back: discard every saved plan made after the backup, and do not
+  apply one;
+- runs, history, journal entries (`pending_ops`) and locks recorded after it are gone, so the
+  crash journal no longer warns about operations that were in flight;
+- objects created after it exist but are not in state (the next apply would create them again),
+  and objects destroyed after it are in state but gone (the next plan's refresh finds them
+  missing and, if the configuration still has them, plans to create them).
+
+**Restore procedure.**
+
+1. Stop every runner of the workspace (CI jobs, schedules, agents), so nothing writes while you
+   restore.
+2. Restore the copy: replace `.oxid/oxid.db` (and remove `oxid.db-wal` and `oxid.db-shm` next to
+   it), or restore the dump into an empty schema (`pg_restore --dbname=...`).
+3. Run `oxid plan`. Objects created since the backup show as to be created; objects destroyed
+   since then are found missing on refresh.
+4. For each object that exists but shows as to be created, `oxid import <address> <id>`, until
+   `oxid plan` shows only the changes you expect.
+5. Discard saved plans made after the backup was taken, then start the runners again.
+
+**Incident checklist.** When a run failed, died or was cut off:
+
+1. Find the run: `oxid query "SELECT id, operation, status, error_code, holder, started_at FROM runs ORDER BY started_at DESC LIMIT 10"`.
+   A run still `running` whose process is gone keeps its locks until they expire (10 minutes
+   after the last renewal) or are released.
+2. Once its process is known to be gone, release its locks: `oxid state unlock --run <id>`.
+3. If it wrote `.oxid/errored-<run_id>.json` (a failed state write), save those objects:
+   `oxid state recover .oxid/errored-<run_id>.json`.
+4. Run `oxid plan`. It lists the operations the run left unfinished (the journal). For each
+   address: if the object exists, `oxid import` it; if it does not,
+   `oxid state pending clear <address>`.
+5. Run `oxid plan` again and apply once it shows what you expect.
+
+### Limits and sizing
+
+What to plan for. The numbers below were measured with the 0.11.1 release binary on macOS arm64,
+with `terraform_data` resources and SQLite state; real providers and larger attributes need more.
+
+- **Memory.** About 35 KB per resource instance, held for the whole run: 10,000 instances took
+  about 400 MB on apply and 375 MB on a no-change plan, 50,000 about 1.7 GB on apply.
+  `oxid show -json` of a saved plan of 10,000 instances took about 490 MB and wrote 24 MB of
+  JSON; the plan file was 10 MB. Size CI runners for the largest workspace.
+- **Database growth.** Every change adds a `resource_history` row and every command a `runs`
+  row, and neither is pruned: 10,000 instances made a 23 MB database, 33 MB after destroying
+  them all; 50,000 made 128 MB. Old runs can be deleted as [Retention](#retention-and-tamper-evidence)
+  shows; history is kept, so plan disk for it.
+- **SQLite on a local disk.** SQLite state must be on a local filesystem. WAL mode needs shared
+  memory between processes, which network filesystems do not give reliably, and a hung network
+  mount blocks the run with it. Share state between machines with [PostgreSQL](postgresql.md).
+- **PostgreSQL connections.** Each oxid process opens up to `OXID_PG_POOL_MAX` connections
+  (default 10), plus one for `oxid query` with `OXID_QUERY_DATABASE_URL`. Keep runners times
+  that below `max_connections`; 8 concurrent applies were measured using 24.
+  [Connections, poolers and migrations](postgresql.md#connections-poolers-and-migrations) has the
+  settings.
+- **Telemetry spans.** With OpenTelemetry on, spans are queued for export, 2048 at most by default
+  (`OTEL_BSP_MAX_QUEUE_SIZE`); a run with more resource instances than the exporter drains in time
+  can drop spans, and a warning at exit counts them. See [OpenTelemetry](commands.md#opentelemetry).
+- **Provider calls.** An ApplyResourceChange waits for the resource's `timeouts` plus 10 minutes,
+  or 24 hours without one; other provider calls wait 20 minutes
+  ([`OXID_PROVIDER_RPC_TIMEOUT`](commands.md#oxid_provider_rpc_timeout)).
+- **Locks.** A run's locks last 10 minutes and are renewed every 2.5 minutes; a run that cannot
+  reach its state for 7.5 minutes (or a machine that sleeps longer) loses them and stops. Locks
+  of a process that died on another host are taken over 10 minutes after their last renewal.
+  On PostgreSQL, a pool connection is waited for 30 seconds (`OXID_PG_ACQUIRE_TIMEOUT_SECS`).

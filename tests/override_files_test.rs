@@ -650,3 +650,21 @@ both!(
     plan_matches_tofu_sqlite,
     plan_matches_tofu_postgres
 );
+
+/// A `dynamic` block generating a meta-argument block in an override file is refused naming the
+/// override file and its block's line, not the file it merges into.
+#[test]
+fn dynamic_meta_argument_in_an_override_names_the_override() {
+    let e = load_err(&[
+        ("main.tf", "resource \"terraform_data\" \"a\" {\n  input = 1\n}\n"),
+        (
+            "override.tf",
+            "\n\nresource \"terraform_data\" \"a\" {\n  dynamic \"provisioner\" {\n    for_each = []\n    content {}\n  }\n}\n",
+        ),
+    ]);
+    assert!(
+        e.contains("override.tf:3: dynamic blocks cannot generate meta-argument blocks"),
+        "{e}"
+    );
+    assert!(!e.contains("main.tf"), "{e}");
+}

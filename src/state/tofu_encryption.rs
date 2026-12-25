@@ -1024,14 +1024,14 @@ async fn external(
     for k in remove {
         cmd.env_remove(k);
     }
-    let mut child = cmd
-        .envs(set)
+    cmd.envs(set)
         .args(&command[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    // As `local-exec`: its own process group, killed whole if it outlives its minute or oxid.
+    let (mut child, group) = crate::provider::transport::spawn_tracked(&mut cmd)
         .with_context(|| format!("cannot run the external key provider {}", command[0]))?;
     let mut stdin = child.stdin.take().context("no stdin")?;
     let data = serde_json::to_vec(input)?;
@@ -1044,6 +1044,7 @@ async fn external(
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), run)
         .await
         .map_err(|_| anyhow!("the external command did not finish within a minute"))??;
+    group.reaped();
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         bail!(

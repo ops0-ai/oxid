@@ -34,8 +34,8 @@ fn state_err(e: &anyhow::Error) -> &StateError {
 
 // ─── Shared scenarios (run against every backend) ──────────────────────────
 
-/// `oxid query` never shows a secret: sensitive attributes (by `sensitive_attrs`, whole
-/// top-level attribute), sensitive outputs, unmasked history, journal objects and provider
+/// `oxid query` never shows a secret: sensitive values (by `sensitive_attrs`, each by its
+/// path), copies of them, sensitive outputs, unmasked history, journal objects and provider
 /// private data are redacted, and the tables themselves cannot be read around that.
 /// `bypasses` are queries that try to reach the unredacted tables: each must fail or show
 /// no secret.
@@ -135,6 +135,28 @@ async fn check_query_redacts_secrets(
     t.attributes_json = tagged.to_string();
     t.sensitive_attrs = s(&[r#"tags["token"]"#]);
     b.upsert(&t).await.unwrap();
+    // A sensitive map copied whole: its keys show in the copy too, so the copy's object is
+    // masked where a key shows one.
+    let keyed = serde_json::json!({"hunter2-keyname": "v1"});
+    copied.push((
+        "terraform_data.k".into(),
+        serde_json::json!({"id": "k", "input": keyed, "output": {"inner": keyed}}),
+        s(&["input"]),
+        "output",
+    ));
+    // Only the marked key of a dynamic value is masked; the value shows without its type
+    // wrapper, as `show -json` gives it.
+    let both = serde_json::json!(["object", {"name": "string", "pw": "string"}]);
+    let input = typed(
+        both,
+        serde_json::json!({"pw": "hunter2-pw", "name": "visible-name"}),
+    );
+    copied.push((
+        "terraform_data.s".into(),
+        serde_json::json!({"id": "s", "input": input, "output": input}),
+        s(&[r#"input["pw"]"#]),
+        "output",
+    ));
     for (address, attrs, marks, _) in &copied {
         let (ty, name) = address.split_once('.').unwrap();
         let mut c = ResourceState::new(&ws, ty, name, address);
@@ -145,6 +167,17 @@ async fn check_query_redacts_secrets(
             .await
             .unwrap();
     }
+    // A history row with the secret at a path the resource's marks name no longer
+    // (`ingress[0]`, now `ingress[1]`): made legacy below, masked by whole attribute.
+    let mut g = ResourceState::new(&ws, "aws_sg", "g", "aws_sg.g");
+    g.attributes_json =
+        serde_json::json!({"id": "g", "ingress": ["open", "hunter2-new"]}).to_string();
+    g.sensitive_attrs = s(&["ingress[1]"]);
+    b.upsert(&g).await.unwrap();
+    let moved = serde_json::json!({"id": "g", "ingress": ["hunter2-old", "x"]}).to_string();
+    b.record_resource_history(&ws, "aws_sg.g", "create", Some(&moved), None, H)
+        .await
+        .unwrap();
     legacy().await;
     // A row stored masked by marks only, as before 0.11.1: its copy is masked when shown.
     let old = serde_json::json!({
@@ -168,6 +201,34 @@ async fn check_query_redacts_secrets(
             .await
             .unwrap();
     }
+    // A row stored masked by marks only by a 0.11.0 run, of a resource since deleted: no
+    // current row holds the secret its copy shows, so it shows nothing but `id`.
+    let run_by = |v: &str| RunProvenance {
+        oxid_version: Some(v.into()),
+        ..prov("h", None)
+    };
+    let old_run = b
+        .start_run(&ws, "apply", 1, &run_by("0.11.0"))
+        .await
+        .unwrap();
+    let new_run = b
+        .start_run(&ws, "apply", 1, &run_by("0.11.2"))
+        .await
+        .unwrap();
+    let gone = serde_json::json!({
+        "id": "g", "input": "(sensitive value)",
+        "output": typed("string".into(), "hunter2-gone-copy".into()),
+    });
+    b.record_resource_history(
+        &ws,
+        "terraform_data.gone",
+        "delete",
+        Some(&gone.to_string()),
+        Some(&old_run),
+        H,
+    )
+    .await
+    .unwrap();
     let shown = b
         .query_raw("SELECT address, attributes_json FROM resources ORDER BY address")
         .await
@@ -176,18 +237,50 @@ async fn check_query_redacts_secrets(
     for (address, _, _, copy) in &copied {
         let row = shown.iter().find(|r| r["address"] == *address).unwrap();
         let a = &row["attributes_json"];
-        assert_eq!(a[*copy], "(sensitive value)", "{row:?}");
+        assert!(
+            a[*copy].to_string().contains("(sensitive value)"),
+            "{row:?}"
+        );
         assert_ne!(a["id"], "(sensitive value)", "{row:?}");
         if a.get("note").is_some() {
-            assert_ne!(a["note"], "(sensitive value)", "{row:?}");
+            assert_eq!(a["note"], "visible", "{row:?}");
         }
     }
+    // The list and map copies: only the copied element.
+    let a = |address: &str| {
+        let row = shown.iter().find(|r| r["address"] == address).unwrap();
+        row["attributes_json"].clone()
+    };
+    assert_eq!(
+        a("terraform_data.l")["output"],
+        json!(["a", "(sensitive value)"])
+    );
+    assert_eq!(
+        a("terraform_data.m")["output"],
+        json!({"k": "(sensitive value)", "o": "plain"})
+    );
+    let masked_pw = json!({"pw": "(sensitive value)", "name": "visible-name"});
+    assert_eq!(a("terraform_data.s")["input"], masked_pw);
+    assert_eq!(a("terraform_data.s")["output"], masked_pw);
+    // JSON operators read the plain value (both backends have `->` and `->>`).
+    let name = b
+        .query_raw(
+            "SELECT attributes_json -> 'input' ->> 'name' AS n FROM resources \
+             WHERE address = 'terraform_data.s'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(name[0]["n"], "visible-name", "{name:?}");
     let row = shown
         .iter()
         .find(|r| r["address"] == "aws_thing.a")
         .unwrap();
     let a = &row["attributes_json"];
-    assert_eq!(a["tags"], "(sensitive value)", "{row:?}");
+    assert_eq!(
+        a["tags"],
+        json!({"token": "(sensitive value)", "Name": "visible-name"}),
+        "{row:?}"
+    );
     assert_eq!(a["arn"], "arn:visible-name", "{row:?}");
     let n = shown
         .iter()
@@ -204,7 +297,7 @@ async fn check_query_redacts_secrets(
         "random_pet.gone",
         "delete",
         Some(&masked.to_string()),
-        None,
+        Some(&new_run),
         H,
     )
     .await
@@ -216,6 +309,11 @@ async fn check_query_redacts_secrets(
     let row = |a: &str| &rows.iter().find(|r| r["address"] == a).unwrap()["attributes_json"];
     assert_eq!(row("random_pet.gone"), &masked, "{rows:?}");
     assert_eq!(row("random_password.gone")["length"], "(sensitive value)");
+    assert_eq!(row("aws_sg.g")["ingress"], "(sensitive value)", "{rows:?}");
+    assert_eq!(
+        row("terraform_data.gone"),
+        &json!({"id": "g", "input": "(sensitive value)", "output": "(sensitive value)"})
+    );
     b.add_pending_op(
         &oxid::state::models::PendingOp {
             id: "op-redact".into(),
@@ -245,7 +343,11 @@ async fn check_query_redacts_secrets(
         .unwrap();
     let a = &rows[0]["attributes_json"];
     assert_eq!(a["result"], "(sensitive value)", "{rows:?}");
-    assert_eq!(a["keepers"], "(sensitive value)", "{rows:?}");
+    assert_eq!(
+        a["keepers"],
+        json!({"plain": "visible", "key": "(sensitive value)"}),
+        "{rows:?}"
+    );
     assert_eq!((&a["id"], &a["length"]), (&"p1".into(), &16.into()));
     assert!(rows[0]["private"].is_null(), "{rows:?}");
     let outputs = b
@@ -4186,6 +4288,43 @@ mod pg {
         t.drop().await;
     }
 
+    /// Query views an earlier 0.11 made again (its `setup-query-role`: the same redaction
+    /// version, an older body) are made again by the next writer that opens the state, and
+    /// the query role keeps reading them.
+    #[tokio::test]
+    async fn pg_writer_remakes_query_views_an_earlier_oxid_made() {
+        let t = pg_or_skip!();
+        let b = t.query_backend().await;
+        let raw = t.raw().await;
+        let views = format!("{}_redacted", t.name);
+        let body = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT prosrc FROM pg_proc WHERE pronamespace = to_regnamespace($1)
+                 AND proname = 'oxid_redact'",
+            )
+            .bind(&views)
+            .fetch_one(&raw)
+        };
+        let now = body().await.unwrap();
+        assert!(now.contains("oxid query redaction body 3"), "{now}");
+        let old = now.replace("oxid query redaction body 3", "an earlier body");
+        sqlx::raw_sql(&format!(
+            "CREATE OR REPLACE FUNCTION {views}.oxid_redact(attrs jsonb, marks jsonb, \
+             source jsonb, source_marks jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE \
+             SET search_path = pg_catalog, pg_temp AS $f${old}$f$"
+        ))
+        .execute(&raw)
+        .await
+        .unwrap();
+        b.initialize().await.unwrap();
+        let again = body().await.unwrap();
+        assert!(again.contains("oxid query redaction body 3"), "{again}");
+        b.query_raw("SELECT attributes_json FROM resources")
+            .await
+            .unwrap();
+        t.drop().await;
+    }
+
     /// Migration 8 adds its columns to query views made before it, keeping the role's grants.
     #[tokio::test]
     async fn pg_v8_rebuilds_the_query_views() {
@@ -4217,9 +4356,12 @@ mod pg {
             Some(w) => w.id,
             None => b.create_workspace("default").await.unwrap(),
         };
-        b.start_run(&ws, "apply", 0, &prov("me", Some("agent-a")))
-            .await
-            .unwrap();
+        // A run of this version: its history rows of a resource not in state show as stored.
+        let run = RunProvenance {
+            oxid_version: Some(env!("CARGO_PKG_VERSION").into()),
+            ..prov("me", Some("agent-a"))
+        };
+        let run = b.start_run(&ws, "apply", 0, &run).await.unwrap();
         let rows = b.query_raw("SELECT agent_id FROM runs").await.unwrap();
         assert_eq!(rows[0]["agent_id"], "agent-a");
         b.acquire_locks(&ws, &s(&["a.b"]), H, 60).await.unwrap();
@@ -4228,7 +4370,7 @@ mod pg {
             "a.b",
             "create",
             Some(r#"{"id":"x","t":"shown"}"#),
-            None,
+            Some(&run),
             H,
         )
         .await

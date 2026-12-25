@@ -334,6 +334,65 @@ fn kill_9_leaves_no_local_exec_and_a_fruitless_reap_backs_off() {
     assert!((1..=10).contains(&reaps), "{reaps} reaps\n{out}");
 }
 
+/// `kill -9` of oxid while the encryption block's external key command runs leaves no orphan:
+/// it is started as `local-exec` is, with the watchdog that kills its process group (before,
+/// the command kept running).
+#[test]
+fn kill_9_leaves_no_external_key_command() {
+    let m = marker();
+    let dir = project("resource \"terraform_data\" \"a\" {}\n");
+    std::fs::write(
+        dir.path().join("enc.tf"),
+        format!(
+            "terraform {{\n  encryption {{\n    key_provider \"external\" \"k\" {{\n      command = \
+             [\"sh\", \"-c\", \"sleep 40; echo {m}\"]\n    }}\n    method \"aes_gcm\" \"m\" {{\n      \
+             keys = key_provider.external.k\n    }}\n    state {{\n      method = method.aes_gcm.m\n    \
+             }}\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    // The apply makes the workspace's key, which runs the command.
+    let mut child = oxid_cmd(dir.path(), &["apply", "-auto-approve"], &[])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(
+        eventually(60, || alive(&m)),
+        "the key command never started"
+    );
+    signal(&child, libc::SIGKILL);
+    let _ = child.wait();
+    assert!(
+        eventually(10, || !alive(&m)),
+        "the key command outlived oxid"
+    );
+}
+
+/// The YAML runner's `terraform_binary` runs in its own process group (stdin null): a run
+/// dropped midway (here at a timeout) takes the command and what it started with it (before,
+/// the command kept running).
+#[tokio::test]
+async fn a_dropped_yaml_terraform_run_takes_its_process_group() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = marker();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join(format!("{m}-terraform"));
+    std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let settings = oxid::config::types::YamlSettings {
+        terraform_binary: bin.display().to_string(),
+        ..Default::default()
+    };
+    let run = oxid::executor::terraform::terraform_init(&settings, dir.path());
+    let ran = tokio::time::timeout(Duration::from_secs(3), run).await;
+    assert!(ran.is_err(), "the command finished early");
+    assert!(
+        eventually(10, || !alive(&m)),
+        "the command outlived its run"
+    );
+}
+
 /// A run's unfinished update, delete or replace-destroy, whose locks really expired (its
 /// process may be asleep, with the provider call in flight) blocks any change at that address,
 /// in apply and destroy, with `pending_operations` naming the run, also after an unrelated

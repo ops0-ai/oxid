@@ -146,20 +146,17 @@ pub async fn run_terraform(
         .current_dir(module_dir)
         .env("TF_IN_AUTOMATION", "1")
         .env("TF_INPUT", "0")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     // It runs providers and provisioners too: none of oxid's own secrets (provenance::child_env).
     for name in crate::provenance::child_env(|k| std::env::var(k).ok()).1 {
         cmd.env_remove(name);
     }
 
-    // Not while a provider's watchdog pipe may still be inheritable (see `SPAWNING`).
-    let spawning = crate::provider::transport::SPAWNING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let spawned = cmd.spawn();
-    drop(spawning);
-    let mut child = spawned
+    // As `local-exec`: its own process group, killed whole if oxid stops first.
+    let (mut child, group) = crate::provider::transport::spawn_tracked(&mut cmd)
         .with_context(|| format!("Failed to spawn {} in {}", binary, module_dir.display()))?;
 
     let stdout = child.stdout.take().unwrap();
@@ -195,6 +192,7 @@ pub async fn run_terraform(
     let stderr_lines = stderr_handle.await?;
 
     let status = child.wait().await?;
+    group.reaped();
     let exit_code = status.code().unwrap_or(-1);
 
     tracing::info!(exit_code = exit_code, "Terraform command completed");

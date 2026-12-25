@@ -2959,6 +2959,66 @@ resource "time_sleep" "s" {{
     );
 }
 
+/// Replacement markers as OpenTofu 1.11.5 prints them: none on `terraform_data`'s dynamic
+/// `triggers_replace`, and on both sides of a value becoming unknown (`time_static.rfc3339`).
+#[test]
+fn replacement_markers_match_opentofu() {
+    let config = |t: &str| {
+        format!(
+            r#"
+terraform {{
+  required_providers {{
+    time = {{ source = "hashicorp/time", version = "0.13.1" }}
+  }}
+}}
+resource "terraform_data" "r" {{
+  triggers_replace = "{t}"
+  input            = {{ k = "v" }}
+}}
+resource "time_static" "s" {{
+  triggers = {{ k = "{t}" }}
+}}
+"#
+        )
+    };
+    let dir = project(&config("a"));
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    std::fs::write(dir.path().join("main.tf"), config("b")).unwrap();
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    // `terraform_data.r`'s block, but for its random `id`, as OpenTofu prints it.
+    let block: Vec<&str> = (plan.lines())
+        .skip_while(|l| !l.contains("# terraform_data.r must be replaced"))
+        .take_while(|l| *l != "    }")
+        .filter(|l| !l.starts_with("      ~ id "))
+        .collect();
+    assert_eq!(
+        block.join("\n"),
+        r#"  # terraform_data.r must be replaced
+-/+ resource "terraform_data" "r" {
+      ~ output           = {
+          - k = "v"
+        } -> (known after apply)
+      ~ triggers_replace = "a" -> "b"
+        # (1 unchanged attribute hidden)"#,
+        "{plan}"
+    );
+    let marked: Vec<&str> = (plan.lines())
+        .filter(|l| l.contains("# forces replacement"))
+        .collect();
+    assert_eq!(marked.len(), 2, "{plan}");
+    assert!(
+        marked[0].starts_with("      ~ rfc3339  = \"")
+            && marked[0]
+                .ends_with("\" # forces replacement -> (known after apply) # forces replacement"),
+        "{plan}"
+    );
+    assert_eq!(
+        marked[1], "      ~ triggers = { # forces replacement",
+        "{plan}"
+    );
+}
+
 // ─── Docs audit regressions ─────────────────────────────────────────────────
 
 /// `oxid` with `input` on stdin.
@@ -3291,7 +3351,20 @@ fn init_keeps_opentofu_lock_file_usable_and_shows_imported_providers() {
         opentofu_state("registry.opentofu.org"),
     )
     .unwrap();
-    ok(oxid(dir.path(), &["init"]));
+    // The provider the state records is the configured one: listed and counted once.
+    let init = ok(oxid(dir.path(), &["init"]));
+    let listed = (init.lines())
+        .filter(|l| {
+            (l.starts_with("  + ") || l.starts_with("  - ")) && l.contains("hashicorp/null")
+        })
+        .count();
+    assert_eq!(listed, 1, "{init}");
+    let counts = ["Downloaded 1 provider(s).", "Using 1 cached provider(s)."];
+    assert_eq!(
+        counts.iter().filter(|c| init.contains(*c)).count(),
+        1,
+        "{init}"
+    );
     let lock = std::fs::read_to_string(dir.path().join(".terraform.lock.hcl")).unwrap();
     assert!(!lock.contains("registry.terraform.io"), "{lock}");
     assert!(lock.contains("version     = \"3.2.4\""), "{lock}");
@@ -3314,6 +3387,85 @@ fn init_keeps_opentofu_lock_file_usable_and_shows_imported_providers() {
             "{host}: {show}"
         );
     }
+}
+
+/// A row recorded under the other default registry host than the one the lock file pins (state
+/// written under registry.terraform.io, an OpenTofu lock file, a hostless source) is destroyed
+/// by the configured provider once its resource is removed: one provider installed, none
+/// refused as not locked.
+#[test]
+fn an_orphan_recorded_under_the_other_registry_host_is_destroyed() {
+    let dir = project(&format!(
+        "{NULL_ONLY}\nresource \"null_resource\" \"b\" {{}}\n"
+    ));
+    std::fs::write(dir.path().join(".terraform.lock.hcl"), OPENTOFU_LOCK).unwrap();
+    std::fs::write(
+        dir.path().join("terraform.tfstate"),
+        opentofu_state("registry.terraform.io"),
+    )
+    .unwrap();
+    let init = ok(oxid(dir.path(), &["init"]));
+    let listed = (init.lines())
+        .filter(|l| {
+            (l.starts_with("  + ") || l.starts_with("  - ")) && l.contains("hashicorp/null")
+        })
+        .count();
+    assert_eq!(listed, 1, "{init}");
+    let apply = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    assert!(
+        apply.contains("null_resource.a: Destruction complete"),
+        "{apply}"
+    );
+    assert_eq!(state_addresses(dir.path()), vec!["null_resource.b"]);
+    let lock = std::fs::read_to_string(dir.path().join(".terraform.lock.hcl")).unwrap();
+    assert!(!lock.contains("registry.terraform.io"), "{lock}");
+}
+
+/// State OpenTofu applied, then a configuration naming the provider on the other default
+/// registry: one provider is installed, nothing changes, and the rows (so the export) move to
+/// the registry the configuration names.
+#[test]
+fn naming_the_other_registry_keeps_one_provider() {
+    let config = |extra: &str| {
+        format!(
+            "terraform {{\n  required_providers {{\n    null = {{ source = \"registry.terraform.io/hashicorp/null\", version = \"3.2.4\" }}\n  }}\n}}\nresource \"null_resource\" \"a\" {{}}\n{extra}"
+        )
+    };
+    let dir = project(&config(""));
+    std::fs::write(dir.path().join(".terraform.lock.hcl"), OPENTOFU_LOCK).unwrap();
+    std::fs::write(
+        dir.path().join("terraform.tfstate"),
+        opentofu_state("registry.opentofu.org"),
+    )
+    .unwrap();
+    let init = ok(oxid(dir.path(), &["init"]));
+    let listed: Vec<&str> = (init.lines())
+        .filter(|l| {
+            (l.starts_with("  + ") || l.starts_with("  - ")) && l.contains("hashicorp/null")
+        })
+        .collect();
+    assert_eq!(listed.len(), 1, "{init}");
+    assert!(listed[0].contains("registry.terraform.io"), "{init}");
+    let plan = ok(oxid(dir.path(), &["plan"]));
+    assert!(plan.contains("No changes."), "{plan}");
+    std::fs::write(
+        dir.path().join("main.tf"),
+        config("resource \"null_resource\" \"b\" {}\n"),
+    )
+    .unwrap();
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    let init = ok(oxid(dir.path(), &["init"]));
+    assert!(!init.contains("registry.opentofu.org"), "{init}");
+    ok(oxid(dir.path(), &["state", "export", "-out=x.tfstate"]));
+    let exported = std::fs::read_to_string(dir.path().join("x.tfstate")).unwrap();
+    assert!(!exported.contains("registry.opentofu.org"), "{exported}");
+    assert_eq!(
+        exported
+            .matches("registry.terraform.io/hashicorp/null")
+            .count(),
+        2,
+        "{exported}"
+    );
 }
 
 /// An untyped variable set by `TF_VAR_n=2` is the string "2", which `count` converts to a
@@ -7613,4 +7765,59 @@ resource "docker_network" "n" {{ name = "{}" }}
     assert_eq!(o.status.code(), Some(2), "{t}");
     let shown: String = long.chars().take(77).collect();
     assert!(t.contains(&format!("\"{shown}...\"")), "{t}");
+}
+
+/// `state export` with a configuration that does not parse still writes the export, and its
+/// warning says first that the configuration was skipped, naming the file and line.
+#[test]
+fn export_warns_plainly_when_the_configuration_does_not_parse() {
+    let dir = project("resource \"terraform_data\" \"a\" {}\n");
+    ok(oxid(dir.path(), &["init"]));
+    ok(oxid(dir.path(), &["apply", "-auto-approve"]));
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "resource \"terraform_data\" \"a\" {\n  input = \n}\n",
+    )
+    .unwrap();
+    let o = oxid(
+        dir.path(),
+        &["state", "export", "-unencrypted", "-out=x.tfstate"],
+    );
+    let t = ok(o);
+    let first = t
+        .lines()
+        .find(|l| l.starts_with("warning:"))
+        .unwrap_or_default();
+    assert!(
+        first.contains("the configuration in . could not be loaded (")
+            && first.contains("main.tf:2")
+            && first.ends_with("the export uses stored sensitive marks only."),
+        "{t}"
+    );
+    assert!(!t.contains("Terraform"), "{t}");
+    assert!(dir.path().join("x.tfstate").is_file());
+}
+
+/// A state database that never answers the run's first record stops the run at the client
+/// deadline (the pool's wait plus 30 s) instead of hanging it.
+#[test]
+fn a_silent_database_does_not_hang_the_start_of_a_run() {
+    let dir = project("resource \"terraform_data\" \"a\" {}\n");
+    ok(oxid(dir.path(), &["init"]));
+    let start = std::time::Instant::now();
+    let o = oxid_env(
+        dir.path(),
+        &["apply", "-auto-approve"],
+        &[
+            ("OXID_TEST_FAULT", "hang-start-run:run"),
+            ("OXID_PG_ACQUIRE_TIMEOUT_SECS", "1"),
+        ],
+    );
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(
+        t.contains("the state database did not answer within 31s"),
+        "{t}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(90), "{t}");
 }

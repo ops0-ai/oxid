@@ -262,6 +262,10 @@ oxid apply -auto-approve
   `OTEL_BLRP_*` (a `*_MAX_QUEUE_SIZE` of 0 is invalid: a warning, and the default 2048). The protocol must be `http/protobuf`: `grpc` and `http/json` turn the signal off
   with a warning. Client certificates are not supported.
 - `TRACEPARENT` and `TRACESTATE` make the run's root span a child of your CI's trace.
+- Spans wait in a queue for export, 2048 at most unless `OTEL_BSP_MAX_QUEUE_SIZE` says
+  otherwise. A large run can end spans faster than the exporter sends them: those the queue has
+  no room for are dropped, and one warning at exit counts them (`OpenTelemetry dropped N of M
+  spans`). Set `OTEL_BSP_MAX_QUEUE_SIZE` above the run's resource instance count to keep them.
 - Spans, named as OpenTofu names them: `oxid` (the root, with the provenance fields above),
   `Plan phase`, `Apply phase`, `Configure provider`, and one `Plan resource instance changes` or
   `Apply resource instance changes` per resource instance. They carry addresses, actions and an
@@ -867,26 +871,29 @@ object's matching bytes read `(ephemeral value removed)`, its `write` is `none` 
 A provider error that comes with a new object (a create that failed half way) keeps the object
 in state as `tainted`; the next plan replaces it.
 
-`oxid query` shows no secret. In `resources.attributes_json` (and `resource_history`) every
-top-level attribute holding a sensitive value (as `sensitive_attrs` marks it: `tags` as a whole
-when only `tags["token"]` is sensitive) reads `"(sensitive value)"`, and so does every other
-attribute but `id` that shows one of the values the marks point to: a string equal to one,
-containing one of 4 characters or more, or containing one as JSON escapes it, or a number or
-boolean equal to one. That covers a provider's copies, such as `terraform_data.output`
+`oxid query` shows no secret. In `resources.attributes_json` (and `resource_history`) each
+value a `sensitive_attrs` mark points to reads `"(sensitive value)"` (only `tags["token"]`
+when that is what is marked; `tags["Name"]` stays readable, as in `state show`), and so does
+every other value outside `id` that shows one of them: a string equal to one, containing one
+of 4 characters or more, or containing one as JSON escapes it, or a number or boolean equal to
+one. An attribute holding an object key that shows one (a copy of a sensitive map) reads
+`"(sensitive value)"` whole, since a key cannot be masked alone. Dynamic values (`terraform_data`'s `input` and `output`) read as plain JSON, as
+`show -json` gives them, so JSON functions reach into them
+(`attributes_json -> 'input' ->> 'name'`). That covers a provider's copies, such as `terraform_data.output`
 holding a sensitive `input` or a `title` built from a sensitive `prefix`. So does a sensitive
 output's `output_value`; `resources.private` and `pending_ops.planned_json` read NULL. History
 rows are masked when written and shown as stored (`stored_masked` = 1), so a replaced or
 deleted resource's non-secret attributes stay readable; while the resource is in state, an
 attribute of such a row showing one of its sensitive values is masked too (rows written before
-0.11.1 held those copies). Rows written by earlier versions (`stored_masked` NULL; before
-0.5.0 they were not masked) are masked by the resource's marks, or, once it is gone, show only
-their `id`. A row is masked with the marks the resource had when it was written: if an
+0.11.1 held those copies; once the resource is gone, such a row of a run before 0.11.1, or of
+no run, shows only its `id`). Rows written by earlier versions (`stored_masked` NULL; before
+0.5.0 they were not masked) are masked by the resource's marks, each whole top-level attribute
+a mark points into (the path may have moved since), or, once it is gone, show only their `id`. A row is masked with the marks the resource had when it was written: if an
 attribute becomes sensitive later, rows written before still show it, and rows imported from
 Terraform state carry only the marks that state recorded. Error messages (`runs.error_message`,
 `run_resources.error_message`) are shown as stored: a provider error that quotes a value can
 show it. Not found: a copy in another resource (which has no mark of its own) or in a root
-output that is not `sensitive`, a copy changed on the way (`base64encode`, `upper`, a map
-key), a copy of a sensitive `id`, and copies shorter than 4 characters inside a longer string.
+output that is not `sensitive`, a copy changed on the way (`base64encode`, `upper`), a copy of a sensitive `id`, and copies shorter than 4 characters inside a longer string.
 On SQLite
 the query runs on an in-memory copy of the tables it names, redacted, never on the state
 file; on PostgreSQL naming the tables themselves (`<schema>.resources`) is refused, and so are

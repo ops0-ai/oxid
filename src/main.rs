@@ -941,6 +941,9 @@ enum EncryptionCommands {
     /// A new data key under a new key, every value encrypted again (someone with the key left,
     /// a suspected leak); resumes an interrupted run
     Rekey {
+        /// Drop (null) each value no key opens, listing its row, instead of stopping at it
+        #[arg(long)]
+        drop_unreadable: bool,
         /// Skip the confirmation prompt
         #[arg(long)]
         auto_approve: bool,
@@ -1915,6 +1918,17 @@ fn workspace_override() -> Result<Option<(&'static str, String)>> {
 /// The workspace in use: `OXID_WORKSPACE` or `TF_WORKSPACE` (see [`workspace_override`]), else
 /// the one chosen by `oxid workspace select` (`<working dir>/.workspace`), else `default`.
 /// The configuration, with `terraform.workspace` set to the selected workspace.
+/// A configuration error on one line: `<file>:<line>: <message>` for a parse error.
+fn config_error_line(e: &anyhow::Error) -> String {
+    let file = (e.chain())
+        .find_map(|c| (c.to_string().strip_prefix("Failed to parse HCL in: ")).map(str::to_string));
+    let parse = (e.chain()).find_map(|c| c.downcast_ref::<::hcl::edit::parser::Error>());
+    match (file, parse) {
+        (Some(f), Some(p)) => format!("{f}:{}: {}", p.location().line(), p.message()),
+        _ => format!("{e:#}"),
+    }
+}
+
 fn load_selected_workspace(cli: &Cli) -> Result<config::types::WorkspaceConfig> {
     let mut workspace = loader::load_workspace(Path::new(&cli.config))?;
     workspace.workspace_name = selected_workspace_name(cli)?;
@@ -2036,9 +2050,17 @@ fn state_only_providers(
     configured: &std::collections::BTreeMap<String, (String, Option<String>)>,
     recorded: &[String],
 ) -> Vec<(String, String)> {
-    use state::models::provider_fqn;
+    use state::models::{provider_fqn, DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST};
+    // One provider on either default registry (as plan sees it, `moved_provider`): a row
+    // recorded under the other one is the configured provider's.
+    let twin = |fqn: &str| match fqn.split_once('/') {
+        Some((DEFAULT_PROVIDER_HOST, rest)) => format!("{OPENTOFU_PROVIDER_HOST}/{rest}"),
+        Some((OPENTOFU_PROVIDER_HOST, rest)) => format!("{DEFAULT_PROVIDER_HOST}/{rest}"),
+        _ => fqn.to_string(),
+    };
     let known: std::collections::HashSet<String> = (configured.values())
         .filter_map(|(s, _)| provider_fqn(s))
+        .flat_map(|fqn| [twin(&fqn), fqn])
         .collect();
     let mut out: Vec<(String, String)> = Vec::new();
     for raw in recorded {
@@ -3079,13 +3101,21 @@ async fn refuse_mirror(backend: &dyn StateBackend, ws: &state::models::Workspace
         .as_ref()
         .is_some_and(|(_, op)| op == "sync")
     {
+        // What oxid read itself it reads again; standard input is piped again.
+        let current = match &stored {
+            Some(s) if s.backend => "`oxid sync` reads it again to keep it current".to_string(),
+            Some(s) if s.label != "standard input" => {
+                format!("`oxid sync {}` reads it again to keep it current", s.label)
+            }
+            _ => "`tofu state pull | oxid sync -` keeps it current".to_string(),
+        };
         let from = stored.map_or("Terraform state".to_string(), |s| s.label);
         return Err(state::error::Refused::error(
             "mirror_workspace",
             format!(
-                "Workspace \"{}\" mirrors {from}: Terraform/OpenTofu still owns it (`tofu state \
-                 pull | oxid sync -` keeps it current). To move it to oxid, freeze the old backend for writers and \
-                 run `oxid apply -take-over`.",
+                "Workspace \"{}\" mirrors {from}: Terraform/OpenTofu still owns it ({current}). \
+                 To move it to oxid, freeze the old backend for writers and run `oxid apply \
+                 -take-over`.",
                 ws.name
             ),
         ));
@@ -4046,8 +4076,8 @@ fn stale_hint(
     hint
 }
 
-/// `call` (a state call at the end of a run: its run row, releasing its locks) bounded on the
-/// client side, so a database gone silent does not hang the exit.
+/// `call` (a run's row at its start and end, releasing its locks) bounded on the client side,
+/// so a database gone silent does not hang the run's start or exit.
 async fn bounded_call<T>(call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     // The pool's wait for a connection (PostgreSQL, `OXID_PG_ACQUIRE_TIMEOUT_SECS`), then 30 s
     // for the statement itself.
@@ -4121,9 +4151,17 @@ async fn begin_run(
 ) -> Result<Run> {
     stdout::run_started();
     let started = std::time::Instant::now();
-    let id = backend
-        .start_run(workspace_id, operation, resources_planned, provenance)
-        .await?;
+    // Bounded as the run's end is: a database gone silent must not hang its start either.
+    let id = bounded_call(async {
+        // Debug builds: a database that never answers the run's first record.
+        if executor::test_fault("hang-start-run", "run") {
+            std::future::pending::<()>().await;
+        }
+        backend
+            .start_run(workspace_id, operation, resources_planned, provenance)
+            .await
+    })
+    .await?;
     record_on_root(&id, provenance);
     telemetry::audit_run_started(provenance, &id, operation);
     *open_run() = Some((workspace_id.to_string(), id.clone()));
@@ -7728,10 +7766,15 @@ async fn export_tfstate(
         )
     };
     if let Err(ref e) = config {
-        warn(format!(
-            "cannot load the configuration ({e:#}), so sensitive marks are the stored ones \
-             less those the provider schema gives"
-        ));
+        eprintln!(
+            "{} the configuration in {} could not be loaded ({}); the export uses stored \
+             sensitive marks only.\nThe engine that imports it may plan an in-place update that \
+             changes only which attributes are sensitive; fix the configuration and export \
+             again to avoid that.",
+            "warning:".yellow().bold(),
+            cli.config,
+            config_error_line(e)
+        );
     }
     // (base address, provider instance, type, data source) of what may be marked.
     // With its module path: a module's `x.y` is not the root's.
@@ -8723,19 +8766,29 @@ async fn cmd_encryption(
                 ws.name
             ));
         }
-        EncryptionCommands::Rekey { auto_approve } => {
+        EncryptionCommands::Rekey {
+            drop_unreadable,
+            auto_approve,
+        } => {
+            let drops = match drop_unreadable {
+                true => " Each value no key opens is dropped.",
+                false => "",
+            };
             confirm(
                 *auto_approve,
                 &format!(
-                    "This makes a new data key for workspace \"{}\" and encrypts every value again.",
+                    "This makes a new data key for workspace \"{}\" and encrypts every value again.{drops}",
                     ws.name
                 ),
                 "yes",
             )?;
-            let (kid, report) = keys::rekey(backend, &ws.id).await?;
+            let (kid, report) = keys::rekey(backend, &ws.id, *drop_unreadable).await?;
+            for address in &report.dropped {
+                println!("  dropped: {address}");
+            }
             output::formatter::print_success(&format!(
-                "Workspace \"{}\" now uses data key {kid} ({} row(s) rewritten); the old data key is deleted.",
-                ws.name, report.rows
+                "Workspace \"{}\" now uses data key {kid} ({} row(s) rewritten, {} with values dropped); the old data key is deleted.",
+                ws.name, report.rows, report.dropped.len()
             ));
         }
         EncryptionCommands::Disable {

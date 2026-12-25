@@ -635,12 +635,24 @@ resource "terraform_data" "jump" {{
         "{out}"
     );
     assert!(!out.contains("is not set, so any host key"), "{out}");
+    // The host, the key it presented and the pinned one, by type and SHA256 fingerprint.
+    let fingerprint = |key: &str| {
+        let key = russh::keys::parse_public_key_base64(key.split_whitespace().nth(1).unwrap());
+        let key = key.unwrap();
+        format!(
+            "{} {}",
+            key.algorithm().as_str(),
+            key.fingerprint(russh::keys::HashAlg::Sha256)
+        )
+    };
     assert!(
         out.contains(&format!(
             "terraform_data.bad: remote-exec provisioner error: timeout - last error: SSH \
              authentication failed (oxid@127.0.0.1:{}): ssh: handshake failed: knownhosts: key \
-             mismatch",
-            lab.target_port
+             mismatch: 127.0.0.1 presented {}, host_key pins {}",
+            lab.target_port,
+            fingerprint(&lab.target_key),
+            fingerprint(&lab.bastion_key),
         )),
         "{out}"
     );
@@ -648,7 +660,8 @@ resource "terraform_data" "jump" {{
     assert!(
         out.contains(
             "terraform_data.jump: remote-exec provisioner error: timeout - last error: Error \
-             connecting to bastion: ssh: handshake failed: knownhosts: key mismatch"
+             connecting to bastion: ssh: handshake failed: knownhosts: key mismatch: 127.0.0.1 \
+             presented ssh-ed25519 SHA256:"
         ),
         "{out}"
     );
@@ -923,11 +936,29 @@ resource "terraform_data" "closed" {{
     inline = ["true"]
   }}
 }}
+# A host key without its type: OpenTofu refuses it; 0.11 warns (refused from 0.12).
+resource "terraform_data" "bare" {{
+  connection {{
+    host     = "127.0.0.1"
+    port     = {closed}
+    timeout  = "2s"
+    host_key = "AAAAC3NzaC1lZDI1NTE5AAAAIKALyyvnwEzwqj1nu/1OnBBbRhKSQ+KDsn5dkVqywqVc"
+  }}
+  provisioner "remote-exec" {{
+    inline = ["true"]
+  }}
+}}
 "#
         ),
     );
     let out = fails(apply(&p, &[]));
     for expected in [
+        "warning: connection to 127.0.0.1: a host_key without its key type (a bare base64 key) \
+         is deprecated and refused from oxid 0.12",
+        &format!(
+            "terraform_data.bare: remote-exec provisioner error: timeout - last error: dial tcp \
+             127.0.0.1:{closed}: "
+        ),
         "terraform_data.none: file provisioner error: Missing connection configuration for \
          provisioner.",
         "terraform_data.winrm: remote-exec provisioner error: connection type 'winrm' is not \
@@ -942,6 +973,7 @@ resource "terraform_data" "closed" {{
     assert_eq!(
         statuses(&p),
         [
+            "terraform_data.bare tainted",
             "terraform_data.closed tainted",
             "terraform_data.none tainted",
             "terraform_data.winrm tainted",
