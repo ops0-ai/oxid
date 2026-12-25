@@ -660,6 +660,8 @@ pub async fn unwrap(p: &Provider, row: &KeyRow) -> Result<Dek> {
 }
 
 fn kms_refused(provider: &Provider, reason: String) -> anyhow::Error {
+    // The service's own text often ends a sentence ("... project."): one period, not two.
+    let reason = reason.trim_end().trim_end_matches('.').to_string();
     let hint = match provider {
         Provider::AwsKms { .. } => {
             "policy (a key scheduled for deletion is undone with `aws kms cancel-key-deletion`)"
@@ -1008,8 +1010,38 @@ async fn unwrap_cached(b: &dyn StateBackend, p: &Provider, row: &KeyRow) -> Resu
     Ok(dek)
 }
 
-/// The keys of a workspace whose key rows are `rows`, with the configured key.
+/// The keys of a workspace whose key rows are `rows`, with the configured key. With retired
+/// rows (a rekey stopped before it finished) a key that does not open them says so, and how to
+/// finish: that one passphrase alone opens only part of it is no hand-made change.
 async fn unlock(
+    b: &dyn StateBackend,
+    ws: &str,
+    rows: &[KeyRow],
+    cfg: Option<&KeyConfig>,
+) -> Result<Arc<WorkspaceKeys>> {
+    let unlocked = unlock_rows(b, ws, rows, cfg).await;
+    let retired = rows.iter().filter(|r| r.retired_at.is_some()).count();
+    match unlocked {
+        Err(e) if retired > 0 && cfg.is_some() => match e.downcast_ref::<Refused>() {
+            Some(r) => Err(Refused::with_details(
+                r.code,
+                format!(
+                    "the configured key does not open this workspace: a rekey of it did not \
+                     finish ({retired} retired data key(s) are still stored), and it opens with \
+                     the rekey's new key only. Configure the new key (as {PASSPHRASE_ENV} or the \
+                     `encryption` block) to use it; to finish the rekey, also set the old key as \
+                     {OLD_PASSPHRASE_ENV} (or {OLD_ENCRYPTION_ENV}) and run `oxid state \
+                     encryption rekey` again. Nothing was written."
+                ),
+                r.details.clone().unwrap_or_default(),
+            )),
+            None => Err(e),
+        },
+        out => out,
+    }
+}
+
+async fn unlock_rows(
     b: &dyn StateBackend,
     ws: &str,
     rows: &[KeyRow],
@@ -1511,6 +1543,15 @@ pub struct Status {
     /// An interrupted `enable`: the database may still hold plain copies of what it
     /// encrypted (`enable` again removes them).
     pub enable_unfinished: bool,
+    /// A stored value no key opens (changed or copied by hand), as the error names it; the
+    /// rows are then not counted.
+    pub unreadable: Option<String>,
+}
+
+/// Whether `e` is the refusal of a value no key opens (it names the value's row).
+fn is_unreadable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refused>()
+        .is_some_and(|r| r.details.as_ref().is_some_and(|d| d["unreadable"] == true))
 }
 
 pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) -> Result<Status> {
@@ -1521,23 +1562,31 @@ pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) 
         (Some(_), Some(_)) => Some(unlock(b, &ws.id, &rows, cfg.as_ref()).await?),
         _ => None,
     };
-    let unmigrated = match (&keys, rows.is_empty()) {
-        (Some(k), _) => Some(
-            b.reseal_workspace(
-                &ws.id,
-                &Reseal {
+    // A value no key opens is reported, not an error: status is how one finds it.
+    let mut unreadable = None;
+    let unmigrated = match &keys {
+        Some(k) => {
+            let counted = async {
+                let secrets = stored_secrets(b, &ws.id).await?;
+                let plan = Reseal {
                     from: Some(k.clone()),
                     to: Some(k.clone()),
                     drop_unreadable: false,
                     dry_run: true,
-                    secrets: stored_secrets(b, &ws.id).await?,
-                },
-            )
-            .await?
-            .rows,
-        ),
-        (None, true) => None,
-        (None, false) => None,
+                    secrets,
+                };
+                b.reseal_workspace(&ws.id, &plan).await
+            };
+            match counted.await {
+                Ok(r) => Some(r.rows),
+                Err(e) if is_unreadable(&e) => {
+                    unreadable = Some(format!("{e:#}"));
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        None => None,
     };
     let meta: serde_json::Value = current
         .as_ref()
@@ -1559,6 +1608,7 @@ pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) 
         rekey_unfinished: current.is_some()
             && (rows.iter()).any(|r| r.retired_at.is_some() && !meta_flag(r, "lost_key")),
         enable_unfinished: current.as_ref().is_some_and(|r| meta_flag(r, COMPACT)),
+        unreadable,
     })
 }
 
@@ -1765,9 +1815,46 @@ pub async fn rekey(
         let pending = rows.iter().any(|r| meta_flag(r, COMPACT));
         let resuming = rows.iter().any(|r| r.retired_at.is_some())
             && unlock(b, ws, &rows, Some(&new)).await.is_ok();
+        // What no key opens stops the rekey, naming its row.
+        let unreadable = |resumed: bool| {
+            move |e: anyhow::Error| match is_unreadable(&e) {
+                true => {
+                    e.context(match resumed {
+                        false => "the rekey stopped at it before it changed anything: the \
+                             workspace still opens with the current key. Restore that value, or \
+                             run `oxid state encryption rekey -drop-unreadable` to drop each value \
+                             no key opens (its row is listed) and finish",
+                        true => "the rekey stopped at it. Its new key is already written, so \
+                             the workspace opens only with the new key now: restore that value, or run `oxid \
+                             state encryption rekey -drop-unreadable` with the new key to drop \
+                             each value no key opens (its row is listed) and finish",
+                    })
+                }
+                _ => e,
+            }
+        };
         if !resuming {
             let (old_cfg, new) = old_and_new().await?;
-            unlock(b, ws, &rows, Some(&old_cfg)).await?;
+            let old_keys = unlock(b, ws, &rows, Some(&old_cfg)).await?;
+            // Every value must open before the new key is written: a value that does not would
+            // stop the rekey after it, leaving a workspace only the new key opens.
+            if !drop_unreadable {
+                let secrets = stored_secrets_with(b, ws, Some(&old_keys))
+                    .await
+                    .map_err(unreadable(false))?;
+                b.reseal_workspace(
+                    ws,
+                    &Reseal {
+                        from: Some(old_keys.clone()),
+                        to: Some(old_keys),
+                        drop_unreadable: false,
+                        dry_run: true,
+                        secrets,
+                    },
+                )
+                .await
+                .map_err(unreadable(false))?;
+            }
             let mut retire = Vec::new();
             for row in &rows {
                 retire.push((row.clone(), unwrap_cached(b, &old_cfg.provider, row).await?));
@@ -1794,21 +1881,13 @@ pub async fn rekey(
             true => b.reseal_workspace(ws, &reseal(Vec::new(), true)).await?,
             false => ResealReport::default(),
         };
-        let unreadable = |e: anyhow::Error| match e.downcast_ref::<Refused>() {
-            Some(r) if r.details.as_ref().is_some_and(|d| d["unreadable"] == true) => e.context(
-                "the rekey stopped at it and keeps the old data key: restore that value, or run \
-                 `oxid state encryption rekey -drop-unreadable` to drop each value no key opens \
-                 (its row is listed) and finish",
-            ),
-            _ => e,
-        };
         let secrets = stored_secrets_with(b, ws, Some(&keys))
             .await
-            .map_err(unreadable)?;
+            .map_err(unreadable(true))?;
         let mut report = b
             .reseal_workspace(ws, &reseal(secrets, false))
             .await
-            .map_err(unreadable)?;
+            .map_err(unreadable(true))?;
         // shortcut: a row both passes rewrote counts twice.
         report.rows += first.rows;
         report.dropped.splice(0..0, first.dropped);

@@ -901,6 +901,7 @@ impl RegistryClient {
             cached: false,
             local: false,
             meta: target.meta.clone(),
+            cached_binary: None,
         })
     }
 

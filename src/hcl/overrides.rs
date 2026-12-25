@@ -23,7 +23,13 @@ pub(crate) struct File {
 /// none for JSON) into `files`, the module's primary files. What an override may add without a
 /// base (a default provider configuration, `terraform` settings) goes into a file of its own,
 /// attributed to `path`, at the end of `files`.
-pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body, lines: &[usize]) -> Result<()> {
+pub(crate) fn merge(
+    files: &mut Vec<File>,
+    path: &Path,
+    body: Body,
+    lines: &[usize],
+    dynamics: &[Vec<usize>],
+) -> Result<()> {
     let at_block = |i: usize| match lines.get(i) {
         Some(line) => format!("{}:{line}", path.display()),
         None => path.display().to_string(),
@@ -90,7 +96,11 @@ pub(crate) fn merge(files: &mut Vec<File>, path: &Path, body: Body, lines: &[usi
                          can only override {block} block defined in a primary configuration file."
                     )
                 })?;
-                if merge_resource(block_mut(files, (f, i)), o, kind, &at)? {
+                let dynamic_at = |k: usize| match dynamics.get(index).and_then(|d| d.get(k)) {
+                    Some(line) => format!("{}:{line}", path.display()),
+                    None => at.clone(),
+                };
+                if merge_resource(block_mut(files, (f, i)), o, kind, &at, &dynamic_at)? {
                     // The provisioners are the override's now, from another file: a location
                     // holds one file, so they get their block's (`At::provisioner`).
                     if let Some(lines) = files[f].lines.provisioners.get_mut(i) {
@@ -354,7 +364,15 @@ fn replace(base: &mut Body, items: Vec<Structure>) {
 
 /// Merge an override `resource`, `data` or `ephemeral` block (`kind`) into its base. Returns
 /// whether the override replaced the provisioners.
-fn merge_resource(base: &mut Block, o: Block, kind: &str, at: &str) -> Result<bool> {
+/// `dynamic_at(k)`: where the override's `k`th `dynamic` block is.
+fn merge_resource(
+    base: &mut Block,
+    o: Block,
+    kind: &str,
+    at: &str,
+    dynamic_at: &dyn Fn(usize) -> String,
+) -> Result<bool> {
+    let mut dynamics = 0;
     let mut items = Vec::new();
     let mut lifecycle = false;
     for s in o.body.into_inner() {
@@ -377,9 +395,15 @@ fn merge_resource(base: &mut Block, o: Block, kind: &str, at: &str) -> Result<bo
                         ["lifecycle", "provisioner", "connection"].contains(&l.as_str())
                     }) =>
             {
-                bail!("{at}: dynamic blocks cannot generate meta-argument blocks")
+                bail!(
+                    "{}: dynamic blocks cannot generate meta-argument blocks",
+                    dynamic_at(dynamics)
+                )
             }
-            s => items.push(s),
+            s => {
+                dynamics += usize::from(name(&s) == "dynamic");
+                items.push(s)
+            }
         }
     }
     let provisioners = items.iter().any(|s| name(s) == "provisioner");

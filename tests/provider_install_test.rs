@@ -751,6 +751,9 @@ fn test_shared_cache_runs_a_private_link_and_reports_open_caches() {
     );
     let pkg = format!("example.com/acme/null/1.1.0/{}", platform_dir());
     let shared = (cache.path().join(&pkg)).join("terraform-provider-null_v1.1.0");
+    // The provider is shown where it is kept, not as the private copy removed after the run.
+    assert!(!out.contains(".oxid-exec-"), "{out}");
+    assert!(out.contains(shared.to_str().unwrap()), "{out}");
     let meta = p.path().join(".oxid/providers-meta").join(&pkg);
     // The private copies of this binary, by inode (the processes that made them are gone).
     let copies = || -> Vec<u64> {

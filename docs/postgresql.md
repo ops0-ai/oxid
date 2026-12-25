@@ -13,7 +13,9 @@ Tables go in the `public` schema unless `OXID_DATABASE_SCHEMA` names another, so
 can share one database.
 
 oxid needs PostgreSQL 13 or newer from 0.11.2: its write functions use `gen_random_uuid()`,
-built into PostgreSQL from 13. oxid 0.11.1 and older ran on PostgreSQL 12 too.
+built into PostgreSQL from 13. oxid 0.11.1 and older ran on PostgreSQL 12 too. On an older
+server, 0.11.2 refuses when it connects, before it reads, creates or installs anything, so a
+database 0.11.1 uses on PostgreSQL 12 stays as it is and 0.11.1 keeps working on it.
 
 TLS is verified by default. For a server that is not local, oxid connects with
 `sslmode=verify-full` unless the URL (or a valid `PGSSLMODE`) sets `sslmode`: TLS is required and the

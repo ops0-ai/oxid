@@ -652,7 +652,7 @@ both!(
 );
 
 /// A `dynamic` block generating a meta-argument block in an override file is refused naming the
-/// override file and its block's line, not the file it merges into.
+/// override file and the `dynamic` block's line, not the file it merges into.
 #[test]
 fn dynamic_meta_argument_in_an_override_names_the_override() {
     let e = load_err(&[
@@ -663,7 +663,7 @@ fn dynamic_meta_argument_in_an_override_names_the_override() {
         ),
     ]);
     assert!(
-        e.contains("override.tf:3: dynamic blocks cannot generate meta-argument blocks"),
+        e.contains("override.tf:4: dynamic blocks cannot generate meta-argument blocks"),
         "{e}"
     );
     assert!(!e.contains("main.tf"), "{e}");

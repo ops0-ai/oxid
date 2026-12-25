@@ -19,6 +19,9 @@ pub(crate) struct Lines {
     pub blocks: Vec<usize>,
     /// The lines of the `provisioner` blocks directly inside each top-level block, in order.
     pub provisioners: Vec<Vec<usize>>,
+    /// The lines of the `dynamic` blocks directly inside each top-level block, in order (an
+    /// override's refused one is named at its own line).
+    pub dynamics: Vec<Vec<usize>>,
 }
 
 /// Parse HCL source into a body, with the lines its blocks start at.
@@ -39,6 +42,16 @@ pub(crate) fn hcl_body(content: &str, file_path: &Path) -> Result<(hcl::Body, Li
                 Some(b) => (b.body.iter())
                     .filter_map(|i| i.as_block())
                     .filter(|i| i.ident.as_str() == "provisioner")
+                    .map(|i| line(i))
+                    .collect(),
+                None => Vec::new(),
+            })
+            .collect(),
+        dynamics: (body.iter())
+            .map(|s| match s.as_block() {
+                Some(b) => (b.body.iter())
+                    .filter_map(|i| i.as_block())
+                    .filter(|i| i.ident.as_str() == "dynamic")
                     .map(|i| line(i))
                     .collect(),
                 None => Vec::new(),

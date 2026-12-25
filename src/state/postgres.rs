@@ -462,6 +462,14 @@ fn search_path_starts_with(search_path: &str, schema: &str) -> bool {
     }
 }
 
+/// The oldest PostgreSQL oxid runs on (`server_version_num`): 13.
+const MIN_SERVER_VERSION: i32 = 130000;
+
+/// `server_version_num` as people write it (`120022` is 12.22).
+fn server_version_text(num: i32) -> String {
+    format!("{}.{}", num / 10000, num % 10000)
+}
+
 /// Identifiers interpolated into SQL: letters, digits and `_`, not starting with a digit.
 fn is_identifier(name: &str) -> bool {
     !name.is_empty()
@@ -536,6 +544,21 @@ impl PostgresBackend {
                     if verified { TLS_HINT } else { "" }
                 )
             })?;
+
+        // Before anything is read, created, migrated or installed: the write functions call
+        // gen_random_uuid(), built in from PostgreSQL 13. Installed on 12 they would break every
+        // write, of older oxid binaries too (they never install theirs again).
+        let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&pool)
+            .await?;
+        if version < MIN_SERVER_VERSION {
+            anyhow::bail!(
+                "PostgreSQL {} is too old for this oxid: PostgreSQL 13 or later is required from \
+                 oxid 0.11.2 (0.11.1 still runs on 12). Upgrade the server, or keep using \
+                 0.11.1 until then. Nothing was changed.",
+                server_version_text(version)
+            );
+        }
 
         // Tables are named unqualified: on another schema (a pooler that drops the `options`
         // startup parameter) oxid would read and write that one's state.
@@ -1841,9 +1864,17 @@ impl StateBackend for PostgresBackend {
             })?;
         migration::ensure_known(&applied)?;
         let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
-        let old_functions = applied.contains(&13)
-            && functions_version(&mut *self.pool.acquire().await?, &self.schema).await?
-                < postgres_schema::PG_FUNCTIONS_VERSION;
+        let installed = match applied.contains(&13) {
+            true => functions_version(&mut *self.pool.acquire().await?, &self.schema).await?,
+            false => postgres_schema::PG_FUNCTIONS_VERSION,
+        };
+        let old_functions = installed < postgres_schema::PG_FUNCTIONS_VERSION;
+        let functions_due = || {
+            format!(
+                "its write functions updated (installed: version {installed}; this oxid's: {})",
+                postgres_schema::PG_FUNCTIONS_VERSION
+            )
+        };
         if dry_run || (pending.is_empty() && !old_functions) {
             // Query views another oxid made again (0.11.1's `setup-query-role` after this one
             // updated them): made again with this redaction, best effort (a login that may
@@ -1861,8 +1892,23 @@ impl StateBackend for PostgresBackend {
             }
             return Ok(pending);
         }
-        // After setup-roles only the owner role's members migrate, as that role.
-        let enforced = self.enforcement().await?;
+        // After setup-roles only the owner role's members migrate, as that role. A writer that
+        // may not even read that is told what is due, as below.
+        let enforced = match self.enforcement().await {
+            Err(e) if pending.is_empty() && is_refused(&e, "migration_required") => {
+                return Err(Refused::error(
+                    "migration_required",
+                    format!(
+                        "The state database in schema {} needs {}, which only an administrator \
+                         (the owner of oxid's tables) may install: ask one to run `oxid state \
+                         migrate` with this oxid. Nothing was changed.",
+                        self.schema,
+                        functions_due()
+                    ),
+                ))
+            }
+            e => e?,
+        };
         if let Some(e) = &enforced {
             let member: bool = sqlx::query_scalar("SELECT pg_has_role(session_user, $1, 'MEMBER')")
                 .bind(&e.owner_role)
@@ -1870,10 +1916,7 @@ impl StateBackend for PostgresBackend {
                 .await?;
             if !member {
                 let what = match pending.is_empty() {
-                    true => format!(
-                        "its write functions updated (to version {} of this oxid)",
-                        postgres_schema::PG_FUNCTIONS_VERSION
-                    ),
+                    true => functions_due(),
                     false => format!(
                         "schema migration(s) {}",
                         pending
@@ -1915,7 +1958,7 @@ impl StateBackend for PostgresBackend {
                          `oxid state migrate` with this oxid. Nothing was changed. ({e:#})",
                         self.schema,
                         match pending.is_empty() {
-                            true => "its write functions updated".to_string(),
+                            true => functions_due(),
                             false => format!("schema migration(s) {pending:?}"),
                         }
                     ),
@@ -4273,6 +4316,11 @@ fn is_permission_denied(e: &anyhow::Error) -> bool {
 async fn run_batch(conn: &mut sqlx::PgConnection, sql: &str) -> Result<()> {
     sqlx::Executor::execute(conn, sqlx::raw_sql(sql)).await?;
     Ok(())
+}
+
+/// Whether `e` is a refusal with `code`.
+fn is_refused(e: &anyhow::Error, code: &str) -> bool {
+    e.downcast_ref::<Refused>().is_some_and(|r| r.code == code)
 }
 
 /// How long a migration waits for another session's lock on a table before it gives up.
