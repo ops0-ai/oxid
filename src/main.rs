@@ -925,6 +925,10 @@ enum EncryptionCommands {
         /// `sensitive` (default) or `full`; must match OXID_STATE_ENCRYPTION_MODE
         #[arg(long)]
         mode: Option<String>,
+        /// Seal plain values found in an encrypted workspace (written outside oxid) as they
+        /// are, recorded in its key row; refused in agent mode
+        #[arg(long)]
+        accept_plain: bool,
         /// Skip the confirmation prompt
         #[arg(long)]
         auto_approve: bool,
@@ -8800,7 +8804,14 @@ async fn cmd_encryption(
                 eprintln!("  OXID_STATE_ENCRYPTION_KEY (0.10's pgcrypto key) is not needed while this workspace is encrypted: remove it from CI if it is still set.");
             }
         }
-        EncryptionCommands::Enable { mode, auto_approve } => {
+        EncryptionCommands::Enable {
+            mode,
+            accept_plain,
+            auto_approve,
+        } => {
+            if *accept_plain {
+                agent::mode::refuse_in_agent_mode("-accept-plain")?;
+            }
             let mode = mode
                 .as_deref()
                 .map(state::crypto::Mode::parse)
@@ -8816,7 +8827,14 @@ async fn cmd_encryption(
                 ),
                 "yes",
             )?;
-            let report = keys::enable(backend, &ws.id, mode).await?;
+            let report = keys::enable(backend, &ws.id, mode, *accept_plain).await?;
+            if *accept_plain {
+                eprintln!(
+                    "{} plain values written outside oxid were sealed as they are \
+                     (-accept-plain, recorded in the workspace's key row).",
+                    "note:".bold()
+                );
+            }
             let copy = Path::new(&cli.working_dir).join("oxid.db.pre-0.11");
             if copy.exists() {
                 eprintln!(

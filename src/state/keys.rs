@@ -727,7 +727,7 @@ async fn aws_encrypt(p: &Provider, ws: &str, kid: &str, dek: &[u8]) -> Result<Ve
         .encryption_context(KID_CONTEXT_KEY, kid)
         .send()
         .await
-        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+        .map_err(|e| aws_failure(p, &e))?;
     Ok(out
         .ciphertext_blob()
         .context("aws_kms: no ciphertext")?
@@ -750,7 +750,7 @@ async fn aws_decrypt(p: &Provider, ws: &str, kid: &str, wrapped: &[u8]) -> Resul
         .encryption_context(KID_CONTEXT_KEY, kid)
         .send()
         .await
-        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+        .map_err(|e| aws_failure(p, &e))?;
     Ok(out
         .plaintext()
         .context("aws_kms: no plaintext")?
@@ -772,7 +772,7 @@ pub(crate) async fn aws_generate_data_key(p: &Provider, spec: &str) -> Result<(V
         .key_spec(aws_sdk_kms::types::DataKeySpec::from(spec))
         .send()
         .await
-        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+        .map_err(|e| aws_failure(p, &e))?;
     let plain = out.plaintext().context("aws_kms: no plaintext")?;
     let blob = out.ciphertext_blob().context("aws_kms: no ciphertext")?;
     Ok((plain.as_ref().to_vec(), blob.as_ref().to_vec()))
@@ -791,7 +791,7 @@ pub(crate) async fn aws_decrypt_blob(p: &Provider, blob: &[u8]) -> Result<Vec<u8
         .ciphertext_blob(aws_sdk_kms::primitives::Blob::new(blob.to_vec()))
         .send()
         .await
-        .map_err(|e| kms_refused(p, aws_reason(&e)))?;
+        .map_err(|e| aws_failure(p, &e))?;
     Ok(out
         .plaintext()
         .context("aws_kms: no plaintext")?
@@ -830,6 +830,47 @@ pub(crate) async fn aws_decrypt_blob(_: &Provider, _: &[u8]) -> Result<Vec<u8>> 
 #[cfg(not(feature = "aws"))]
 async fn aws_key_arn(_: Provider) -> Result<String> {
     bail!("aws_kms needs oxid built with the `aws` feature")
+}
+
+/// A failed AWS KMS call: unanswered (a timeout, no connection) is said as that, not as a
+/// refusal of the key.
+#[cfg(feature = "aws")]
+fn aws_failure<E, R>(p: &Provider, e: &aws_sdk_kms::error::SdkError<E, R>) -> anyhow::Error
+where
+    E: std::error::Error + aws_sdk_kms::error::ProvideErrorMetadata + 'static,
+    R: std::fmt::Debug,
+{
+    use aws_sdk_kms::error::SdkError;
+    let endpoint = match p {
+        Provider::AwsKms {
+            region: Some(r), ..
+        } => format!("AWS KMS in {r}"),
+        _ => "AWS KMS".to_string(),
+    };
+    match e {
+        SdkError::TimeoutError(_) => kms_unreachable(p, &endpoint, "the call timed out".into()),
+        SdkError::DispatchFailure(d) if d.is_timeout() => {
+            kms_unreachable(p, &endpoint, "the call timed out".into())
+        }
+        SdkError::DispatchFailure(d) if d.is_io() => {
+            kms_unreachable(p, &endpoint, format!("it could not be reached ({e:?})"))
+        }
+        SdkError::ServiceError(s) => kms_refused(p, aws_reason(s.err())),
+        _ => kms_refused(p, format!("{e}")),
+    }
+}
+
+/// A key provider that did not answer: `endpoint` and why.
+fn kms_unreachable(provider: &Provider, endpoint: &str, why: String) -> anyhow::Error {
+    Refused::with_details(
+        "encryption_key_missing",
+        format!(
+            "{} did not answer for the data key: {endpoint}: {why}. Check the network path to \
+             it (proxy, firewall, VPC endpoint) and run the command again. Nothing was written.",
+            provider.describe()
+        ),
+        serde_json::json!({ "key_provider": provider.name(), "endpoint": endpoint, "reason": why }),
+    )
 }
 
 #[cfg(feature = "aws")]
@@ -894,7 +935,17 @@ pub(crate) async fn gcp_call(
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| kms_refused(&provider, format!("{e}")))?;
+        .map_err(|e| match e.is_timeout() || e.is_connect() {
+            true => kms_unreachable(
+                &provider,
+                &format!("Cloud KMS at {base}"),
+                match e.is_timeout() {
+                    true => "the call timed out".to_string(),
+                    false => format!("it could not be reached ({e})"),
+                },
+            ),
+            false => kms_refused(&provider, format!("{e}")),
+        })?;
     let status = resp.status();
     let json =
         crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_TOKEN)
@@ -1455,7 +1506,7 @@ pub async fn stored_secrets(b: &dyn StateBackend, ws: &str) -> Result<Vec<String
 
 /// The current key row's flag while an `enable` has not yet removed the plain copies the
 /// database file or tables may hold (cleared once it has compacted them).
-const COMPACT: &str = "compact_pending";
+const COMPACT: &str = crate::state::crypto::COMPACT_PENDING;
 
 /// Said by `status` and warned by every command while [`COMPACT`] is set.
 const ENABLE_UNFINISHED: &str = "an `oxid state encryption enable` stopped before it removed \
@@ -1477,23 +1528,35 @@ async fn compact_and_clear(b: &dyn StateBackend, ws: &str) -> Result<()> {
 
 /// Set or clear [`COMPACT`] on the workspace's current key row (under the key change's lock).
 async fn set_compact_pending(b: &dyn StateBackend, ws: &str, on: bool) -> Result<()> {
+    set_meta(b, ws, COMPACT, on.then_some(true.into())).await
+}
+
+/// Set (`Some`) or remove `key` in the current key row's metadata (under the key change's
+/// lock); unchanged rows are not written.
+async fn set_meta(
+    b: &dyn StateBackend,
+    ws: &str,
+    key: &str,
+    value: Option<serde_json::Value>,
+) -> Result<()> {
     let rows = b.encryption_keys(ws).await?;
     let Some(row) = rows.iter().find(|r| r.retired_at.is_none()) else {
         return Ok(());
     };
-    if meta_flag(row, COMPACT) == on {
-        return Ok(());
-    }
     let mut m: serde_json::Value = (row.provider_meta.as_deref())
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    match on {
-        true => m[COMPACT] = true.into(),
-        false => {
+    let before = m.clone();
+    match value {
+        Some(v) => m[key] = v,
+        None => {
             if let Some(o) = m.as_object_mut() {
-                o.remove(COMPACT);
+                o.remove(key);
             }
         }
+    }
+    if m == before {
+        return Ok(());
     }
     let mut row = row.clone();
     row.provider_meta = Some(m.to_string());
@@ -1548,6 +1611,12 @@ pub struct Status {
     pub unreadable: Option<String>,
 }
 
+/// Whether `e` is the refusal of a plain value where only sealed ones belong.
+fn is_plain_refusal(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refused>()
+        .is_some_and(|r| r.code == "encryption_value_invalid")
+}
+
 /// Whether `e` is the refusal of a value no key opens (it names the value's row).
 fn is_unreadable(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>()
@@ -1571,6 +1640,8 @@ pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) 
                 let plan = Reseal {
                     from: Some(k.clone()),
                     to: Some(k.clone()),
+                    // A value written outside oxid is reported, not counted as one to encrypt.
+                    refuse_plain: !k.enable_unfinished(),
                     drop_unreadable: false,
                     dry_run: true,
                     secrets,
@@ -1579,7 +1650,7 @@ pub async fn status(b: &dyn StateBackend, ws: &crate::state::models::Workspace) 
             };
             match counted.await {
                 Ok(r) => Some(r.rows),
-                Err(e) if is_unreadable(&e) => {
+                Err(e) if is_unreadable(&e) || is_plain_refusal(&e) => {
                     unreadable = Some(format!("{e:#}"));
                     None
                 }
@@ -1682,10 +1753,14 @@ fn need_config() -> Result<KeyConfig> {
 /// `oxid state encryption enable`: the workspace's data key (made now, or the one an earlier
 /// interrupted `enable` made) and every stored value sealed by it, in batches; then the plain
 /// copies the database file or tables still hold are removed. Returns the rows rewritten.
+/// `accept_plain`: seal plain values found in an encrypted workspace (written outside oxid) as
+/// they are, recorded in the key row; a person's decision (the command refuses it in agent
+/// mode). Without it they stop `enable` unless an earlier `enable` has not finished.
 pub async fn enable(
     b: &dyn StateBackend,
     ws: &str,
     mode_flag: Option<Mode>,
+    accept_plain: bool,
 ) -> Result<ResealReport> {
     let cfg = need_config()?;
     if let Some(m) = mode_flag.filter(|m| *m != cfg.mode) {
@@ -1700,12 +1775,38 @@ pub async fn enable(
     ENABLING.store(true, SeqCst);
     let report = with_lock(b, ws, async {
         let mut rows = b.encryption_keys(ws).await?;
+        // Plain values are this enable's to seal while the workspace was plain, or an earlier
+        // enable has not finished (one stopped before sealing anything holds none sealed).
+        let accepting = accept_plain
+            || rows
+                .iter()
+                .any(|r| r.retired_at.is_none() && meta_flag(r, COMPACT))
+            || !b.holds_sealed_values(ws).await?;
         if rows.is_empty() {
             new_key(b, ws, &cfg, &[]).await?;
             crate::executor::kill_at("encryption enable", "key-written");
         }
+        // A plain value written outside oxid stops it before anything changes (the unfinished
+        // flag below would make it look like this enable's to seal).
+        if !accepting {
+            let keys = unlock(b, ws, &rows, Some(&cfg)).await?;
+            let secrets = stored_secrets_with(b, ws, Some(&keys)).await?;
+            let check = Reseal {
+                from: Some(keys.clone()),
+                to: Some(keys),
+                refuse_plain: true,
+                drop_unreadable: false,
+                dry_run: true,
+                secrets,
+            };
+            b.reseal_workspace(ws, &check).await?;
+        }
         // Recorded before any value is rewritten, cleared once the plain copies are gone.
         set_compact_pending(b, ws, true).await?;
+        if accept_plain {
+            let at = chrono::Utc::now().to_rfc3339();
+            set_meta(b, ws, "plain_accepted_at", Some(at.into())).await?;
+        }
         rows = b.encryption_keys(ws).await?;
         let keys = unlock(b, ws, &rows, Some(&cfg)).await?;
         let secrets = stored_secrets_with(b, ws, Some(&keys)).await?;
@@ -1715,6 +1816,7 @@ pub async fn enable(
                 &Reseal {
                     from: Some(keys.clone()),
                     to: Some(keys),
+                    refuse_plain: !accepting,
                     drop_unreadable: false,
                     dry_run: false,
                     secrets,
@@ -1847,6 +1949,7 @@ pub async fn rekey(
                     &Reseal {
                         from: Some(old_keys.clone()),
                         to: Some(old_keys),
+                        refuse_plain: !pending,
                         drop_unreadable: false,
                         dry_run: true,
                         secrets,
@@ -1871,6 +1974,8 @@ pub async fn rekey(
         let reseal = |secrets, drop_unreadable| Reseal {
             from: Some(keys.clone()),
             to: Some(keys.clone()),
+            // A plain value was written outside oxid unless an enable has not finished.
+            refuse_plain: !pending,
             drop_unreadable,
             dry_run: false,
             secrets,
@@ -1931,6 +2036,7 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
                     &Reseal {
                         from: Some(keys),
                         to: None,
+                        refuse_plain: false,
                         drop_unreadable: false,
                         dry_run: false,
                         secrets: Vec::new(),
@@ -2036,6 +2142,7 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
                 &Reseal {
                     from: to.clone(),
                     to: to.clone(),
+                    refuse_plain: false,
                     drop_unreadable: true,
                     dry_run: false,
                     secrets: Vec::new(),

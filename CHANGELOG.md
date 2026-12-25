@@ -2,6 +2,8 @@
 
 ## Unreleased (0.11.2)
 
+- Mode full: a plain value in an encrypted workspace that no unfinished `enable` explains is refused as written outside oxid (changed by hand, or restored from a plain backup), and `enable` and `rekey` refuse to seal it, changing nothing; `enable -accept-plain` seals it as it is, recorded in the key row and refused in agent mode. Before, the refusal said to run `enable` again, which sealed the forged value so that `state show` presented it as trusted. Only an `enable` that has not finished is pointed at.
+- A KMS call that times out or cannot connect is reported as that, naming the endpoint, not as the key provider refusing the data key.
 - `oxid state encryption rekey` checks that every stored value opens before it writes its new key: a value no key opens (changed or copied by hand) now stops it with nothing changed, and the workspace still opens with the current key (before, the new key rows were already written, so the workspace then opened only with the new key while the message said the old one was kept). `status` names such a value instead of failing. A runner that has only one key of a rekey that did not finish is told so and how to finish it. `rekey -drop-unreadable` is in the encryption docs' command table.
 - `init` shows a provider of a shared plugin cache at its path in the cache, not at the private copy oxid runs (removed after the run). A KMS refusal no longer ends its reason with two periods.
 - Plan JSON lists ephemeral resource instances as OpenTofu does: in `resource_changes` (action `open`) and `planned_values`, never with a value, and in `configuration`; a reference to one names the instance (`ephemeral.random_password.p`), no longer also its type. (#86)

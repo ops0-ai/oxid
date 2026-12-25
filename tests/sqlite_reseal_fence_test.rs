@@ -35,6 +35,7 @@ async fn a_lost_lease_refuses_the_next_reseal_batch() {
     let plan = Reseal {
         from: None,
         to: None,
+        refuse_plain: false,
         drop_unreadable: false,
         dry_run: false,
         secrets: vec![],
