@@ -2461,7 +2461,7 @@ async fn cmd_init(
                 }
 
                 // Each provider that failed, with its error.
-                let mut failed: Vec<(String, String)> = Vec::new();
+                let mut failed: Vec<(String, String, Option<String>)> = Vec::new();
                 // Installed or re-verified concurrently; reported in a stable order.
                 let installs = futures::future::join_all(providers_to_download.values().map(
                     |(source, version_constraint)| {
@@ -2519,7 +2519,10 @@ async fn cmd_init(
                         }
                         Err(e) => {
                             println!("  {} {} — {:#}", "✗".red().bold(), source.bold(), e);
-                            failed.push((source.clone(), format!("{e:#}")));
+                            let human = refusal(&e)
+                                .filter(|r| r.code == "approval_required")
+                                .map(|r| r.to_string());
+                            failed.push((source.clone(), format!("{e:#}"), human));
                         }
                     }
                 }
@@ -2543,12 +2546,21 @@ async fn cmd_init(
                 warn_incomplete_lock(&pm, &local)?;
                 // A provider that failed verification must fail init, so CI notices.
                 if !failed.is_empty() {
-                    let names: Vec<&str> = failed.iter().map(|(s, _)| s.as_str()).collect();
+                    let names: Vec<&str> = failed.iter().map(|(s, ..)| s.as_str()).collect();
                     let failures: Vec<serde_json::Value> = (failed.iter())
-                        .map(
-                            |(source, error)| serde_json::json!({"source": source, "error": error}),
-                        )
+                        .map(|(source, error, _)| {
+                            serde_json::json!({"source": source, "error": error})
+                        })
                         .collect();
+                    // Agent mode refused one (a dev_overrides entry, an unlocked local
+                    // install, skipping signatures): that is the run's refusal, for a human.
+                    if let Some(human) = failed.iter().find_map(|(.., h)| h.clone()) {
+                        return Err(state::error::Refused::with_details(
+                            "approval_required",
+                            human,
+                            serde_json::json!({ "failed": failures }),
+                        ));
+                    }
                     // Each provider's error in `details` for `--json` (the code stays
                     // `internal`: an install failure has none of its own).
                     return Err(state::error::Refused::with_details(

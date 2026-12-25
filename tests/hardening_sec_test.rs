@@ -316,6 +316,9 @@ fn deep_local_chains_plan_or_error_without_aborting() {
         if !plans {
             assert_eq!(o.status.code(), Some(1), "{t}");
             assert!(t.contains("is not supported"), "{t}");
+            // The references it went through, shortened: not one line each (security QA).
+            assert!(t.lines().count() < 60, "{} lines:\n{t}", t.lines().count());
+            assert!(t.contains("more references and locals"), "{t}");
         }
     }
 }

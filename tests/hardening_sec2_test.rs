@@ -546,3 +546,118 @@ fn query_timeout_bare_number_is_seconds() {
     );
     assert!(text(&o).contains("ran longer than"), "{}", text(&o));
 }
+
+/// Security QA: every refusal of agent mode's policy table is `approval_required` with
+/// `next: ask_human` in `--json` (the provider ones were `internal`, the refusal only in
+/// `details`): a `dev_overrides` entry, OXID_INSECURE_SKIP_PROVIDER_SIGNATURE=1 (in `init` and
+/// `plan`), and a provider the lock file does not name from `-plugin-dir`.
+#[test]
+fn agent_mode_provider_refusals_are_approval_required_in_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("main.tf"),
+        "terraform {\n  required_providers {\n    null = { source = \"hashicorp/null\", version = \"3.2.4\" }\n  }\n}\nresource \"null_resource\" \"a\" {}\n",
+    )
+    .unwrap();
+    let (os, arch) = oxid::provider::registry::detect_platform();
+    let pkg = d.join(format!(
+        "pd/registry.terraform.io/hashicorp/null/3.2.4/{os}_{arch}"
+    ));
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("terraform-provider-null_v3.2.4_x5"), "#!/bin/sh\n").unwrap();
+    let rc = d.join("cli.tfrc");
+    std::fs::write(
+        &rc,
+        format!(
+            "provider_installation {{\n  dev_overrides {{\n    \"hashicorp/null\" = \"{}\"\n  }}\n  direct {{}}\n}}\n",
+            d.display()
+        ),
+    )
+    .unwrap();
+    let agent = ("OXID_AGENT_ID", "bot-1".to_string());
+    let skip = ("OXID_INSECURE_SKIP_PROVIDER_SIGNATURE", "1".to_string());
+    let dev = ("TF_CLI_CONFIG_FILE", rc.display().to_string());
+    let cases: [(&[&str], Env, &str); 5] = [
+        (
+            &["init", "--json"],
+            vec![agent.clone(), dev.clone()],
+            "dev_overrides entry",
+        ),
+        (
+            &["plan", "--json"],
+            vec![agent.clone(), dev],
+            "dev_overrides entry",
+        ),
+        (
+            &["init", "--json"],
+            vec![agent.clone(), skip.clone()],
+            "SIGNATURE=1 is for a human",
+        ),
+        (
+            &["plan", "--json"],
+            vec![agent.clone(), skip],
+            "SIGNATURE=1 is for a human",
+        ),
+        (
+            &["init", "-plugin-dir=pd", "--json"],
+            vec![agent],
+            "the lock file does not name",
+        ),
+    ];
+    for (args, env, says) in cases {
+        let o = oxid(d, args, &env);
+        assert!(!o.status.success(), "{args:?}");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{args:?}: {}", text(&o)));
+        assert_eq!(doc["error"]["code"], "approval_required", "{args:?}: {doc}");
+        assert_eq!(doc["error"]["next"], "ask_human", "{args:?}: {doc}");
+        let message = doc["error"]["message"].as_str().unwrap();
+        assert!(message.contains(says), "{args:?}: {message}");
+        assert!(
+            message.contains("is for a human to run"),
+            "{args:?}: {message}"
+        );
+    }
+}
+
+/// Security QA LOW (a): `file()` of a FIFO fails at once instead of waiting in open() for a
+/// writer.
+#[cfg(unix)]
+#[test]
+fn file_of_a_fifo_fails_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("f");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        dir.path().join("main.tf"),
+        "output \"x\" {\n  value = file(\"f\")\n}\n",
+    )
+    .unwrap();
+    assert!(oxid(dir.path(), &["init"], &[]).status.success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "plan"])
+        .env("OXID_AGENT_DETECT", "0")
+        .env_remove("OXID_AGENT_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("file() of a FIFO hung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let o = child.wait_with_output().unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).contains("not a regular file"), "{}", text(&o));
+}
