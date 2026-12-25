@@ -145,6 +145,7 @@
 - The run's first record is bounded on the client side, as its final record is; `docs/postgresql.md` says which settings a transaction pooler loses and to set them on the role. (part of #91)
 - The external key command and the YAML runner's `terraform_binary` are started as `local-exec` is: in their own process group (a Job Object on Windows), killed whole when their run is dropped or times out and, on Unix, when oxid is killed; the YAML runner's command gets no stdin. (part of #177)
 - `docs/state-and-safety.md` has a backup, restore and recovery runbook and a "Limits and sizing" section. (#96, #162)
+- SQLite lock renewals run on a connection of their own, so a long call on the shared one (a slow re-encryption batch, VACUUM, a busy wait) no longer delays the renewal until the lease lapses. (follow-up to #123)
 
 ## v0.11.1 (2026-12-24)
 
