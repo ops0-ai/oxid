@@ -31,7 +31,7 @@ petgraph = "0.6"
 rusqlite = { version = "0.41", features = ["bundled", "hooks", "functions"] }
 
 # State storage - PostgreSQL (feature-gated)
-sqlx = { version = "0.8.1", features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono", "uuid"], optional = true }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono", "uuid"], optional = true }
 
 # Concurrent data structures
 dashmap = "6"
