@@ -410,7 +410,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          # The action installs ops0-ai/oxid releases, also on a fork with no releases of its own.
+          tag=$(gh release view --repo ops0-ai/oxid --json tagName -q .tagName)
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/action-fixture"
           printf 'resource "terraform_data" "ci" {\n  input = "action"\n}\n' > "$RUNNER_TEMP/action-fixture/main.tf"
