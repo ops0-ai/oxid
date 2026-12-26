@@ -80,7 +80,7 @@ impl Container {
             bail!("backend \"azurerm\": `storage_account_name` and `container_name` must be set");
         };
         check_names(account, container)?;
-        azure::check_switches(settings)?;
+        check_settings(settings)?;
         let timeout = azure::timeout(settings)?;
         let cloud = azure::cloud(settings).await?;
         let scheme = match super::test_plain_http() {
@@ -307,9 +307,8 @@ fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
-// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8): a
+/// boolean setting that is not a boolean (never read as false). [`read`] checks it first.
 pub fn check_settings(settings: &Settings) -> Result<()> {
-    let _ = settings;
-    Ok(())
+    azure::check_switches(settings)
 }

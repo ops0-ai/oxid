@@ -30,16 +30,16 @@ fn config() -> String {
     CONFIG.replace("COUNT_ENV", count)
 }
 
-/// The killed key change's lease: the default 10 minutes on unix, which therefore proves the
-/// dead holder's lock is taken over at once; 2 s on Windows, which takes no lock over early
-/// (no reliable boot identifier), so the lease must end first.
-const KILLED_TTL: &str = if cfg!(windows) { "2" } else { "600" };
+/// The killed key change's lease: 10 s on unix, where a dead holder on this host is taken
+/// over once its locks missed a renewal (three tenths of the lease, #122); 2 s on Windows,
+/// which takes no lock over early (no reliable boot identifier), so the lease must end first.
+const KILLED_TTL: &str = if cfg!(windows) { "2" } else { "10" };
 
-/// After a simulated kill: on Windows, wait for the [`KILLED_TTL`] lease to end.
+/// After a simulated kill: on unix until the killed run missed a renewal (3 s), on Windows
+/// until the [`KILLED_TTL`] lease ends.
 fn killed_run_locks_expire() {
-    if cfg!(windows) {
-        std::thread::sleep(std::time::Duration::from_secs(3));
-    }
+    let wait = if cfg!(windows) { 3000 } else { 3500 };
+    std::thread::sleep(std::time::Duration::from_millis(wait));
 }
 
 const CONFIG: &str = r#"

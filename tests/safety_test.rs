@@ -292,8 +292,20 @@ resource "null_resource" "a" {{}}
     assert_ne!(rows[0]["attributes_json"]["id"], id, "replaced");
 }
 
-/// Start an apply that SIGKILLs itself right after the provider created `address`; returns
-/// the output.
+/// The lock lease of the kill tests (debug `OXID_TEST_LOCK_TTL_SECS`): a dead holder on this
+/// host is reaped once its locks missed a renewal, three tenths of it (#122).
+#[cfg(unix)]
+const LOCK_TTL: (&str, &str) = ("OXID_TEST_LOCK_TTL_SECS", "10");
+
+/// `oxid` with the kill tests' lease, [`LOCK_TTL`].
+#[cfg(unix)]
+fn oxid_ttl(dir: &Path, args: &[&str]) -> Output {
+    oxid_env(dir, args, &[LOCK_TTL])
+}
+
+/// Start an apply (lease [`LOCK_TTL`]) that SIGKILLs itself right after the provider created
+/// `address`; returns the output once its locks missed a renewal (3 s), so the next command
+/// may reap them.
 #[cfg(unix)]
 fn apply_killed_after(dir: &Path, address: &str) -> String {
     use std::os::unix::process::ExitStatusExt;
@@ -301,7 +313,7 @@ fn apply_killed_after(dir: &Path, address: &str) -> String {
     let child = oxid_cmd(
         dir,
         &["apply", "--auto-approve"],
-        &[("OXID_TEST_FAULT", &fault)],
+        &[("OXID_TEST_FAULT", &fault), LOCK_TTL],
     )
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -311,6 +323,7 @@ fn apply_killed_after(dir: &Path, address: &str) -> String {
     let o = child.wait_with_output().unwrap();
     kill_group(pid);
     assert_eq!(o.status.signal(), Some(libc::SIGKILL), "{}", text(&o));
+    std::thread::sleep(std::time::Duration::from_millis(3500));
     text(&o)
 }
 
@@ -324,28 +337,28 @@ fn kill_9_after_an_update_is_reported() {
         format!("{PROVIDERS}\nresource \"time_sleep\" \"s\" {{ destroy_duration = \"{d}\" }}\n")
     };
     let dir = project(&config("1s"));
-    ok(oxid(dir.path(), &["init"]));
-    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    ok(oxid_ttl(dir.path(), &["init"]));
+    ok(oxid_ttl(dir.path(), &["apply", "--auto-approve"]));
     std::fs::write(dir.path().join("main.tf"), config("2s")).unwrap();
-    let plan = ok(oxid(dir.path(), &["plan"]));
+    let plan = ok(oxid_ttl(dir.path(), &["plan"]));
     assert!(plan.contains("will be updated in-place"), "{plan}");
 
     apply_killed_after(dir.path(), "time_sleep.s");
     let pending = query(dir.path(), "SELECT action FROM pending_ops");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["action"], "update");
-    let plan = ok(oxid(dir.path(), &["plan"]));
+    let plan = ok(oxid_ttl(dir.path(), &["plan"]));
     assert!(
         plan.contains("time_sleep.s (update, run")
             && plan.contains("oxid state pending clear time_sleep.s"),
         "{plan}"
     );
     // Cleared as the report says, the update is applied again.
-    ok(oxid(
+    ok(oxid_ttl(
         dir.path(),
         &["state", "pending", "clear", "time_sleep.s"],
     ));
-    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    ok(oxid_ttl(dir.path(), &["apply", "--auto-approve"]));
     assert_eq!(count(dir.path(), "pending_ops"), 0);
 }
 
@@ -362,7 +375,7 @@ resource "null_resource" "a" {{}}
 resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
 "#
     ));
-    ok(oxid(dir.path(), &["init"]));
+    ok(oxid_ttl(dir.path(), &["init"]));
 
     // The killed run leaves its locks; `state unlock --run` releases all of them.
     apply_killed_after(dir.path(), "null_resource.a");
@@ -372,7 +385,7 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
         &["state", "list"][..],
         &["query", "SELECT COUNT(*) AS n FROM resources"],
     ] {
-        let out = ok(oxid(dir.path(), args));
+        let out = ok(oxid_ttl(dir.path(), args));
         assert!(
             out.contains("is still marked running, but its process")
                 && out.contains("may exist in reality but is not in state"),
@@ -388,7 +401,7 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
         .as_str()
         .unwrap()
         .to_string();
-    let out = ok(oxid(dir.path(), &["state", "unlock", "--run", &run]));
+    let out = ok(oxid_ttl(dir.path(), &["state", "unlock", "--run", &run]));
     assert!(out.contains("Released 2 lock"), "{out}");
     assert_eq!(count(dir.path(), "resource_locks"), 0);
     let runs = query(dir.path(), "SELECT status, completed_at FROM runs");
@@ -397,7 +410,7 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
     assert!(runs[0]["completed_at"].is_null(), "{runs:?}");
 
     // The create is journaled: reported, and blocked until cleared.
-    let plan = ok(oxid(dir.path(), &["plan"]));
+    let plan = ok(oxid_ttl(dir.path(), &["plan"]));
     assert!(
         plan.contains("may exist in reality but is not in state")
             && plan.contains("null_resource.a")
@@ -405,10 +418,10 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
             && plan.contains("oxid state pending clear null_resource.a"),
         "{plan}"
     );
-    let out = fails(oxid(dir.path(), &["apply", "--auto-approve"]));
+    let out = fails(oxid_ttl(dir.path(), &["apply", "--auto-approve"]));
     assert!(out.contains("null_resource.a"), "{out}");
     assert!(state_addresses(dir.path()).is_empty());
-    ok(oxid(
+    ok(oxid_ttl(
         dir.path(),
         &["state", "pending", "clear", "null_resource.a"],
     ));
@@ -417,7 +430,7 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
     // Killed again (after b): the next run reclaims the dead process's locks by itself.
     apply_killed_after(dir.path(), "null_resource.b");
     assert!(count(dir.path(), "resource_locks") > 0);
-    let plan = ok(oxid(dir.path(), &["plan"]));
+    let plan = ok(oxid_ttl(dir.path(), &["plan"]));
     assert!(plan.contains("crashed"), "{plan}");
     assert_eq!(count(dir.path(), "resource_locks"), 0);
     let runs = query(
@@ -426,11 +439,11 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
     );
     assert!(runs.is_empty(), "the dead run is closed out");
     assert!(plan.contains("null_resource.b"), "{plan}");
-    ok(oxid(
+    ok(oxid_ttl(
         dir.path(),
         &["state", "pending", "clear", "null_resource.b"],
     ));
-    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+    ok(oxid_ttl(dir.path(), &["apply", "--auto-approve"]));
     assert_eq!(
         state_addresses(dir.path()),
         ["null_resource.a", "null_resource.b"]

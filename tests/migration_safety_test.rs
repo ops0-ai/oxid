@@ -280,3 +280,18 @@ fn tofu_push_refuses_an_export_older_than_a_tofu_apply() {
 fn text(o: &std::process::Output) -> String {
     project::text(o)
 }
+
+/// 0.11.3 is a patch release: no schema migration number and no new PostgreSQL write
+/// functions, so 0.11.2 and 0.11.3 runners keep sharing one database (design 0009, 14).
+#[test]
+fn test_schema_numbers_stay_those_of_0_11_2() {
+    use oxid::state::migration::{LATEST_VERSION, SQLITE_MIGRATIONS};
+    assert_eq!(LATEST_VERSION, 13);
+    assert_eq!(SQLITE_MIGRATIONS.last().map(|m| m.0), Some(13));
+    #[cfg(feature = "postgres")]
+    {
+        use oxid::state::postgres_schema::{PG_FUNCTIONS_VERSION, PG_MIGRATIONS};
+        assert_eq!(PG_MIGRATIONS.last().map(|m| m.0), Some(13));
+        assert_eq!(PG_FUNCTIONS_VERSION, 3);
+    }
+}

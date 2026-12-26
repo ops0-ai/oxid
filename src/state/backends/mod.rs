@@ -27,32 +27,103 @@ pub struct Read {
 }
 
 /// Read the state of `workspace` from the `backend_type` backend that `settings` configure
-/// (with its environment variables, [`effective`]).
+/// (with its environment variables, [`effective`]), within [`reader_timeout`].
 pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> Result<Read> {
     let settings = &effective(backend_type, settings.clone());
-    let read = match backend_type {
-        "s3" => s3::read(settings, workspace).await,
-        "gcs" => gcs::read(settings, workspace).await,
-        "azurerm" => azurerm::read(settings, workspace).await,
-        "http" => http::read(settings, workspace).await,
-        "remote" | "cloud" => remote::read(backend_type, settings, workspace).await,
-        "pg" => pg::read(settings, workspace).await,
-        "local" => local::read(settings, workspace).await,
-        other => Err(not_supported(other)),
-    };
+    let read = deadline(backend_type, settings, async {
+        match backend_type {
+            "s3" => s3::read(settings, workspace).await,
+            "gcs" => gcs::read(settings, workspace).await,
+            "azurerm" => azurerm::read(settings, workspace).await,
+            "http" => http::read(settings, workspace).await,
+            "remote" | "cloud" => remote::read(backend_type, settings, workspace).await,
+            "pg" => pg::read(settings, workspace).await,
+            "local" => local::read(settings, workspace).await,
+            other => Err(not_supported(other)),
+        }
+    })
+    .await;
     read.map_err(|e| name_workspace(e, workspace))
 }
 
 /// The Terraform workspaces other than `default` that hold state in the `backend_type`
-/// backend (s3, gcs, azurerm and pg; none for the others).
+/// backend (s3, gcs, azurerm and pg; none for the others), within [`reader_timeout`].
 pub async fn workspaces(backend_type: &str, settings: &Settings) -> Result<Vec<String>> {
     let settings = &effective(backend_type, settings.clone());
+    deadline(backend_type, settings, async {
+        match backend_type {
+            "s3" => s3::workspaces(settings).await,
+            "gcs" => gcs::workspaces(settings).await,
+            "azurerm" => azurerm::workspaces(settings).await,
+            "pg" => pg::workspaces(settings).await,
+            _ => Ok(Vec::new()),
+        }
+    })
+    .await
+}
+
+/// How long one reader call may take, its retries (the S3 SDK's, a pg connect) included: 60 s,
+/// as the http readers' client timeout; in debug builds `OXID_TEST_READER_TIMEOUT_SECS`.
+pub fn reader_timeout() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("OXID_TEST_READER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return std::time::Duration::from_secs(secs);
+    }
+    std::time::Duration::from_secs(60)
+}
+
+/// `call` within [`reader_timeout`], else an error naming the backend and its endpoint.
+async fn deadline<T>(
+    backend_type: &str,
+    settings: &Settings,
+    call: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let limit = reader_timeout();
+    match tokio::time::timeout(limit, call).await {
+        Ok(done) => done,
+        Err(_) => bail!(
+            "backend \"{backend_type}\": no answer from {} within {}s",
+            endpoint(backend_type, settings),
+            limit.as_secs()
+        ),
+    }
+}
+
+/// Where a reader of `backend_type` connects, for messages: never a user name, password or
+/// URL query (they may hold credentials).
+fn endpoint(backend_type: &str, settings: &Settings) -> String {
+    let url = |s: &str| match reqwest::Url::parse(s) {
+        Ok(mut u) => {
+            let _ = u.set_password(None);
+            let _ = u.set_username("");
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "an endpoint that is not a URL".to_string(),
+    };
+    let custom = |names: &[&str]| names.iter().find_map(|n| text(settings, n)).map(url);
     match backend_type {
-        "s3" => s3::workspaces(settings).await,
-        "gcs" => gcs::workspaces(settings).await,
-        "azurerm" => azurerm::workspaces(settings).await,
-        "pg" => pg::workspaces(settings).await,
-        _ => Ok(Vec::new()),
+        "s3" => (settings.get("endpoints").and_then(|e| e.get("s3")))
+            .and_then(|v| v.as_str())
+            .map(url)
+            .or_else(|| custom(&["endpoint"]))
+            .unwrap_or_else(|| format!("s3://{}", text(settings, "bucket").unwrap_or(""))),
+        "gcs" => custom(&["storage_custom_endpoint"])
+            .unwrap_or_else(|| "https://storage.googleapis.com/".to_string()),
+        "azurerm" => format!(
+            "storage account {}",
+            text(settings, "storage_account_name").unwrap_or("")
+        ),
+        "http" => custom(&["address"]).unwrap_or_default(),
+        "remote" | "cloud" => text(settings, "hostname")
+            .unwrap_or("app.terraform.io")
+            .to_string(),
+        "pg" => pg::server(settings),
+        _ => "the backend".to_string(),
     }
 }
 

@@ -139,8 +139,9 @@ pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
     }
 }
 
-/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
-// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8): none,
+/// since it reads with every setting of OpenTofu's gcs backend (`kms_encryption_key` only says
+/// how tofu writes); a key that is not a gcs setting is the caller's to refuse.
 pub fn check_settings(settings: &Settings) -> Result<()> {
     let _ = settings;
     Ok(())

@@ -41,10 +41,12 @@ pub(crate) fn lock_expiry(
 }
 
 /// How long a run lock survives a crashed oxid on another host before another run may
-/// reclaim it (on the same host a dead holder is reclaimed at once, see
-/// [`holder_is_dead_here`]). A live run renews its locks every quarter of this, so it loses
-/// them only after failing to reach the state for 7.5 minutes (or a machine sleep), and then
-/// stops by itself (`StateError::LocksLost`).
+/// reclaim it. On the same host a dead holder is reclaimed once it missed a renewal: none of
+/// its locks renewed within three tenths of this (180 s), or, holding none, its running run
+/// older than this (see [`holder_reapable`]); a cloned machine's live run, which shares the
+/// host id, renews and so is never taken over. A live run renews its locks every quarter of
+/// this, so it loses them only after failing to reach the state for 7.5 minutes (or a machine
+/// sleep), and then stops by itself (`StateError::LocksLost`).
 pub const RUN_LOCK_TTL_SECS: u64 = 10 * 60;
 
 /// [`RUN_LOCK_TTL_SECS`], or in debug builds `OXID_TEST_LOCK_TTL_SECS` (the regression tests'
@@ -166,8 +168,9 @@ fn host_id() -> &'static str {
 }
 
 /// Whether `holder` (see [`process_holder`]) is a process of this host and boot that no
-/// longer exists, so its locks can be taken over at once. Holders on other hosts, written by
-/// older oxid versions, or alive are never dead.
+/// longer exists. Its locks are taken over once it also missed a renewal
+/// ([`holder_reapable`]). Holders on other hosts, written by older oxid versions, or alive
+/// are never dead.
 pub fn holder_is_dead_here(holder: &str) -> bool {
     let field = |key: &str| {
         holder
