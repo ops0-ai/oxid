@@ -439,9 +439,10 @@ jobs:
           [ -f "$RUNNER_TEMP/action-fixture/$PLAN_FILE" ] || { echo "::error::no saved plan at $PLAN_FILE"; exit 1; }
           rm -f "$RUNNER_TEMP/action-fixture/$PLAN_FILE"
 
-  # Released binaries against this build (#46): databases written by 0.10.0, 0.11.0 and 0.11.1
-  # open, migrate and plan no changes with this build; each release refuses a database this
-  # build wrote when its schema is newer, or plans no changes on it when the schema is the same.
+  # Released binaries against this build (#46): databases written by 0.10.0, 0.11.0, 0.11.1 and
+  # 0.11.2 open, migrate and plan no changes with this build; each release refuses a database
+  # this build wrote when its schema is newer, or plans no changes on it when the schema is the
+  # same.
   # Each download is checked against its published .sha256.
   upgrade:
     name: Upgrade from released versions
@@ -489,7 +490,7 @@ jobs:
       - name: Download the released binaries
         run: |
           set -euo pipefail
-          for v in 0.10.0 0.11.0 0.11.1; do
+          for v in 0.10.0 0.11.0 0.11.1 0.11.2; do
             d="$RUNNER_TEMP/oxid-$v"
             mkdir -p "$d"
             url="https://github.com/ops0-ai/oxid/releases/download/v$v/oxid-linux-amd64.tar.gz"
@@ -511,7 +512,7 @@ jobs:
         run: |
           set -euo pipefail
           run() { "$@" -- --nocapture --include-ignored 2>&1 | tee -a "$RUNNER_TEMP/upgrade.log"; }
-          for v in 0.10.0 0.11.0 0.11.1; do
+          for v in 0.10.0 0.11.0 0.11.1 0.11.2; do
             echo "::group::previous release $v"
             OXID_PREV_BIN="$RUNNER_TEMP/oxid-$v/oxid" run cargo test --locked --all-features \
               --test safe_concurrency_test downgrade_to_the_previous_release

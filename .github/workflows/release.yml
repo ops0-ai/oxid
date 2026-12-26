@@ -13,12 +13,14 @@ env:
   CARGO_TERM_COLOR: always
 
 # The order (design 0007, section 9.2):
-#   gate -> build, build-gnu, build-windows -> smoke -> release (a draft) -> attest,
-#   attest-windows -> verify (checks every asset, then publishes) -> homebrew
+#   gate -> build, build-gnu, build-windows -> smoke, reproduce-musl -> release (a draft) ->
+#   attest, attest-windows -> verify (checks every asset, then publishes) -> homebrew
 # Nothing is public until `verify` passes: a failed signing or check leaves a draft and the tap
-# unchanged. Every action is pinned to a full commit SHA; the compiler comes from
-# rust-toolchain.toml, protoc is a pinned zip with its SHA-256, and no cargo cache is restored
-# into a release build.
+# unchanged. Environments (design 0009, section 9.6): `release` (required reviewers, `v*` tags)
+# holds the one approval, on the `release` job; `release-publish` (`v*` tags, no reviewers) holds
+# HOMEBREW_TAP_TOKEN and runs attest, attest-windows, verify and homebrew. Every action is pinned
+# to a full commit SHA; the compiler comes from rust-toolchain.toml, protoc is a pinned zip with
+# its SHA-256, and no cargo cache is restored into a release build.
 jobs:
   gate:
     name: Check the tag and CI
@@ -35,6 +37,11 @@ jobs:
 
       - name: The tag matches Cargo.toml and the versions users copy
         run: scripts/check-release-versions.sh "$GITHUB_REF_NAME"
+
+      - name: The tag is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main"; exit 1; }
 
       - name: Wait for a green CI run of this commit
         env:
@@ -94,12 +101,14 @@ jobs:
         run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b
 
       - name: Keep build paths out of the binary
-        # Paths of the checkout and of CARGO_HOME are mapped to /oxid and /cargo, so the binary
-        # carries no runner path (cross mounts both at their host paths and passes RUSTFLAGS
-        # into its container). For cargo, the target's own variable, which adds to the rustflags
-        # in .cargo/config.toml instead of replacing them.
+        # Paths of the checkout and of CARGO_HOME are mapped to /oxid and /cargo, and the
+        # toolchain's library sources back to /rustc/<commit>, the path std was built with, so the
+        # binary carries no runner path (cross mounts all three at their host paths and passes
+        # RUSTFLAGS into its container). For cargo, the target's own variable, which adds to the
+        # rustflags in .cargo/config.toml instead of replacing them.
         run: |
           flags="--remap-path-prefix=${GITHUB_WORKSPACE}=/oxid --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+          flags="$flags --remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
           if [ "${{ matrix.use_cross }}" = true ]; then
             echo "RUSTFLAGS=${flags}" >> "$GITHUB_ENV"
           else
@@ -120,11 +129,10 @@ jobs:
         run: |
           n=$(grep -acE '/(home|Users)/runner/' target/${{ matrix.target }}/release/oxid || true)
           echo "lines with runner paths: $n"
-          # Reproducible builds are not finished (some paths stay inside cross containers and the
-          # Windows toolchain): report them, do not block the release.
           if [ "$n" != 0 ]; then
             grep -aoE '(/(home|Users)/runner/)[^[:cntrl:]"]{0,100}' target/${{ matrix.target }}/release/oxid | sort -u | head -40 || true
-            echo "::warning::$n line(s) of the binary still name a runner path"
+            echo "::error::$n line(s) of the binary still name a runner path"
+            exit 1
           fi
 
       - name: Package binary
@@ -183,7 +191,8 @@ jobs:
       - name: Keep build paths out of the binary
         run: |
           var=$(printf '%s' "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
-          echo "CARGO_TARGET_${var}_RUSTFLAGS=--remap-path-prefix=${GITHUB_WORKSPACE}=/oxid --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" >> "$GITHUB_ENV"
+          src="--remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
+          echo "CARGO_TARGET_${var}_RUSTFLAGS=--remap-path-prefix=${GITHUB_WORKSPACE}=/oxid --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo $src" >> "$GITHUB_ENV"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
@@ -200,11 +209,10 @@ jobs:
         run: |
           n=$(grep -acE '/(home|Users)/runner/|/github/home/|/__w/' target/${{ matrix.target }}/release/oxid || true)
           echo "lines with runner paths: $n"
-          # Reproducible builds are not finished (some paths stay inside cross containers and the
-          # Windows toolchain): report them, do not block the release.
           if [ "$n" != 0 ]; then
             grep -aoE '(/(home|Users)/runner/|/github/home/|/__w/)[^[:cntrl:]"]{0,100}' target/${{ matrix.target }}/release/oxid | sort -u | head -40 || true
-            echo "::warning::$n line(s) of the binary still name a runner path"
+            echo "::error::$n line(s) of the binary still name a runner path"
+            exit 1
           fi
 
       - name: Package binary
@@ -243,6 +251,12 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'protoc')
           "PROTOC=$(Join-Path $env:RUNNER_TEMP 'protoc\bin\protoc.exe')" >> $env:GITHUB_ENV
 
+      - name: A CARGO_HOME naming no user
+        # aws-lc's C file names land in the binary under CARGO_HOME (remap-path-prefix reaches
+        # only rustc), so the registry lives at a path that is the same on every runner.
+        shell: pwsh
+        run: '"CARGO_HOME=C:\cargo" >> $env:GITHUB_ENV'
+
       - name: Install Rust (rust-toolchain.toml)
         shell: pwsh
         run: |
@@ -256,8 +270,9 @@ jobs:
         # .cargo/config.toml (RUSTFLAGS would replace them).
         shell: pwsh
         run: |
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=$env:GITHUB_WORKSPACE=/oxid --remap-path-prefix=$cargoHome=/cargo" >> $env:GITHUB_ENV
+          $sysroot = rustc --print sysroot
+          $commit = (rustc -vV | Select-String '^commit-hash: (.+)$').Matches[0].Groups[1].Value
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=--remap-path-prefix=$env:GITHUB_WORKSPACE=/oxid --remap-path-prefix=$env:CARGO_HOME=/cargo --remap-path-prefix=$sysroot\lib\rustlib\src\rust=/rustc/$commit" >> $env:GITHUB_ENV
           "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> $env:GITHUB_ENV
 
       - name: Build
@@ -268,11 +283,10 @@ jobs:
         run: |
           n=$(grep -acE 'runneradmin|[A-Za-z]:\\a\\oxid' target/x86_64-pc-windows-msvc/release/oxid.exe || true)
           echo "lines with runner paths: $n"
-          # Reproducible builds are not finished (some paths stay inside cross containers and the
-          # Windows toolchain): report them, do not block the release.
           if [ "$n" != 0 ]; then
             grep -aoE '(runneradmin|[A-Za-z]:\\a\\oxid)[^[:cntrl:]"]{0,100}' target/x86_64-pc-windows-msvc/release/oxid.exe | sort -u | head -40 || true
-            echo "::warning::$n line(s) of the binary still name a runner path"
+            echo "::error::$n line(s) of the binary still name a runner path"
+            exit 1
           fi
 
       - name: Package binary
@@ -293,6 +307,75 @@ jobs:
           path: |
             oxid-windows-amd64.zip
             oxid-windows-amd64.zip.sha256
+
+  # x86_64-unknown-linux-musl built again on a fresh runner from the same tag, in another
+  # checkout directory with another CARGO_HOME, and packaged the same way (#142): the release
+  # stops when the tarball differs from `build`'s, so a path that escapes the remaps, or a change
+  # in the cross image or the runner that breaks reproducibility, is seen, not shipped. Keep the
+  # steps equal to `build`'s for this target.
+  reproduce-musl:
+    name: Reproduce x86_64-unknown-linux-musl
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      ARTIFACT: oxid-linux-musl-amd64
+    defaults:
+      run:
+        working-directory: again
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: again
+
+      - name: Another CARGO_HOME
+        run: |
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustc -V
+
+      - name: Install cross
+        run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b
+
+      - name: Keep build paths out of the binary
+        run: |
+          flags="--remap-path-prefix=${PWD}=/oxid --remap-path-prefix=${CARGO_HOME}=/cargo"
+          flags="$flags --remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
+          echo "RUSTFLAGS=${flags}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build (cross - musl)
+        run: cross build --locked --release --target "$TARGET"
+
+      - name: Package binary
+        run: |
+          tar --format=gnu --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            --mode='u=rwx,go=rx' -C "target/$TARGET/release" -cf - oxid | gzip -9n > "$ARTIFACT.tar.gz"
+
+      - name: Download build's tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: again/built
+
+      - name: The two tarballs are identical
+        run: |
+          want=$(sha256sum "built/$ARTIFACT.tar.gz" | awk '{print $1}')
+          got=$(sha256sum "$ARTIFACT.tar.gz" | awk '{print $1}')
+          echo "build: $want"
+          echo "again: $got"
+          if [ "$want" != "$got" ]; then
+            tar xzf "built/$ARTIFACT.tar.gz" -C built oxid
+            cmp -l built/oxid "target/$TARGET/release/oxid" | wc -l | sed 's/^/differing bytes: /' || true
+            echo "::error::$ARTIFACT.tar.gz is not reproducible: $got here, $want from build"
+            exit 1
+          fi
 
   # Each archive, unpacked on a machine of its kind, starts, reports the tag's version and runs
   # init, apply, a no-change plan and state export (scripts/release-smoke.sh). The musl builds
@@ -352,11 +435,13 @@ jobs:
           alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
           sh scripts/release-smoke.sh dist/bin/oxid "$GITHUB_REF_NAME"
 
-  # A draft: not public, not `latest`, until `verify` has checked every asset.
+  # A draft: not public, not `latest`, until `verify` has checked every asset. Its environment
+  # holds the release's one approval.
   release:
     name: Create the draft release
-    needs: smoke
+    needs: [smoke, reproduce-musl]
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 15
     permissions:
       contents: write
@@ -466,6 +551,7 @@ jobs:
   attest:
     name: Sign and attest ${{ matrix.artifact }}
     needs: release
+    environment: release-publish
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -533,6 +619,7 @@ jobs:
   attest-windows:
     name: Sign and attest oxid-windows-amd64
     needs: release
+    environment: release-publish
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -593,6 +680,7 @@ jobs:
   verify:
     name: Verify and publish
     needs: [release, attest, attest-windows]
+    environment: release-publish
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -603,6 +691,20 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
     steps:
+      - name: A stable release has a working Homebrew tap token
+        # Checked before anything is published, so a stable release is never public without its
+        # tap update: the token is set and can read the tap.
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          case "$TAG" in *-*) echo "prerelease: no tap update"; exit 0 ;; esac
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN is not set; not publishing ${TAG}"
+            exit 1
+          fi
+          git ls-remote "https://x-access-token:${TAP_TOKEN}@github.com/ops0-ai/homebrew-tap.git" HEAD >/dev/null ||
+            { echo "::error::HOMEBREW_TAP_TOKEN cannot read ops0-ai/homebrew-tap; not publishing ${TAG}"; exit 1; }
+
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Download every asset of the draft
@@ -659,6 +761,7 @@ jobs:
     needs: verify
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    environment: release-publish
     timeout-minutes: 10
     steps:
       - name: Download all artifacts
@@ -672,8 +775,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if [ -z "$TAP_TOKEN" ]; then
-            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap update"
-            exit 0
+            echo "::error::HOMEBREW_TAP_TOKEN is not set"
+            exit 1
           fi
           sha() { awk '{print $1}' "$(find artifacts -name "oxid-$1.tar.gz.sha256")"; }
           VERSION="${TAG#v}"
