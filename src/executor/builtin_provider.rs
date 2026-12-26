@@ -367,7 +367,8 @@ fn warn_if_frozen(
 }
 
 /// ReadDataSource of `terraform_remote_state`, as OpenTofu's `dataSourceRemoteStateRead`: the
-/// root outputs of the state the `local` or `s3` backend `config` holds for `workspace`, over
+/// root outputs of the state the backend `config` holds for `workspace` (or of the oxid
+/// workspace that holds that state since its import), over
 /// `defaults`, with their types. No mark paths: as OpenTofu, a sensitive output of the remote
 /// state is read unmarked (a non-sensitive output may show it); its strings are run secrets,
 /// so state encryption seals whatever stores them.
@@ -398,27 +399,44 @@ pub async fn read(
     let mut outputs = object_entries(attr(Some(config), "defaults")).map_err(|_| {
         anyhow::anyhow!("Invalid default values: Defaults must be given in an object value.")
     })?;
-    let state = fetch_state(backend, &settings, workspace).await?;
-    let Some(state) = state else {
-        bail!(
-            "Unable to find remote state: No stored state was found for the given workspace in the given backend."
-        );
-    };
-    warn_if_frozen(backend, &settings, workspace, &state, address);
-    let root = CONFIG_ROOT
+    // An oxid workspace written since its import holds this state's outputs (design 0009,
+    // section 7): matched by the settings' hash before any read, or a local file's lineage.
+    let reader = OUTPUT_READER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let state = match (root, address) {
-        (Some(root), Some(address)) => {
-            crate::state::remote::prepare_remote_tfstate(state, &root, address)?
-        }
-        _ => crate::state::remote::prepare_tfstate(state, None)?,
+    let hash = (backend != "local").then(|| {
+        let json: crate::state::backends::Settings = (settings.iter())
+            .filter_map(|(k, v)| Some((k.clone(), crate::executor::eval::to_json(v).ok()?)))
+            .collect();
+        crate::state::source::settings_hash(backend, &json, workspace)
+    });
+    let owner = match (&reader, &hash) {
+        (Some(_), Some(hash)) => written_owner(Some(hash), None)?,
+        _ => None,
     };
-    let state: Value =
-        serde_json::from_str(&state).context("the remote state is not valid JSON")?;
-    let stored = state.get("outputs").and_then(Value::as_object);
-    for (name, output) in stored.into_iter().flatten() {
+    let stored = match (owner, &reader) {
+        (Some(name), Some(reader)) => oxid_outputs(reader, &name, address).await?,
+        _ => {
+            let Some(state) = fetch_state(backend, &settings, workspace).await? else {
+                bail!(
+                    "Unable to find remote state: No stored state was found for the given workspace in the given backend."
+                );
+            };
+            let owner = match (&reader, &hash) {
+                (Some(_), None) => written_owner(
+                    None,
+                    crate::state::source::lineage_serial(&state).0.as_deref(),
+                )?,
+                _ => None,
+            };
+            match (owner, &reader) {
+                (Some(name), Some(reader)) => oxid_outputs(reader, &name, address).await?,
+                _ => tfstate_outputs(backend, &settings, workspace, state, address)?,
+            }
+        }
+    };
+    for (name, output) in &stored {
         let value = attr(Some(output), "value");
         let ty = match output.get("type") {
             Some(t) => crate::cty::Type::from_json(t),
@@ -440,6 +458,105 @@ pub async fn read(
     let mut out = config.clone();
     out["outputs"] = outputs;
     Ok((out, Vec::new()))
+}
+
+/// The outputs (`name: {value, type, sensitive}`, as a state file holds them) of the state
+/// `state` read from the backend.
+fn tfstate_outputs(
+    backend: &str,
+    settings: &std::collections::BTreeMap<String, crate::cty::Value>,
+    workspace: &str,
+    state: String,
+    address: Option<&str>,
+) -> Result<serde_json::Map<String, Value>> {
+    warn_if_frozen(backend, settings, workspace, &state, address);
+    let root = CONFIG_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let state = match (root, address) {
+        (Some(root), Some(address)) => {
+            crate::state::remote::prepare_remote_tfstate(state, &root, address)?
+        }
+        _ => crate::state::remote::prepare_tfstate(state, None)?,
+    };
+    let state: Value =
+        serde_json::from_str(&state).context("the remote state is not valid JSON")?;
+    Ok(match state.get("outputs") {
+        Some(Value::Object(outputs)) => outputs.clone(),
+        _ => Default::default(),
+    })
+}
+
+/// The one workspace of [`MANAGED`] written since its import whose source has settings hash
+/// `hash` or, without one, the lineage `lineage`; refused when several are (design 0009,
+/// section 7).
+fn written_owner(hash: Option<&str>, lineage: Option<&str>) -> Result<Option<String>> {
+    let managed = MANAGED.lock().unwrap_or_else(|e| e.into_inner());
+    let names: Vec<&str> = (managed.0.iter())
+        .filter(|m| m.written)
+        .filter(|m| match hash {
+            Some(h) => m.hash.as_deref() == Some(h),
+            None => lineage.is_some() && m.lineage.as_deref() == lineage,
+        })
+        .map(|m| m.workspace.as_str())
+        .collect();
+    match names[..] {
+        [] => Ok(None),
+        [one] => Ok(Some(one.to_string())),
+        _ => bail!(
+            "terraform_remote_state: oxid workspaces {} were each imported from this state and \
+             written since, so which one holds its outputs is not known. Nothing was read.",
+            names
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
+    }
+}
+
+/// The root outputs of oxid workspace `name`, as [`tfstate_outputs`] gives them, from this
+/// run's state database. Notes once per workspace that they were read there.
+async fn oxid_outputs(
+    reader: &OutputReader,
+    name: &str,
+    address: Option<&str>,
+) -> Result<serde_json::Map<String, Value>> {
+    let rows = reader(name.to_string())
+        .await
+        .with_context(|| format!("terraform_remote_state reads oxid workspace \"{name}\""))?;
+    let mut outputs = serde_json::Map::new();
+    for o in rows {
+        if let Some(e) = &o.decrypt_error {
+            bail!(
+                "terraform_remote_state reads oxid workspace \"{name}\", whose outputs need its \
+                 key: {e}"
+            );
+        }
+        let value = serde_json::from_str(&o.output_value)
+            .unwrap_or_else(|_| Value::String(o.output_value.clone()));
+        // As `oxid state export` writes them: a state file keeps no null output.
+        if value.is_null() {
+            continue;
+        }
+        let mut output = json!({ "value": value, "sensitive": o.sensitive });
+        if let Some(ty) = (o.output_type.as_deref()).and_then(|t| serde_json::from_str(t).ok()) {
+            output["type"] = ty;
+        }
+        outputs.insert(o.output_name, output);
+    }
+    let mut managed = MANAGED.lock().unwrap_or_else(|e| e.into_inner());
+    if !managed.1.iter().any(|n| n == name) {
+        managed.1.push(name.to_string());
+        use colored::Colorize;
+        eprintln!(
+            "{} {}: outputs read from oxid workspace \"{name}\", which holds the state it names",
+            "note:".bold(),
+            address.unwrap_or(REMOTE_STATE),
+        );
+    }
+    Ok(outputs)
 }
 
 /// The attributes of an object or map written in a dynamic position (null: none).
@@ -522,6 +639,10 @@ pub fn remote_state_refusal(
             }
             readers::azurerm::check_settings(settings)
         }
+        "gcs" => readers::gcs::check_settings(settings),
+        "http" => readers::http::check_settings(settings),
+        "pg" => readers::pg::check_settings(settings),
+        "remote" | "cloud" => readers::remote::check_settings(settings),
         other => return Some(unsupported_backend(other)),
     };
     checked.err().map(|e| format!("{e:#}"))
@@ -529,7 +650,7 @@ pub fn remote_state_refusal(
 
 fn unsupported_backend(backend: &str) -> String {
     format!(
-        "terraform_remote_state: the {backend} backend is not supported yet (oxid reads local, s3 and azurerm)"
+        "terraform_remote_state: the {backend} backend is not supported yet (oxid reads local, s3, azurerm, gcs, http, pg, remote and cloud)"
     )
 }
 
@@ -592,12 +713,12 @@ async fn fetch_state(
                 .await?
                 .state)
         }
-        "azurerm" => {
+        "azurerm" | "gcs" | "http" | "pg" | "remote" | "cloud" => {
             let mut json = crate::state::backends::Settings::new();
             for (k, v) in settings {
                 json.insert(k.clone(), crate::executor::eval::to_json(v)?);
             }
-            Ok(crate::state::backends::read("azurerm", &json, workspace)
+            Ok(crate::state::backends::read(backend, &json, workspace)
                 .await?
                 .state)
         }
