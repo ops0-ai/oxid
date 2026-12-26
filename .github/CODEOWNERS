@@ -1,0 +1,5 @@
+# Release, CI and build files need a review from a code owner.
+/.github/   @chaitanya-sistla
+/scripts/   @chaitanya-sistla
+/Cross.toml @chaitanya-sistla
+/.cargo/    @chaitanya-sistla
