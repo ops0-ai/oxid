@@ -22,18 +22,7 @@ pub fn object_key(settings: &Settings, workspace: &str) -> String {
 }
 
 pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
-    refuse_settings(
-        "s3",
-        settings,
-        &[
-            "sse_customer_key",
-            "access_key",
-            "secret_key",
-            "token",
-            "shared_credentials_files",
-            "shared_config_files",
-        ],
-    )?;
+    check_settings(settings)?;
     let Some(bucket) = text(settings, "bucket") else {
         bail!("backend \"s3\": `bucket` is not set (in the block or -backend-config)");
     };
@@ -148,13 +137,6 @@ async fn client(settings: &Settings) -> Result<aws_sdk_s3::Client> {
                 .and_then(as_text)
                 .filter(|s| !s.is_empty())
         };
-        if field("source_identity").is_some() {
-            bail!(
-                "backend \"s3\": oxid does not assume a role with `source_identity` yet. Import \
-                 through tofu instead: `TF_WORKSPACE=<workspace> tofu state pull | oxid import \
-                 tfstate -`"
-            );
-        }
         let mut b = aws_config::sts::AssumeRoleProvider::builder(role)
             .session_name(field("session_name").unwrap_or("oxid".into()))
             .configure(&sts_config);
@@ -191,13 +173,6 @@ async fn client(settings: &Settings) -> Result<aws_sdk_s3::Client> {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
         };
-        if field("web_identity_token").is_some() {
-            bail!(
-                "backend \"s3\": oxid reads the web identity token from a file only: set \
-                 `web_identity_token_file` (or AWS_WEB_IDENTITY_TOKEN_FILE) instead of \
-                 `web_identity_token`"
-            );
-        }
         let file = field("web_identity_token_file")
             .map(str::to_string)
             .or(std::env::var("AWS_WEB_IDENTITY_TOKEN_FILE").ok())
@@ -206,15 +181,6 @@ async fn client(settings: &Settings) -> Result<aws_sdk_s3::Client> {
             )?;
         let role = field("role_arn")
             .context("backend \"s3\": assume_role_with_web_identity needs role_arn")?;
-        // shortcut: the web identity provider takes no STS endpoint of its own; add one if a
-        // private STS endpoint with web identity is asked for.
-        if endpoint("sts", "sts_endpoint").is_some() {
-            bail!(
-                "backend \"s3\": oxid does not use `endpoints.sts` with \
-                 assume_role_with_web_identity yet. Import through tofu instead: \
-                 `TF_WORKSPACE=<workspace> tofu state pull | oxid import tfstate -`"
-            );
-        }
         let provider_config = aws_config::provider_config::ProviderConfig::default()
             .with_region(region.clone().or(base.region().cloned()));
         let mut b = aws_config::web_identity_token::WebIdentityTokenCredentialsProvider::builder()
@@ -286,9 +252,73 @@ async fn fetch(_settings: &Settings, _bucket: &str, _key: &str) -> Result<Option
     );
 }
 
-/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
-// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8): static
+/// credentials and customer keys, and of the roles `source_identity`, an inline web identity
+/// token, and an STS endpoint with web identity. [`read`] calls it first.
 pub fn check_settings(settings: &Settings) -> Result<()> {
-    let _ = settings;
+    refuse_settings(
+        "s3",
+        settings,
+        &[
+            "sse_customer_key",
+            "access_key",
+            "secret_key",
+            "token",
+            "shared_credentials_files",
+            "shared_config_files",
+        ],
+    )?;
+    let object = |name: &str| settings.get(name).and_then(|a| a.as_object());
+    let (assume, web) = (
+        object("assume_role"),
+        object("assume_role_with_web_identity"),
+    );
+    let given = |v: Option<&serde_json::Value>| match v {
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(_)) => true,
+        _ => false,
+    };
+    // As `client` chooses: a role (`assume_role.role_arn` or `role_arn`) wins over web identity.
+    let role = (assume.and_then(|a| a.get("role_arn")))
+        .and_then(|v| v.as_str())
+        .or(text(settings, "role_arn"))
+        .is_some();
+    if role {
+        if given(
+            assume
+                .and_then(|a| a.get("source_identity"))
+                .or(settings.get("source_identity")),
+        ) {
+            bail!(
+                "backend \"s3\": oxid does not assume a role with `source_identity` yet. Import \
+                 through tofu instead: `TF_WORKSPACE=<workspace> tofu state pull | oxid import \
+                 tfstate -`"
+            );
+        }
+    } else if let Some(web) = web {
+        if web
+            .get("web_identity_token")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| !t.is_empty())
+        {
+            bail!(
+                "backend \"s3\": oxid reads the web identity token from a file only: set \
+                 `web_identity_token_file` (or AWS_WEB_IDENTITY_TOKEN_FILE) instead of \
+                 `web_identity_token`"
+            );
+        }
+        // shortcut: the web identity provider takes no STS endpoint of its own; add one if a
+        // private STS endpoint with web identity is asked for.
+        let sts = (object("endpoints").and_then(|e| e.get("sts")))
+            .and_then(|v| v.as_str())
+            .or(text(settings, "sts_endpoint"));
+        if sts.is_some() {
+            bail!(
+                "backend \"s3\": oxid does not use `endpoints.sts` with \
+                 assume_role_with_web_identity yet. Import through tofu instead: \
+                 `TF_WORKSPACE=<workspace> tofu state pull | oxid import tfstate -`"
+            );
+        }
+    }
     Ok(())
 }

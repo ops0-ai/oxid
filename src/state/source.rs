@@ -64,12 +64,20 @@ pub fn lineage_serial(state_json: &str) -> (Option<String>, Option<u64>) {
 /// filled in and environment variables applied; never credentials, so a changed profile, role
 /// or password keeps the source.
 pub fn settings_hash(backend_type: &str, settings: &Settings, workspace: &str) -> String {
-    let s = backends::effective(backend_type, settings.clone());
-    let text = |k: &str| backends::text(&s, k).unwrap_or("").to_string();
+    what_hash(
+        backend_type,
+        &backends::effective(backend_type, settings.clone()),
+        workspace,
+    )
+}
+
+/// The hash of what `s` (settings as given) reads, for [`settings_hash`] and [`config_hash`].
+fn what_hash(backend_type: &str, s: &Settings, workspace: &str) -> String {
+    let text = |k: &str| backends::text(s, k).unwrap_or("").to_string();
     let what = match backend_type {
         "s3" => serde_json::json!({
             "bucket": text("bucket"),
-            "key": backends::s3::object_key(&s, workspace),
+            "key": backends::s3::object_key(s, workspace),
             "region": text("region"),
             "endpoint": (s.get("endpoints").and_then(|e| e.get("s3")))
                 .and_then(|v| v.as_str())
@@ -77,19 +85,19 @@ pub fn settings_hash(backend_type: &str, settings: &Settings, workspace: &str) -
         }),
         "gcs" => serde_json::json!({
             "bucket": text("bucket"),
-            "object": backends::gcs::object_name(&s, workspace),
+            "object": backends::gcs::object_name(s, workspace),
             "endpoint": text("storage_custom_endpoint"),
         }),
         "http" => serde_json::json!({ "address": without_userinfo(&text("address")) }),
         "pg" => serde_json::json!({
             "server": without_userinfo(&text("conn_str")),
-            "schema": backends::text(&s, "schema_name").unwrap_or(backends::pg::DEFAULT_SCHEMA),
+            "schema": backends::text(s, "schema_name").unwrap_or(backends::pg::DEFAULT_SCHEMA),
             "workspace": workspace,
         }),
         "remote" | "cloud" => serde_json::json!({
-            "hostname": backends::text(&s, "hostname").unwrap_or("app.terraform.io"),
+            "hostname": backends::text(s, "hostname").unwrap_or("app.terraform.io"),
             "organization": text("organization"),
-            "workspace": backends::remote::workspace_name(backend_type, &s, workspace)
+            "workspace": backends::remote::workspace_name(backend_type, s, workspace)
                 .unwrap_or_else(|_| s.get("workspaces").map(|w| w.to_string()).unwrap_or_default()),
         }),
         "azurerm" => serde_json::json!({
@@ -111,18 +119,44 @@ pub fn settings_hash(backend_type: &str, settings: &Settings, workspace: &str) -
 /// [`settings_hash`] of the settings written in the configuration and `-backend-config`
 /// only: no environment variable applied, every URL's query and fragment dropped, so a
 /// runner's environment or a rotated `?token=` keeps it (design 0009, 5.2).
-// shortcut: `settings_hash` itself (interface commit); track S drops the environment and queries.
 pub fn config_hash(backend_type: &str, settings: &Settings, workspace: &str) -> String {
-    settings_hash(backend_type, settings, workspace)
+    what_hash(backend_type, &without_queries(settings), workspace)
 }
 
 /// Whether a setting [`settings_hash`] compares for `backend_type` comes from an environment
 /// variable in this run, or holds a URL query: a `hash` recorded by 0.11.2 may then differ
 /// for the environment alone (design 0009, 5.2).
-// shortcut: always `true` (interface commit), so nothing new is compared; track S fills it.
 pub fn env_supplied(backend_type: &str, settings: &Settings) -> bool {
-    let _ = (backend_type, settings);
-    true
+    let effective = backends::effective(backend_type, settings.clone());
+    // Any fixed workspace: the environment and queries do not depend on it.
+    let hash = |s: &Settings| what_hash(backend_type, s, "default");
+    let full = hash(&effective);
+    full != hash(settings) || full != hash(&without_queries(&effective))
+}
+
+/// `settings` with the query and fragment of every URL value dropped (nested blocks such as
+/// `endpoints` included).
+fn without_queries(settings: &Settings) -> Settings {
+    fn strip(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::String(s) if s.contains("://") => match reqwest::Url::parse(s) {
+                Ok(mut u) => {
+                    u.set_query(None);
+                    u.set_fragment(None);
+                    serde_json::Value::String(u.to_string())
+                }
+                Err(_) => v.clone(),
+            },
+            serde_json::Value::Object(o) => {
+                serde_json::Value::Object(o.iter().map(|(k, v)| (k.clone(), strip(v))).collect())
+            }
+            _ => v.clone(),
+        }
+    }
+    settings
+        .iter()
+        .map(|(k, v)| (k.clone(), strip(v)))
+        .collect()
 }
 
 /// A setting that says how to authenticate, not what to read.

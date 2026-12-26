@@ -306,22 +306,26 @@ async fn interrupt_while_waiting_for_a_lock() {
 /// `kill -9` of oxid while a `local-exec` command runs leaves no orphan: its watchdog kills
 /// the command's process group (before, `sleep` kept running). Then the dead holder's lock:
 /// a reap that releases nothing (a login that may not, injected) backs off and honours
-/// `-lock-timeout` (before, it retried in a hot loop until the lease ran out).
+/// `-lock-timeout` (before, it retried in a hot loop until the lease ran out). The lease is
+/// 10 s here, so the dead holder is reapable once it missed a renewal, after 3 s (#122).
 #[test]
 fn kill_9_leaves_no_local_exec_and_a_fruitless_reap_backs_off() {
     let m = marker();
     let dir = project(&slow_exec(&m));
-    let (mut child, _reader, _errors) = start_apply(dir.path(), &[], false);
+    let ttl = ("OXID_TEST_LOCK_TTL_SECS", "10");
+    let (mut child, _reader, _errors) = start_apply(dir.path(), &[ttl], false);
     assert!(alive(&m));
     signal(&child, libc::SIGKILL);
     let _ = child.wait();
+    let killed = Instant::now();
     assert!(eventually(10, || !alive(&m)), "local-exec outlived oxid");
+    std::thread::sleep(Duration::from_millis(3500).saturating_sub(killed.elapsed()));
 
     let start = Instant::now();
     let o = oxid_cmd(
         dir.path(),
         &["apply", "-auto-approve", "-lock-timeout=2s"],
-        &[("OXID_TEST_FAULT", "reap-nothing:run")],
+        &[("OXID_TEST_FAULT", "reap-nothing:run"), ttl],
     )
     .output()
     .unwrap();

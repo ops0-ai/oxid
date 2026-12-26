@@ -13,8 +13,8 @@
 //!
 //! The run steps (`begun`, `written`, `finished`) are the boundaries every run has: its row
 //! started, its write committed, its row finished; its locks are released after the last.
-// Unix only: a killed run's locks are reclaimed at once only by same-host reaping, which
-// Windows does not do (they wait out the lease there); see tests/WINDOWS.md.
+// Unix only: a killed run's locks are reclaimed before their lease ends only by same-host
+// reaping, which Windows does not do (they wait out the lease there); see tests/WINDOWS.md.
 #![cfg(unix)]
 
 mod common;
@@ -39,6 +39,16 @@ resource "terraform_data" "b" {
 const PASS: &str = "correct-horse-battery-staple-1";
 const NEW_PASS: &str = "correct-horse-battery-staple-2";
 const RUN_STEPS: &[&str] = &["begun", "written", "finished"];
+
+/// The lock lease the commands take here (debug `OXID_TEST_LOCK_TTL_SECS`): a dead holder on
+/// this host is reaped once its locks missed a renewal, three tenths of it (#122).
+const LOCK_TTL: &str = "10";
+
+/// Until the killed command's locks missed a renewal (three tenths of [`LOCK_TTL`]), so the
+/// next command reaps them; well before their lease ends.
+fn wait_for_reaping() {
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+}
 
 struct Case {
     /// The killed command.
@@ -480,6 +490,7 @@ fn run_case(pg: bool, name: &str, case: &Case, bugs: bool) {
         };
         let canary = format!("canary-{}", uuid::Uuid::new_v4().simple());
         let mut p = base(&db, &canary);
+        p.set_env("OXID_TEST_LOCK_TTL_SECS", LOCK_TTL);
         let _keep = (case.setup)(&mut p);
         let args: Vec<String> = case
             .args
@@ -505,6 +516,7 @@ fn run_case(pg: bool, name: &str, case: &Case, bugs: bool) {
             "{at}: the kill point was not reached ({}):\n{out}",
             o.status
         );
+        wait_for_reaping();
         // The state opens; its rows are as before the command, or as after it.
         let listed = p.run(&["state", "list"], &[]);
         assert!(

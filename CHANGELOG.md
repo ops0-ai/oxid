@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (0.11.3)
+
+- Behaviour change: every read of a Terraform backend (`init`, `import tfstate`, `sync`, `state export`, `apply -take-over`, the listing of its other workspaces) gives up after 60 seconds, the S3 SDK's retries and a pg connect included, naming the backend and its endpoint without credentials. Before, an s3 or pg backend that accepted the connection and never answered held the command forever. (#192)
+- The pg backend reader's errors name the server and the kind of failure (refused, timed out, TLS failed, authentication failed, or the SQLSTATE), never the database driver's message, so no user name or password reaches the output or the log file, whether it was in `conn_str`, `PG_CONN_STR`, `PGPASSWORD` or percent-encoded. (#192)
+- Behaviour change: on PostgreSQL every state read has a deadline on the client, the pool's wait for a connection plus the session's `statement_timeout` (5m30s by default), and fails naming it instead of waiting for a database that stopped answering. `oxid query` keeps its own `OXID_QUERY_TIMEOUT`, and `0` still means no limit. (#91)
+- Behaviour change: a crashed oxid run on the same machine is reclaimed once its locks missed a renewal, up to 180 seconds after it last renewed them, or once its run is older than the lock lease (10 minutes) when it held no lock; before, at once. A cloned machine shares the host id, so a live run there is no longer taken over. `oxid state unlock` still frees a crashed run's locks at once. (#122)
+
 ## v0.11.2 (2026-12-25)
 
 - Mode full: a plain value in an encrypted workspace that no unfinished `enable` explains is refused as written outside oxid (changed by hand, or restored from a plain backup), and `enable` and `rekey` refuse to seal it, changing nothing; `enable -accept-plain` seals it as it is, recorded in the key row and refused in agent mode. Before, the refusal said to run `enable` again, which sealed the forged value so that `state show` presented it as trusted. Only an `enable` that has not finished is pointed at.

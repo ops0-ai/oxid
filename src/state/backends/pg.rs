@@ -11,17 +11,11 @@ pub const DEFAULT_SCHEMA: &str = "terraform_remote_state";
 
 #[cfg(feature = "postgres")]
 pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
-    use anyhow::Context;
     use sqlx::{ConnectOptions, Connection};
     let (options, source) = connect_options(settings)?;
     let schema = super::text(settings, "schema_name").unwrap_or(DEFAULT_SCHEMA);
-    let mut conn =
-        (options.clone().disable_statement_logging().connect().await).with_context(|| {
-            format!(
-                "backend \"pg\": cannot connect to {source}{}",
-                tls_hint(&options)
-            )
-        })?;
+    let mut conn = (options.clone().disable_statement_logging().connect().await)
+        .map_err(|e| cannot_connect(&e, &source, &options))?;
     // OpenTofu quotes the schema name as an identifier.
     let sql = format!(
         "SELECT data FROM {}.states WHERE name = $1",
@@ -40,8 +34,10 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
             None
         }
         Err(e) => {
-            return Err(e)
-                .with_context(|| format!("backend \"pg\": reading {schema}.states on {source}"))
+            anyhow::bail!(
+                "backend \"pg\": reading {schema}.states on {source} failed ({})",
+                failure(&e)
+            )
         }
     };
     let _ = conn.close().await;
@@ -55,12 +51,11 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
 /// The Terraform workspaces other than `default` with state: the other `name`s.
 #[cfg(feature = "postgres")]
 pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
-    use anyhow::Context;
     use sqlx::{ConnectOptions, Connection};
-    let (options, _) = connect_options(settings)?;
+    let (options, source) = connect_options(settings)?;
     let schema = super::text(settings, "schema_name").unwrap_or(DEFAULT_SCHEMA);
     let mut conn = (options.clone().disable_statement_logging().connect().await)
-        .with_context(|| format!("backend \"pg\": cannot connect{}", tls_hint(&options)))?;
+        .map_err(|e| cannot_connect(&e, &source, &options))?;
     let sql = format!(
         "SELECT name FROM {}.states WHERE name <> 'default' AND COALESCE(data, '') <> '' \
          ORDER BY name",
@@ -69,6 +64,54 @@ pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
     let names = sqlx::query_scalar(&sql).fetch_all(&mut conn).await;
     let _ = conn.close().await;
     Ok(names.unwrap_or_default())
+}
+
+/// A connect error as fixed text: the server and a class of failure, never sqlx's message
+/// (it can hold the user, and a password given through `PGPASSWORD`, `PG_CONN_STR` or
+/// percent-encoded would escape any scrubbing of it).
+#[cfg(feature = "postgres")]
+fn cannot_connect(
+    e: &sqlx::Error,
+    source: &str,
+    options: &sqlx::postgres::PgConnectOptions,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "backend \"pg\": cannot connect to {source} ({}){}",
+        failure(e),
+        tls_hint(options)
+    )
+}
+
+/// The class of a pg reader failure, for [`cannot_connect`]: never the error's own text.
+#[cfg(feature = "postgres")]
+fn failure(e: &sqlx::Error) -> String {
+    match e {
+        sqlx::Error::Io(io) => match io.kind() {
+            std::io::ErrorKind::ConnectionRefused => "refused".into(),
+            std::io::ErrorKind::TimedOut => "timed out".into(),
+            kind => kind.to_string(),
+        },
+        sqlx::Error::Tls(_) => "TLS failed".into(),
+        sqlx::Error::PoolTimedOut => "timed out".into(),
+        sqlx::Error::Database(db) => match db.code().as_deref() {
+            Some("28P01") | Some("28000") => "authentication failed".into(),
+            Some(code) => code.to_string(),
+            None => "database error".into(),
+        },
+        sqlx::Error::Protocol(_) => "protocol error".into(),
+        _ => "failed".into(),
+    }
+}
+
+/// The server `settings` name (`host:port/database`, no credentials), for messages.
+#[cfg(feature = "postgres")]
+pub(crate) fn server(settings: &Settings) -> String {
+    connect_options(settings).map_or_else(|_| "the pg server".to_string(), |(_, s)| s)
+}
+
+#[cfg(not(feature = "postgres"))]
+pub(crate) fn server(_settings: &Settings) -> String {
+    "the pg server".to_string()
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -100,12 +143,14 @@ fn tls_hint(options: &sqlx::postgres::PgConnectOptions) -> &'static str {
 /// (without credentials) for messages.
 #[cfg(feature = "postgres")]
 pub fn connect_options(settings: &Settings) -> Result<(sqlx::postgres::PgConnectOptions, String)> {
-    use anyhow::Context;
     let conn_str = super::text(settings, "conn_str");
     let options = match conn_str {
         Some(url) => url
             .parse::<sqlx::postgres::PgConnectOptions>()
-            .context("backend \"pg\": `conn_str` is not a PostgreSQL connection string")?,
+            // Not sqlx's message: it may quote the string, password included.
+            .map_err(|_| {
+                anyhow::anyhow!("backend \"pg\": `conn_str` is not a PostgreSQL connection string")
+            })?,
         // As lib/pq: PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE.
         None => sqlx::postgres::PgConnectOptions::new(),
     };
@@ -140,9 +185,15 @@ pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
-// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8): a
+/// `conn_str` that is not a PostgreSQL connection string. The `skip_*` settings only say how
+/// tofu writes.
+#[cfg(feature = "postgres")]
 pub fn check_settings(settings: &Settings) -> Result<()> {
-    let _ = settings;
+    connect_options(settings).map(drop)
+}
+
+#[cfg(not(feature = "postgres"))]
+pub fn check_settings(_settings: &Settings) -> Result<()> {
     Ok(())
 }

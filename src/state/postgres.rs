@@ -510,9 +510,10 @@ impl PostgresBackend {
         // session (and its locks) of a client gone without closing it. Set after connecting,
         // not as startup options (which poolers such as PgBouncer refuse); settings the URL
         // sets are left to it.
+        let statement = format!("'{}s'", statement_timeout().as_secs());
         let settings: Vec<String> = [
             ("default_transaction_isolation", "'read committed'"),
-            ("statement_timeout", "'5min'"),
+            ("statement_timeout", statement.as_str()),
             ("tcp_keepalives_idle", "60"),
             ("tcp_keepalives_interval", "10"),
             ("tcp_keepalives_count", "6"),
@@ -1610,6 +1611,22 @@ pub fn pool_max(value: Option<&str>) -> Result<u32> {
     }
 }
 
+/// The session's `statement_timeout` (unless the URL sets one): 5 minutes, or in debug builds
+/// `OXID_TEST_PG_STATEMENT_TIMEOUT` seconds. `state::bounded` bounds reads by it.
+// shortcut: a `statement_timeout` in the URL is not parsed, so reads keep the 5 minute bound;
+// parse it if a longer one is ever needed.
+pub fn statement_timeout() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("OXID_TEST_PG_STATEMENT_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    {
+        return std::time::Duration::from_secs(secs);
+    }
+    std::time::Duration::from_secs(5 * 60)
+}
+
 /// Environment variable: how many seconds the pool waits for a connection, the first included.
 pub const ACQUIRE_TIMEOUT_ENV: &str = "OXID_PG_ACQUIRE_TIMEOUT_SECS";
 
@@ -2430,22 +2447,51 @@ impl StateBackend for PostgresBackend {
         Ok(released as usize)
     }
 
-    // shortcut: interface stubs keeping 0.11.2 behaviour; track S implements both (design 0009).
     async fn workspace_root_identity(
         &self,
-        _workspace_id: &str,
+        workspace_id: &str,
     ) -> Result<Option<serde_json::Value>> {
-        Ok(None)
+        let skip: Vec<String> = NON_WRITING_OPERATIONS
+            .iter()
+            .map(|o| o.to_string())
+            .collect();
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT provenance_json -> 'root_identity' FROM runs
+             WHERE workspace_id = $1 AND operation <> ALL($2) AND ({RUN_WROTE})
+               AND jsonb_typeof(provenance_json -> 'root_identity') = 'object'
+             ORDER BY started_at DESC LIMIT 1"
+        ))
+        .bind(workspace_id)
+        .bind(&skip)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn holder_renewed_since(
         &self,
-        _workspace_id: &str,
-        _holder: &str,
-        _ttl_secs: u64,
-        _within_secs: u64,
+        workspace_id: &str,
+        holder: &str,
+        ttl_secs: u64,
+        within_secs: u64,
     ) -> Result<bool> {
-        Ok(false)
+        // The database's clock, which stamped lock expiries and run starts; never this client's.
+        Ok(sqlx::query_scalar(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM resource_locks
+                 WHERE workspace_id = $1 AND locked_by = $2
+                   AND (expires_at IS NULL OR expires_at >= clock_timestamp()))
+               THEN EXISTS (SELECT 1 FROM resource_locks
+                 WHERE workspace_id = $1 AND locked_by = $2
+                   AND expires_at >= clock_timestamp() + make_interval(secs => $3))
+               ELSE EXISTS (SELECT 1 FROM runs
+                 WHERE workspace_id = $1 AND holder = $2 AND status = 'running'
+                   AND started_at >= clock_timestamp() - make_interval(secs => $4)) END",
+        )
+        .bind(workspace_id)
+        .bind(holder)
+        .bind(ttl_secs as f64 - within_secs as f64)
+        .bind(ttl_secs as f64)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     // ─── Optimistic concurrency ─────────────────────────────────────────────

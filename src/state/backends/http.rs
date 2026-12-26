@@ -16,16 +16,7 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
              OXID_WORKSPACE=<name> to choose where its one state lands."
         );
     }
-    refuse_settings(
-        "http",
-        settings,
-        &[
-            "client_certificate_pem",
-            "client_private_key_pem",
-            "client_ca_certificate_pem",
-            "headers",
-        ],
-    )?;
+    check_settings(settings)?;
     let Some(address) = text(settings, "address") else {
         bail!(
             "backend \"http\": `address` is not set (in the block, -backend-config, or \
@@ -108,9 +99,17 @@ fn is_loopback(url: &reqwest::Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
-// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8): client
+/// certificates (mutual TLS) and extra headers. [`read`] calls it.
 pub fn check_settings(settings: &Settings) -> Result<()> {
-    let _ = settings;
-    Ok(())
+    refuse_settings(
+        "http",
+        settings,
+        &[
+            "client_certificate_pem",
+            "client_private_key_pem",
+            "client_ca_certificate_pem",
+            "headers",
+        ],
+    )
 }

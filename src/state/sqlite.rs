@@ -829,22 +829,66 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
-    // shortcut: interface stubs keeping 0.11.2 behaviour; track S implements both (design 0009).
     async fn workspace_root_identity(
         &self,
-        _workspace_id: &str,
+        workspace_id: &str,
     ) -> Result<Option<serde_json::Value>> {
-        Ok(None)
+        let workspace_id = workspace_id.to_string();
+        self.call(move |conn| {
+            let skip = NON_WRITING_OPERATIONS
+                .iter()
+                .map(|o| format!("'{o}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let found: Option<String> = conn
+                .query_row(
+                    &format!(
+                        "SELECT json_extract(provenance_json, '$.root_identity') FROM runs
+                         WHERE workspace_id = ?1 AND operation NOT IN ({skip}) AND ({RUN_WROTE})
+                           AND json_type(provenance_json, '$.root_identity') = 'object'
+                         ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                    ),
+                    params![workspace_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.and_then(|j| serde_json::from_str(&j).ok()))
+        })
+        .await
     }
 
     async fn holder_renewed_since(
         &self,
-        _workspace_id: &str,
-        _holder: &str,
-        _ttl_secs: u64,
-        _within_secs: u64,
+        workspace_id: &str,
+        holder: &str,
+        ttl_secs: u64,
+        within_secs: u64,
     ) -> Result<bool> {
-        Ok(false)
+        // This machine's clock stamped the rows (SQLite is local), so it decides.
+        let secs = |s: u64| chrono::Duration::seconds(s.min(10 * 365 * 86_400) as i64);
+        let now = chrono::Utc::now();
+        let renewed = (now + secs(ttl_secs) - secs(within_secs)).to_rfc3339();
+        let started = (now - secs(ttl_secs)).to_rfc3339();
+        let (ws, holder, now) = (
+            workspace_id.to_string(),
+            holder.to_string(),
+            now.to_rfc3339(),
+        );
+        self.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM resource_locks
+                     WHERE workspace_id = ?1 AND locked_by = ?2
+                       AND (expires_at IS NULL OR expires_at >= ?3))
+                   THEN EXISTS (SELECT 1 FROM resource_locks
+                     WHERE workspace_id = ?1 AND locked_by = ?2 AND expires_at >= ?4)
+                   ELSE EXISTS (SELECT 1 FROM runs
+                     WHERE workspace_id = ?1 AND holder = ?2 AND status = 'running'
+                       AND started_at >= ?5) END",
+                params![ws, holder, now, renewed, started],
+                |r| r.get(0),
+            )?)
+        })
+        .await
     }
 
     // ─── Optimistic concurrency ─────────────────────────────────────────────

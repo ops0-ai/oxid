@@ -372,6 +372,15 @@ both!(
     test_failed_provisioner_taints_postgres
 );
 
+/// The lock lease of the kill tests (debug `OXID_TEST_LOCK_TTL_SECS`): a dead holder on this
+/// host is reaped once its locks missed a renewal, three tenths of it (#122).
+const LOCK_TTL: (&str, &str) = ("OXID_TEST_LOCK_TTL_SECS", "10");
+
+/// Until the killed command's locks missed a renewal (3 s), so the next command reaps them.
+fn wait_for_reaping() {
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+}
+
 /// A kill after the create, before its provisioners: the row is tainted, and the next apply
 /// replaces it and runs them.
 fn killed(db: &Db) {
@@ -385,16 +394,20 @@ resource "terraform_data" "a" {
 }
 "#,
     );
-    let fault = [(
-        "OXID_TEST_FAULT",
-        "kill-before-provisioners:terraform_data.a",
-    )];
+    let fault = [
+        (
+            "OXID_TEST_FAULT",
+            "kill-before-provisioners:terraform_data.a",
+        ),
+        LOCK_TTL,
+    ];
     let o = p.apply(&fault);
     assert!(!o.status.success(), "{}", text(&o));
     assert_eq!(p.file("log"), "");
+    wait_for_reaping();
     // The next run reclaims the killed run's locks.
     assert_eq!(p.statuses(), ["terraform_data.a tainted"]);
-    let out = ok(p.apply(&[]));
+    let out = ok(p.apply(&[LOCK_TTL]));
     assert!(out.contains("tainted"), "{out}");
     assert_eq!(p.file("log"), "ran\n");
     assert_eq!(p.statuses(), ["terraform_data.a created"]);
@@ -430,11 +443,15 @@ resource "terraform_data" "a" {{
     };
     let old = id(&p);
     p.write(&config("2", "true"));
-    let fault = [(
-        "OXID_TEST_FAULT",
-        "kill-before-provisioners:terraform_data.a",
-    )];
+    let fault = [
+        (
+            "OXID_TEST_FAULT",
+            "kill-before-provisioners:terraform_data.a",
+        ),
+        LOCK_TTL,
+    ];
     assert!(!p.apply(&fault).status.success());
+    wait_for_reaping();
     // Nothing leaks: the new object is tainted in state, the old object's op is open, and
     // the next plan lists it with its id.
     assert_eq!(p.statuses(), ["terraform_data.a tainted"]);
@@ -443,7 +460,7 @@ resource "terraform_data" "a" {{
         p.query("SELECT action FROM pending_ops"),
         ["replace-destroy"]
     );
-    let plan = text(&p.run(&["plan"], &[]));
+    let plan = text(&p.run(&["plan"], &[LOCK_TTL]));
     assert!(
         plan.contains("(replace-destroy") && plan.contains(&old),
         "{plan}"
