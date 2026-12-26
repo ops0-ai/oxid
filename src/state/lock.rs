@@ -197,6 +197,23 @@ pub fn holder_is_dead_here(holder: &str) -> bool {
     false
 }
 
+/// Whether `holder`'s locks and running runs may be taken over now: it is a dead process of
+/// this host ([`holder_is_dead_here`]) that missed a renewal (design 0009, 9.4). The backend
+/// is asked only for a dead holder.
+pub async fn holder_reapable(
+    backend: &dyn super::backend::StateBackend,
+    workspace_id: &str,
+    holder: &str,
+) -> Result<bool> {
+    if !holder_is_dead_here(holder) {
+        return Ok(false);
+    }
+    let ttl = run_lock_ttl_secs();
+    Ok(!backend
+        .holder_renewed_since(workspace_id, holder, ttl, ttl * 3 / 10)
+        .await?)
+}
+
 /// A Go-style duration, as Terraform's `-lock-timeout=30s`: numbers (decimals allowed), each
 /// with a unit `ns`, `us`, `ms`, `s`, `m` or `h`, such as `1m30s` or `1.5h`; `0` alone is zero.
 pub fn parse_duration(s: &str) -> Result<std::time::Duration> {

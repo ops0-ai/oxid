@@ -214,3 +214,10 @@ fn enc(s: &str) -> String {
     url.path_segments_mut().expect("a base").push(s);
     url.path().trim_start_matches('/').to_string()
 }
+
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
+// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+pub fn check_settings(settings: &Settings) -> Result<()> {
+    let _ = settings;
+    Ok(())
+}

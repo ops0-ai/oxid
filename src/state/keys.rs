@@ -1702,20 +1702,18 @@ async fn workspace_lock(b: &dyn StateBackend, ws: &str) -> Result<Vec<crate::sta
         Ok(locks) => Ok(locks),
         Err(e) => {
             // An interrupted key change (or run) of a process gone on this host: its locks go.
-            let dead = match e.downcast_ref::<crate::state::error::StateError>() {
-                Some(crate::state::error::StateError::LockHeld { holder, .. })
-                    if crate::state::lock::holder_is_dead_here(holder) =>
-                {
+            let held = match e.downcast_ref::<crate::state::error::StateError>() {
+                Some(crate::state::error::StateError::LockHeld { holder, .. }) => {
                     Some(holder.clone())
                 }
                 _ => None,
             };
-            match dead {
-                Some(holder) => {
+            match held {
+                Some(holder) if crate::state::lock::holder_reapable(b, ws, &holder).await? => {
                     b.release_holder(ws, &holder).await?;
                     take().await
                 }
-                None => Err(e),
+                _ => Err(e),
             }
         }
     }

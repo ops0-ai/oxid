@@ -18,5 +18,6 @@ pub mod private_fs;
 pub mod provenance;
 pub mod provider;
 pub mod revision;
+pub mod root_identity;
 pub mod state;
 pub mod svchost;

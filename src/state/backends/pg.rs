@@ -139,3 +139,10 @@ pub fn connect_options(settings: &Settings) -> Result<(sqlx::postgres::PgConnect
 pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
+
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
+// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+pub fn check_settings(settings: &Settings) -> Result<()> {
+    let _ = settings;
+    Ok(())
+}

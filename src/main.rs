@@ -49,6 +49,7 @@ mod private_fs;
 mod provenance;
 mod provider;
 mod revision;
+mod root_identity;
 mod state;
 mod svchost;
 mod telemetry;
@@ -1890,7 +1891,7 @@ async fn open_backend_as(working_dir: &str, announce: bool) -> Result<Box<dyn St
             if let Ok(url) = std::env::var("OXID_QUERY_DATABASE_URL") {
                 backend = backend.with_query_url(&url);
             }
-            Ok(Box::new(backend))
+            Ok(state::bounded::wrap(Box::new(backend)))
         }
         #[cfg(not(feature = "postgres"))]
         StateBackendConfig::Postgres { .. } => {
@@ -2840,6 +2841,7 @@ async fn read_source(
         }),
         backend: matches!(configured, Configured::Backend(..)),
         partial: false,
+        config_hash: None,
     };
     Ok((source, json, read.notes))
 }
@@ -3362,7 +3364,12 @@ async fn hint_other_workspaces(config_path: &Path, configured: Option<&Configure
         Some(Configured::Local(settings)) => {
             state::backends::local::workspaces(settings, config_dir(config_path))
         }
-        Some(Configured::Backend(t, settings)) => state::backends::workspaces(t, settings).await,
+        Some(Configured::Backend(t, settings)) => state::backends::workspaces(t, settings)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::debug!(error = %format!("{e:#}"), "Listing the Terraform workspaces failed");
+                Vec::new()
+            }),
         None => return,
     };
     for ws in names {
@@ -3689,6 +3696,12 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
             d.insert("allow_other_identity".into(), true.into());
         }
     }
+    if let (Some(identity), Some(d)) = (root_identity::current(), details.as_object_mut()) {
+        d.insert(
+            root_identity::KEY.into(),
+            serde_json::to_value(identity).unwrap_or_default(),
+        );
+    }
     if revision::allow_stale() {
         p.allow_stale = Some(true);
         let overridden = revision::overridden();
@@ -3717,7 +3730,23 @@ static TAKE_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// The workspaces of this state that were imported from Terraform state and are written by
 /// oxid since (not `sync` mirrors), for `terraform_remote_state` to warn when it reads the
 /// state one of them was imported from (frozen since). Best effort: a failure warns of nothing.
-async fn note_managed_states(backend: &dyn StateBackend) {
+/// Also installs the reader of an oxid workspace's outputs (design 0009, section 7).
+async fn note_managed_states(backend: &Arc<dyn StateBackend>) {
+    // Weak: the process-wide reader must not keep the database open after the command ends
+    // (a SQLite connection left open keeps its WAL file beside the database).
+    let reader = Arc::downgrade(backend);
+    executor::builtin_provider::set_output_reader(Arc::new(move |name: String| {
+        let backend = reader.upgrade();
+        Box::pin(async move {
+            let backend = backend.context("the state database is closed")?;
+            let ws = backend
+                .get_workspace(&name)
+                .await?
+                .with_context(|| format!("there is no oxid workspace \"{name}\""))?;
+            backend.list_outputs(&ws.id, Some("")).await
+        })
+    }));
+    let backend = &**backend;
     let mut managed = Vec::new();
     for ws in backend.list_workspaces().await.unwrap_or_default() {
         let Ok((origin, Some(source))) = stored_source(backend, &ws).await else {
@@ -4631,7 +4660,7 @@ async fn cmd_plan(
         bail!("Validation failed.");
     }
 
-    let backend = open_backend(&cli.working_dir).await?;
+    let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
     backend.initialize().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
@@ -4646,7 +4675,7 @@ async fn cmd_plan(
     check_pending(cli, &*backend, &ws.id, None, true).await?;
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
     detect_revision(cli, &workspace).await?;
-    note_managed_states(&*backend).await;
+    note_managed_states(&backend).await;
     // Destroy and refresh-only plans are not checked (design 0008, 21.7).
     let pinned = match destroy || opts.refresh_only {
         true => Ok(()),
@@ -5429,7 +5458,7 @@ async fn cmd_apply(
     }
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
     detect_revision(cli, &workspace).await?;
-    note_managed_states(&*backend).await;
+    note_managed_states(&backend).await;
     if plan_file.is_none() && !opts.refresh_only {
         if let Err(e) = check_pin(&ws, true).await {
             return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
@@ -6572,7 +6601,7 @@ async fn report_crashes(cli: &Cli, backend: &dyn StateBackend, workspace_id: &st
             continue;
         };
         if run.status != state::models::run_status::RUNNING
-            || !state::lock::holder_is_dead_here(holder)
+            || !state::lock::holder_reapable(backend, workspace_id, holder).await?
         {
             continue;
         }
@@ -6616,10 +6645,10 @@ async fn reap_dead_runs(backend: &dyn StateBackend, workspace_id: &str) -> Resul
     holders.sort();
     holders.dedup();
     let mut total = 0;
-    for holder in holders
-        .iter()
-        .filter(|h| state::lock::holder_is_dead_here(h))
-    {
+    for holder in &holders {
+        if !state::lock::holder_reapable(backend, workspace_id, holder).await? {
+            continue;
+        }
         // Test hook (debug builds): a login that may not release that holder's locks.
         let released = match executor::test_fault("reap-nothing", "run") {
             true => 0,
@@ -6734,7 +6763,7 @@ async fn acquire_run_locks(
         };
         // Again at once only if that freed something: a reap that released nothing (a login
         // that may not release those locks) waits like any held lock.
-        if state::lock::holder_is_dead_here(holder)
+        if state::lock::holder_reapable(backend, workspace_id, holder).await?
             && reap_dead_runs(backend, workspace_id).await? > 0
         {
             continue;
