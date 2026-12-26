@@ -2430,6 +2430,24 @@ impl StateBackend for PostgresBackend {
         Ok(released as usize)
     }
 
+    // shortcut: interface stubs keeping 0.11.2 behaviour; track S implements both (design 0009).
+    async fn workspace_root_identity(
+        &self,
+        _workspace_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
+    async fn holder_renewed_since(
+        &self,
+        _workspace_id: &str,
+        _holder: &str,
+        _ttl_secs: u64,
+        _within_secs: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 
     async fn get_resource_versions(

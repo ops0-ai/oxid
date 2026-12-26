@@ -32,6 +32,11 @@ pub struct Source {
     /// which a later `init` without them cannot know.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// [`config_hash`]: the same settings as `hash`, from the configuration and
+    /// `-backend-config` only (no environment variable, URL queries dropped). Recorded from
+    /// 0.11.3 on; older sources have only `hash` (design 0009, 5.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
 }
 
 impl Source {
@@ -101,6 +106,23 @@ pub fn settings_hash(backend_type: &str, settings: &Settings, workspace: &str) -
     };
     let canonical = serde_json::json!({ "type": backend_type, "what": what }).to_string();
     hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// [`settings_hash`] of the settings written in the configuration and `-backend-config`
+/// only: no environment variable applied, every URL's query and fragment dropped, so a
+/// runner's environment or a rotated `?token=` keeps it (design 0009, 5.2).
+// shortcut: `settings_hash` itself (interface commit); track S drops the environment and queries.
+pub fn config_hash(backend_type: &str, settings: &Settings, workspace: &str) -> String {
+    settings_hash(backend_type, settings, workspace)
+}
+
+/// Whether a setting [`settings_hash`] compares for `backend_type` comes from an environment
+/// variable in this run, or holds a URL query: a `hash` recorded by 0.11.2 may then differ
+/// for the environment alone (design 0009, 5.2).
+// shortcut: always `true` (interface commit), so nothing new is compared; track S fills it.
+pub fn env_supplied(backend_type: &str, settings: &Settings) -> bool {
+    let _ = (backend_type, settings);
+    true
 }
 
 /// A setting that says how to authenticate, not what to read.

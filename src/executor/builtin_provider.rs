@@ -287,6 +287,26 @@ pub fn set_managed_states(managed: Vec<ManagedState>) {
     MANAGED.lock().unwrap_or_else(|e| e.into_inner()).0 = managed;
 }
 
+/// Reads the root outputs of the oxid workspace named, from this run's state database (design
+/// 0009, section 7).
+pub type OutputReader = std::sync::Arc<
+    dyn Fn(
+            String,
+        ) -> futures::future::BoxFuture<
+            'static,
+            anyhow::Result<Vec<crate::state::models::OutputValue>>,
+        > + Send
+        + Sync,
+>;
+
+/// The run's [`OutputReader`] (set at plan start, as this provider has no state backend).
+static OUTPUT_READER: std::sync::Mutex<Option<OutputReader>> = std::sync::Mutex::new(None);
+
+/// See [`OUTPUT_READER`].
+pub fn set_output_reader(reader: OutputReader) {
+    *OUTPUT_READER.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
+}
+
 /// Warns once per workspace when a read's state is one an oxid workspace was imported from: it
 /// is frozen as of that import (design 0008 A14).
 fn warn_if_frozen(
@@ -435,46 +455,27 @@ fn object_entries(v: &Value) -> Result<std::collections::BTreeMap<String, crate:
     }
 }
 
-/// The state JSON the backend holds for `workspace` (`None`: none stored), as OpenTofu's
-/// `local` and `s3` backends name it.
-async fn fetch_state(
+/// Why `terraform_remote_state` refuses `settings` for `backend` before reading anything
+/// (no I/O): a backend oxid does not read, or a setting its reader does not take. Shared by
+/// the read and `oxid validate` (design 0009, section 8).
+pub fn remote_state_refusal(
     backend: &str,
-    settings: &std::collections::BTreeMap<String, crate::cty::Value>,
-    workspace: &str,
-) -> Result<Option<String>> {
-    let text = |name: &str| -> Result<Option<String>> {
-        match settings.get(name).map(|v| v.unmarked().clone()) {
-            None | Some(crate::cty::Value::Null(_)) => Ok(None),
-            Some(crate::cty::Value::String(s)) => Ok(Some(s.to_string())),
-            Some(_) => bail!(
-                "Invalid backend configuration: The given configuration is not valid for backend \"{backend}\": attribute \"{name}\": string required."
-            ),
-        }
+    settings: &crate::state::backends::Settings,
+) -> Option<String> {
+    use crate::state::backends as readers;
+    let unknown = |known: &[&str]| {
+        settings
+            .keys()
+            .find(|k| !known.contains(&k.as_str()))
+            .cloned()
     };
-    let default = workspace == "default";
-    match backend {
+    let checked = match backend {
         "local" => {
-            if let Some(other) = settings
-                .keys()
-                .find(|k| !["path", "workspace_dir"].contains(&k.as_str()))
-            {
-                bail!(
+            return unknown(&["path", "workspace_dir"]).map(|other| {
+                format!(
                     "Invalid backend configuration: The given configuration is not valid for backend \"local\": unsupported attribute \"{other}\"."
-                );
-            }
-            // Relative to the working directory, as OpenTofu's and `file()`'s.
-            let path = match default {
-                true => text("path")?.unwrap_or_else(|| "terraform.tfstate".into()),
-                false => format!(
-                    "{}/{workspace}/terraform.tfstate",
-                    text("workspace_dir")?.unwrap_or_else(|| "terraform.tfstate.d".into())
-                ),
-            };
-            match tokio::fs::read_to_string(&path).await {
-                Ok(s) => Ok(Some(s)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e).with_context(|| format!("error loading the remote state {path}")),
-            }
+                )
+            });
         }
         "s3" => {
             // Settings the s3 backend reader honours (roles included, as `init` reads), or that
@@ -505,14 +506,82 @@ async fn fetch_state(
                 "skip_metadata_api_check",
                 "skip_requesting_account_id",
             ];
-            if let Some(other) = settings.keys().find(|k| !READ.contains(&k.as_str())) {
-                bail!(
+            if let Some(other) = unknown(READ) {
+                return Some(format!(
                     "terraform_remote_state: the s3 backend setting \"{other}\" is not supported yet"
-                );
+                ));
             }
+            readers::s3::check_settings(settings)
+        }
+        // OpenTofu's settings only; the reader refuses those it does not implement.
+        "azurerm" => {
+            if let Some(other) = unknown(readers::azurerm::SETTINGS) {
+                return Some(format!(
+                    "Invalid backend configuration: The given configuration is not valid for backend \"azurerm\": unsupported attribute \"{other}\"."
+                ));
+            }
+            readers::azurerm::check_settings(settings)
+        }
+        other => return Some(unsupported_backend(other)),
+    };
+    checked.err().map(|e| format!("{e:#}"))
+}
+
+fn unsupported_backend(backend: &str) -> String {
+    format!(
+        "terraform_remote_state: the {backend} backend is not supported yet (oxid reads local, s3 and azurerm)"
+    )
+}
+
+/// The state JSON the backend holds for `workspace` (`None`: none stored), as OpenTofu's
+/// `local` and `s3` backends name it.
+async fn fetch_state(
+    backend: &str,
+    settings: &std::collections::BTreeMap<String, crate::cty::Value>,
+    workspace: &str,
+) -> Result<Option<String>> {
+    // Only the keys are checked today, so a value JSON cannot hold is kept as null.
+    let json: crate::state::backends::Settings = (settings.iter())
+        .map(|(k, v)| {
+            let v = crate::executor::eval::to_json(v).unwrap_or(Value::Null);
+            (k.clone(), v)
+        })
+        .collect();
+    if let Some(refusal) = remote_state_refusal(backend, &json) {
+        bail!("{refusal}");
+    }
+    let text = |name: &str| -> Result<Option<String>> {
+        match settings.get(name).map(|v| v.unmarked().clone()) {
+            None | Some(crate::cty::Value::Null(_)) => Ok(None),
+            Some(crate::cty::Value::String(s)) => Ok(Some(s.to_string())),
+            Some(_) => bail!(
+                "Invalid backend configuration: The given configuration is not valid for backend \"{backend}\": attribute \"{name}\": string required."
+            ),
+        }
+    };
+    let default = workspace == "default";
+    match backend {
+        "local" => {
+            // Relative to the working directory, as OpenTofu's and `file()`'s.
+            let path = match default {
+                true => text("path")?.unwrap_or_else(|| "terraform.tfstate".into()),
+                false => format!(
+                    "{}/{workspace}/terraform.tfstate",
+                    text("workspace_dir")?.unwrap_or_else(|| "terraform.tfstate.d".into())
+                ),
+            };
+            match tokio::fs::read_to_string(&path).await {
+                Ok(s) => Ok(Some(s)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("error loading the remote state {path}")),
+            }
+        }
+        "s3" => {
             for name in ["bucket", "key"] {
                 text(name)?.with_context(|| {
-                    format!("Invalid backend configuration: backend \"s3\": \"{name}\" is required.")
+                    format!(
+                        "Invalid backend configuration: backend \"s3\": \"{name}\" is required."
+                    )
                 })?;
             }
             let mut json = crate::state::backends::Settings::new();
@@ -523,14 +592,7 @@ async fn fetch_state(
                 .await?
                 .state)
         }
-        // OpenTofu's settings only; the reader refuses those it does not implement.
         "azurerm" => {
-            let known = crate::state::backends::azurerm::SETTINGS;
-            if let Some(other) = settings.keys().find(|k| !known.contains(&k.as_str())) {
-                bail!(
-                    "Invalid backend configuration: The given configuration is not valid for backend \"azurerm\": unsupported attribute \"{other}\"."
-                );
-            }
             let mut json = crate::state::backends::Settings::new();
             for (k, v) in settings {
                 json.insert(k.clone(), crate::executor::eval::to_json(v)?);
@@ -539,9 +601,7 @@ async fn fetch_state(
                 .await?
                 .state)
         }
-        other => bail!(
-            "terraform_remote_state: the {other} backend is not supported yet (oxid reads local, s3 and azurerm)"
-        ),
+        other => bail!("{}", unsupported_backend(other)),
     }
 }
 

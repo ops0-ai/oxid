@@ -1,5 +1,7 @@
 pub mod backend;
 pub mod backends;
+#[cfg(feature = "postgres")]
+pub mod bounded;
 pub mod crypto;
 pub mod error;
 pub mod keys;

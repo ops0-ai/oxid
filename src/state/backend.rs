@@ -95,6 +95,13 @@ pub trait StateBackend: Send + Sync {
     /// The id of a workspace other than `except` whose newest recorded source has `lineage`.
     async fn workspace_with_lineage(&self, lineage: &str, except: &str) -> Result<Option<String>>;
 
+    /// The `root_identity` provenance entry of the newest state-writing run (filtered as
+    /// `Origin::last_write` is) that has one (design 0009, 5.2).
+    async fn workspace_root_identity(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<serde_json::Value>>;
+
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 
     /// Get a resource by workspace and address.
@@ -176,6 +183,18 @@ pub trait StateBackend: Send + Sync {
     /// Release every lock `holder` has in the workspace and mark its runs still `running` as
     /// `crashed`, in one transaction (its process is gone). Returns the locks released.
     async fn release_holder(&self, workspace_id: &str, holder: &str) -> Result<usize>;
+
+    /// Whether `holder` renewed an unexpired lock in the workspace within `within_secs`
+    /// (`expires_at >= now + ttl_secs - within_secs`, computed in SQL by the clock that wrote
+    /// it); or, holding no unexpired lock there, has a `running` run started within `ttl_secs`
+    /// (design 0009, 9.4).
+    async fn holder_renewed_since(
+        &self,
+        workspace_id: &str,
+        holder: &str,
+        ttl_secs: u64,
+        within_secs: u64,
+    ) -> Result<bool>;
 
     // ─── Optimistic concurrency ─────────────────────────────────────────────
 

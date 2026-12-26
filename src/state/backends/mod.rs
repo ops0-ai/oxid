@@ -44,20 +44,16 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
 }
 
 /// The Terraform workspaces other than `default` that hold state in the `backend_type`
-/// backend (s3, gcs, azurerm and pg; none for the others, or when listing fails).
-pub async fn workspaces(backend_type: &str, settings: &Settings) -> Vec<String> {
+/// backend (s3, gcs, azurerm and pg; none for the others).
+pub async fn workspaces(backend_type: &str, settings: &Settings) -> Result<Vec<String>> {
     let settings = &effective(backend_type, settings.clone());
-    let listed = match backend_type {
+    match backend_type {
         "s3" => s3::workspaces(settings).await,
         "gcs" => gcs::workspaces(settings).await,
         "azurerm" => azurerm::workspaces(settings).await,
         "pg" => pg::workspaces(settings).await,
         _ => Ok(Vec::new()),
-    };
-    listed.unwrap_or_else(|e| {
-        tracing::debug!(error = %format!("{e:#}"), "Listing the Terraform workspaces failed");
-        Vec::new()
-    })
+    }
 }
 
 /// A reader's refusal with its `TF_WORKSPACE=<workspace>` fix naming `workspace` (the readers

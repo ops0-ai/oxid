@@ -9,6 +9,7 @@ mod libyaml;
 pub use crate::cty::number;
 pub mod objchange;
 pub mod output_parser;
+pub mod preflight;
 pub mod provider_functions;
 pub mod provisioner;
 mod regexp_classes;

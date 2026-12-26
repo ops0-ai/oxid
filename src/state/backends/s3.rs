@@ -285,3 +285,10 @@ async fn fetch(_settings: &Settings, _bucket: &str, _key: &str) -> Result<Option
          Or import through tofu: `TF_WORKSPACE=<workspace> tofu state pull | oxid import tfstate -`"
     );
 }
+
+/// Refuse the settings this reader does not take, with no I/O (design 0009, section 8).
+// shortcut: accepts everything (interface commit); track S moves the reader's refusals here.
+pub fn check_settings(settings: &Settings) -> Result<()> {
+    let _ = settings;
+    Ok(())
+}
