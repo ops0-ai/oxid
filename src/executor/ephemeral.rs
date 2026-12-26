@@ -473,56 +473,40 @@ pub fn exits_on_interrupt() -> bool {
         && !crate::stdout::is_run_started()
 }
 
-/// On Ctrl-C, SIGTERM or SIGHUP before a run holds its locks (a plan, the apply prompt; a run
-/// that holds them stops through its own handling, then closes), close what is open, stop the
-/// providers and exit 130, as OpenTofu closes ephemeral resources when interrupted. A second
-/// interrupt exits at once.
+/// On Ctrl-C, SIGTERM or SIGHUP (on Windows Ctrl-C, Ctrl-Break or closing the console,
+/// [`crate::state::lock::Interrupts`]) before a run holds its locks (a plan, the apply prompt;
+/// a run that holds them stops through its own handling, then closes), close what is open,
+/// stop the providers and exit 130, as OpenTofu closes ephemeral resources when interrupted.
+/// A second interrupt exits at once.
 pub fn close_on_interrupt(handles: Arc<EphemeralHandles>, pm: Arc<ProviderManager>) {
-    #[cfg(unix)]
-    {
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-            crate::state::lock::hangup_signal(),
-        ) else {
-            return;
-        };
-        crate::state::lock::note_interrupts();
-        CLOSES_ON_INTERRUPT.store(true, std::sync::atomic::Ordering::SeqCst);
-        rt.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = int.recv() => {}
-                    _ = term.recv() => {}
-                    _ = crate::state::lock::hangup(&mut hup) => {}
-                }
-                if crate::stdout::is_run_started() {
-                    continue;
-                }
-                let closing = async {
-                    if handles.any_open() {
-                        eprintln!("\nInterrupt received: closing the ephemeral resources open.");
-                        let _ = handles.close_all(&pm).await;
-                    }
-                    let _ = pm.stop_all().await;
-                };
-                tokio::select! {
-                    _ = closing => {}
-                    _ = int.recv() => {}
-                    _ = term.recv() => {}
-                    _ = crate::state::lock::hangup(&mut hup) => {}
-                }
-                // shortcut: telemetry (the binary's) is not flushed on this exit; route it
-                // through `telemetry::exit` if interrupted plans must export their spans.
-                #[allow(clippy::disallowed_methods)]
-                std::process::exit(130);
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Ok(mut interrupts) = crate::state::lock::Interrupts::new() else {
+        return;
+    };
+    CLOSES_ON_INTERRUPT.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.spawn(async move {
+        loop {
+            interrupts.next().await;
+            if crate::stdout::is_run_started() {
+                continue;
             }
-        });
-    }
-    #[cfg(not(unix))]
-    let _ = (handles, pm);
+            let closing = async {
+                if handles.any_open() {
+                    eprintln!("\nInterrupt received: closing the ephemeral resources open.");
+                    let _ = handles.close_all(&pm).await;
+                }
+                let _ = pm.stop_all().await;
+            };
+            tokio::select! {
+                _ = closing => {}
+                _ = interrupts.next() => {}
+            }
+            // shortcut: telemetry (the binary's) is not flushed on this exit; route it
+            // through `telemetry::exit` if interrupted plans must export their spans.
+            #[allow(clippy::disallowed_methods)]
+            std::process::exit(130);
+        }
+    });
 }
