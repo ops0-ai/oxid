@@ -2417,6 +2417,9 @@ async fn cmd_init(
         state::keys::check_setup()?;
     }
     if let (Some(b), Some(ws), false) = (&backend, &ws_now, fresh) {
+        // The Terraform workspace the workspace was imported from, as `sync` reads.
+        let (_, stored) = stored_source(&**b, ws).await?;
+        let tf_ws = guard_tf_workspace(ws, stored.as_ref());
         match (cli.adopt_lineage, &configured) {
             (true, Some(c)) => adopt_backend_lineage(cli, &**b, ws, c, config_path, &tf_ws).await?,
             _ => {
@@ -3713,7 +3716,7 @@ fn check_lineage(
         return Err(state_mismatch(
             &ws.name,
             stored,
-            &tf_workspace(&ws.name),
+            &(incoming.workspace.clone()).unwrap_or_else(|| tf_workspace(&ws.name)),
             format!(
                 "the state given ({}) has lineage {new}, not {old}: it is another state, or its \
                  lineage changed (`tofu init -migrate-state` makes a new one); in that case pass \
@@ -10821,9 +10824,19 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                     let json = state::remote::prepare_tfstate(json, Some(config_path))?;
                     (stdin_source(&json, file_path), json)
                 }
-                // The Terraform workspace of the workspace rule, never silently `default`.
+                // The Terraform workspace of the workspace rule, never silently `default`; for
+                // an existing workspace the one it was imported from, as `sync` reads.
                 (None, None) => {
-                    let tf_ws = tf_workspace(&selected_workspace_name(cli)?);
+                    let dest = selected_workspace_name(cli)?;
+                    let mut tf_ws = tf_workspace(&dest);
+                    if state_database_exists(&cli.working_dir) {
+                        let backend = open_backend_as(&cli.working_dir, false).await?;
+                        backend.initialize().await?;
+                        if let Some(ws) = backend.get_workspace(&dest).await? {
+                            let (_, stored) = stored_source(&*backend, &ws).await?;
+                            tf_ws = guard_tf_workspace(&ws, stored.as_ref());
+                        }
+                    }
                     let configured = configured_source(config_path, backend_config)?
                         .unwrap_or(Configured::Local(Default::default()));
                     let (mut source, json, _) =

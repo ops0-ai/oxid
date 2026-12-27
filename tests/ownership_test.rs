@@ -996,3 +996,53 @@ fn sync_and_take_over_read_the_terraform_workspace_recorded() {
         recorded_tf_workspace(db);
     }
 }
+
+/// After `TF_WORKSPACE=default OXID_WORKSPACE=<name> oxid init`, with OXID_WORKSPACE only: a
+/// re-run of `oxid init` on an s3 backend, and `oxid import tfstate` without a path from a
+/// local state file, read Terraform's `default`, the one the workspace holds. Before, the
+/// re-run init was refused (the settings for Terraform workspace `app-prod` name another
+/// state) and the import found no state in `terraform.tfstate.d/app-dev`.
+fn reimport_reads_the_recorded_tf_workspace(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let stub = s3(tfstate(base.path(), &["a"], "default"), &["bkt"]);
+    let tf = format!(
+        "terraform {{\n  backend \"s3\" {{\n    bucket = \"bkt\"\n    key = \"app.tfstate\"\n    \
+         region = \"eu-central-1\"\n    use_path_style = true\n    endpoints = {{ s3 = \"{}\" }}\n  \
+         }}\n}}\n{}",
+        stub.url(),
+        config(&["a"])
+    );
+    let mut r = Root::new(base.path(), "app", &tf, db);
+    for (k, v) in AWS {
+        r.set(k, v);
+    }
+    let t = text(&r.run(
+        &["init"],
+        &[("TF_WORKSPACE", "default"), ("OXID_WORKSPACE", "app-prod")],
+    ));
+    assert!(t.contains("Imported 1"), "{t}");
+    r.set("OXID_WORKSPACE", "app-prod");
+    r.ok(&["init"]);
+    // A local state file (a copy, which an import may write): the same for `import tfstate`.
+    let mut l = Root::new(base.path(), "local", &config(&["a"]), db);
+    l.write(
+        "terraform.tfstate",
+        &tfstate(base.path(), &["a"], "default"),
+    );
+    let t = text(&l.run(
+        &["init"],
+        &[("TF_WORKSPACE", "default"), ("OXID_WORKSPACE", "app-dev")],
+    ));
+    assert!(t.contains("Imported 1"), "{t}");
+    l.set("OXID_WORKSPACE", "app-dev");
+    let t = l.ok(&["import", "tfstate"]);
+    assert!(t.contains("Importing from ./terraform.tfstate"), "{t}");
+    assert_eq!(l.addresses("app-dev"), ["terraform_data.a"]);
+}
+
+#[test]
+fn reinit_and_import_read_the_terraform_workspace_recorded() {
+    for db in dbs() {
+        reimport_reads_the_recorded_tf_workspace(db);
+    }
+}
