@@ -385,6 +385,34 @@ fn no_sensitive_remote_output_or_no_remote_state_is_not_refused() {
     }
 }
 
+/// A plan made with `-refresh=false` skips the `terraform_remote_state` it cannot read, and its
+/// apply from the plan file kept what the plan recorded. Before, the apply rebuilt the plan's
+/// options with refresh on, recorded that nothing sensitive was read, and an imported copy of
+/// a secret was printed to the agent.
+#[test]
+fn a_refresh_off_plan_file_does_not_record_false() {
+    let base = tempfile::tempdir().unwrap();
+    let tf = "data \"terraform_remote_state\" \"r\" {\n  backend = \"local\"\n  config = { path = \"${path.module}/producer.tfstate\" }\n}\nresource \"terraform_data\" \"t\" { input = data.terraform_remote_state.r.outputs.pw }\noutput \"leak\" { value = terraform_data.t.output }\nresource \"terraform_data\" \"x\" { input = \"x\" }\n";
+    let r = Root::new(base.path(), "app", tf, false);
+    r.write("producer.tfstate", &producer(SECRET));
+    let attrs = format!(
+        "{{\"id\": \"11111111-2222-3333-4444-555555555555\", \"input\": {{\"value\": \"{SECRET}\", \"type\": \"string\"}}, \"output\": {{\"value\": \"{SECRET}\", \"type\": \"string\"}}, \"triggers_replace\": null}}"
+    );
+    r.write(
+        "src.tfstate",
+        &format!(
+            "{{\"version\": 4, \"terraform_version\": \"1.9.0\", \"serial\": 3, \"lineage\": \"bbbbbbbb-1111-2222-3333-444444444444\", \"outputs\": {{\"leak\": {{\"value\": \"{SECRET}\", \"type\": \"string\"}}}}, \"resources\": [{{\"mode\": \"managed\", \"type\": \"terraform_data\", \"name\": \"t\", \"provider\": \"provider[\\\"terraform.io/builtin/terraform\\\"]\", \"instances\": [{{\"schema_version\": 0, \"attributes\": {attrs}, \"sensitive_attributes\": []}}]}}]}}"
+        ),
+    );
+    r.ok(&["init", "-backend=false"]);
+    r.ok(&["import", "tfstate", "src.tfstate"]);
+    r.ok(&["plan", "-refresh=false", "-out=p.tfplan"]);
+    // The apply may fail on the skipped read; what it recorded is what matters.
+    let _ = r.run(&["apply", "p.tfplan"], &[]);
+    refused_by_rule(&r, &["output", "-raw", "leak"]);
+    refused_by_rule(&r, &["show", "-json"]);
+}
+
 #[track_caller]
 fn refused_by_rule(r: &Root, args: &[&str]) {
     let o = r.run(args, &AGENT);
@@ -462,30 +490,30 @@ fn old(r: &Root, args: &[&str]) -> Option<std::process::Output> {
 #[test]
 fn the_remote_values_rule() {
     use oxid::state::models::{remote_values_refused, RemoteReads};
-    let reads = |writer_true, writer_absent, writer_bool| RemoteReads {
+    let reads = |writer_true, writer_absent, newest: Option<bool>| RemoteReads {
         writer_true,
         writer_absent,
-        writer_bool,
-        newest: None,
+        writer_bool: newest.is_some() || writer_true,
+        newest,
     };
-    // (writer true, writer absent, writer bool, declares, current) -> refused
+    // (writer true, writer absent, newest writer's value, declares, current) -> refused
     let table = [
-        ((false, false, false), false, false, false), // nothing written, no remote state
-        ((false, false, false), true, false, true),   // remote state, never recorded
-        ((false, false, true), true, false, false),   // every writer recorded false
-        ((false, false, true), true, true, true),     // this command read a sensitive one
-        ((true, false, true), false, false, true),    // sticky, whatever the configuration
-        ((false, true, false), false, false, false),  // a 0.11.2 writer, no remote state
-        ((false, true, false), true, false, true),    // a 0.11.2 writer and a remote state
-        ((false, true, true), true, false, true),
-        ((false, false, false), false, true, false), // no declaration: current alone lifts
+        ((false, false, None), false, false, false), // nothing written, no remote state
+        ((false, false, None), true, false, true),   // remote state, never recorded
+        ((false, false, Some(false)), true, false, false), // every writer recorded false
+        ((false, false, Some(false)), true, true, true), // this command read a sensitive one
+        ((true, false, Some(false)), false, false, true), // sticky, whatever the configuration
+        ((false, true, None), false, false, false),  // a 0.11.2 writer, no remote state
+        ((false, true, None), true, false, true),    // a 0.11.2 writer newest, a remote state
+        ((false, true, Some(false)), true, false, false), // 0.11.2 history, then 0.11.3 false
+        ((false, false, None), false, true, false),  // no declaration: current alone lifts
     ];
-    for ((t, a, b), declares, current, refused) in table {
+    for ((t, a, n), declares, current, refused) in table {
         assert_eq!(
-            remote_values_refused(reads(t, a, b), declares, current),
+            remote_values_refused(reads(t, a, n), declares, current),
             refused,
             "{:?}",
-            ((t, a, b), declares, current)
+            ((t, a, n), declares, current)
         );
     }
 }
@@ -556,8 +584,9 @@ fn plan_runs_and_old_writers_do_not_lift_it() {
     };
     assert!(o.status.success(), "{}", harness::text(&o));
     refused_by_rule(&r, &["output", "plain"]);
+    // A newer 0.11.3 apply that read the remote state and found no sensitive output lifts it.
     r.ok(&["apply", "-auto-approve", "-replace=terraform_data.use"]);
-    refused_by_rule(&r, &["output", "plain"]);
+    harness::ok(r.run(&["output", "plain"], &AGENT));
 }
 
 /// Another configuration directory (`-c`), one with no `terraform_remote_state`, does not lift

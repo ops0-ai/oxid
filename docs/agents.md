@@ -104,18 +104,21 @@ detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
   forms), when a run that
   wrote the workspace recorded `true`, whatever the configuration says, or when the
   configuration declares a `data "terraform_remote_state"` (in any module) and this command
-  read a sensitive one, a writer recorded nothing (oxid 0.11.2 or older: unknown, so refused)
-  or no writer recorded the flag yet. It over-refuses: every value, and for good once a writer
-  recorded `true`. A `terraform_remote_state` that the plan gives no instances (`count = 0`)
-  counts as read with none. A plan file carries whether the rule refused when it was made, and
+  read a sensitive one, or the newest writer recorded neither `true` nor `false` (oxid 0.11.2
+  or older, an import or sync, or no writer yet: unknown, so refused). It over-refuses: every
+  value, and for good once a writer recorded `true`. A whole plan (refresh on, no `-target` or
+  `-exclude`, not a destroy) whose `terraform_remote_state`s all have no instances
+  (`count = 0`, an empty `for_each`) records `false`; an apply of a plan file keeps what its
+  plan recorded. A plan file carries whether the rule refused when it was made, and
   `show` of it is refused from that alone; from another directory's database it is not
   checked again. No value read, and nothing derived from one, is stored for this.
 
   What lifts it: for a workspace a writer recorded `true` for, nothing, by design (a human can
   still read the values); for a mirror or copy of Terraform state (an import or sync records
   `null`), it stays refused while the configuration reads a remote state, and agents cannot
-  apply a mirror, so a human takes it over and applies, or reads it; for oxid 0.11.2 history, a
-  0.11.3 apply that reads the remote state, by a human if needed. Removing the data source
+  apply a mirror, so a human takes it over and applies (when the remote state it reads has no
+  sensitive output), or reads it; for oxid 0.11.2 history, a newer 0.11.3 apply that reads the
+  remote state and finds no sensitive output, by a human if needed. Removing the data source
   lifts it for a workspace no writer recorded `true` for.
 
   Not covered: plain `oxid plan` and the plan `oxid apply` and `oxid refresh` show before they

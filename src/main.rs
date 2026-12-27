@@ -1962,9 +1962,11 @@ async fn refuse_remote_sensitive(
 /// A plan that will read a `terraform_remote_state` only at apply (its settings depend on
 /// what the apply makes, or it `depends_on` a changing resource) may read a sensitive output
 /// then: it counts as having read one, recorded before the apply's run starts.
-/// A whole plan (not a destroy) with refresh on whose `terraform_remote_state`s all have no instances
-/// (`count = 0`, an empty `for_each`, a module with none) read none, and deferred none: it
-/// read nothing sensitive (`false`), so the workspace is not refused for good.
+///
+/// A whole plan (refresh on, no `-target` or `-exclude`, not a destroy) whose
+/// `terraform_remote_state`s all have no instances (`count = 0`, an empty `for_each`, a module
+/// with none) read none and deferred none: it read nothing sensitive (`false`), so the
+/// workspace is not refused for good. Only `plan` and `apply` without a plan file decide it.
 fn note_unread_remote(
     plan: &executor::engine::PlanSummary,
     workspace: &config::types::WorkspaceConfig,
@@ -2001,8 +2003,9 @@ fn remote_sensitive_refusal(what: &str) -> anyhow::Error {
              read this. `oxid plan` and `oxid apply` still work (the plan they show is not \
              masked; the outputs apply lists are). Once a run read a sensitive output nothing \
              lifts this, by design; for a mirror or copy of Terraform state, a human's take-over \
-             and apply does; for oxid 0.11.2 history, a 0.11.3 apply that reads the remote state \
-             (by a human if needed). A human may run the same command."
+             and an apply that reads no sensitive output does; for oxid 0.11.2 history, a newer \
+             0.11.3 apply that reads the remote state and finds no sensitive output (by a human \
+             if needed). A human may run the same command."
         ),
     )
 }
@@ -6574,7 +6577,11 @@ async fn cmd_apply(
             Err(e) => return Err(e),
         },
     };
-    note_unread_remote(&plan, &workspace, &plan_opts);
+    // A saved plan's apply keeps what its plan recorded (`saved_plan_for`): its options here
+    // are rebuilt, so they would not say whether that plan refreshed.
+    if plan_file.is_none() {
+        note_unread_remote(&plan, &workspace, &plan_opts);
+    }
     if plan_opts.refresh_only {
         operation = state::models::operation::REFRESH;
     }

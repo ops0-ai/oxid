@@ -107,11 +107,12 @@ pub struct RemoteReads {
 /// Whether agent mode refuses to print values for a workspace with `reads` (design 0009,
 /// 9.1): when a writer recorded a sensitive read, whatever the configuration; or when the
 /// configuration declares a `terraform_remote_state` (or does not load: `declares`) and this
-/// command read a sensitive one (`current`), a writer recorded nothing (an older runner:
-/// unknown, failing closed) or none recorded either value yet. A writer that recorded nothing
-/// does not refuse on its own: every workspace an older runner wrote would stay refused.
+/// command read a sensitive one (`current`) or the newest writer recorded neither value (an
+/// older runner, an import or sync of Terraform state, or no writer yet: unknown, failing
+/// closed). A writer that recorded nothing does not refuse on its own, and an older one is
+/// lifted by a newer writer that recorded `false`: `true` alone is sticky.
 pub fn remote_values_refused(reads: RemoteReads, declares: bool, current: bool) -> bool {
-    reads.writer_true || (declares && (current || reads.writer_absent || !reads.writer_bool))
+    reads.writer_true || (declares && (current || reads.newest.is_none()))
 }
 
 /// SQL (on `runs`, both backends) for a run that wrote the state: it succeeded, or it committed
