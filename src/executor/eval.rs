@@ -929,30 +929,20 @@ pub fn run_secrets() -> Vec<String> {
     RUN_SECRETS.read().map(|v| v.clone()).unwrap_or_default()
 }
 
-/// The run's secrets read from a remote state's sensitive outputs: unmarked, so what copies
-/// them into the state is not marked either. An apply records where its plan holds them
-/// (paths, never values), which agent mode refuses to print.
-static REMOTE_STATE_SECRETS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+/// Whether this run read a `terraform_remote_state`, and whether one it read had a sensitive
+/// output (`Some(true)`), recorded with the run (`read_remote_sensitive`). Only the flag: no
+/// value of the state read is kept.
+static READ_REMOTE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
-/// Add `secrets` (a remote state's sensitive outputs) to the run's secrets and to
-/// [`REMOTE_STATE_SECRETS`].
-pub fn note_remote_state_secrets(secrets: &[String]) {
-    note_run_secrets(secrets);
-    if let Ok(mut all) = REMOTE_STATE_SECRETS.write() {
-        for s in secrets {
-            if !all.contains(s) {
-                all.push(s.clone());
-            }
-        }
-    }
+/// A `terraform_remote_state` was read; `sensitive`: it had a sensitive output.
+pub fn note_remote_read(sensitive: bool) {
+    let mut read = READ_REMOTE.lock().unwrap_or_else(|e| e.into_inner());
+    *read = Some(read.unwrap_or(false) || sensitive);
 }
 
-/// The secrets noted by [`note_remote_state_secrets`].
-pub fn remote_state_secrets() -> Vec<String> {
-    REMOTE_STATE_SECRETS
-        .read()
-        .map(|v| v.clone())
-        .unwrap_or_default()
+/// See [`READ_REMOTE`].
+pub fn read_remote_sensitive() -> Option<bool> {
+    *READ_REMOTE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `text` with each secret of this run it shows replaced by "(sensitive value)".

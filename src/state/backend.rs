@@ -102,10 +102,11 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
     ) -> Result<Option<serde_json::Value>>;
 
-    /// The `remote_secret_paths` provenance entry (`models::REMOTE_SECRET_PATHS`) of the
-    /// newest run that wrote state and has one: the workspace's current set (agent mode,
+    /// (any run of the workspace recorded `read_remote_sensitive: true`, any run recorded it
+    /// at all): whether it read a `terraform_remote_state` with a sensitive output, ever, and
+    /// whether a run that records it ever ran (`models::READ_REMOTE_SENSITIVE`; agent mode,
     /// design 0009, 9.1).
-    async fn remote_secret_record(&self, workspace_id: &str) -> Result<Option<serde_json::Value>>;
+    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<(bool, bool)>;
 
     /// Whether a `state export` of the workspace succeeded after run `run_id` started.
     async fn exported_after(&self, workspace_id: &str, run_id: &str) -> Result<bool>;
