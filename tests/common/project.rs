@@ -41,7 +41,10 @@ impl Db {
 impl Drop for Db {
     fn drop(&mut self) {
         if let Db::Pg { url, schema } = self {
-            let sql = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
+            // With the `<schema>_redacted` schema of `oxid query`'s views.
+            let sql = format!(
+                "DROP SCHEMA IF EXISTS {schema}_redacted CASCADE; DROP SCHEMA IF EXISTS {schema} CASCADE"
+            );
             let _ = pg_run(url, None, &sql);
         }
     }

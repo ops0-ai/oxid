@@ -1,0 +1,757 @@
+//! Ownership of imported Terraform state (design 0009, section 4): the run operation each
+//! command records, so a workspace a Terraform backend still writes is a read-only mirror
+//! until a person takes it over; partial configuration through sync, take-over and export;
+//! `-adopt-lineage`'s content rule; the rollback; agent mode; and the records a released 0.11.2
+//! runner reads the same way (`OXID_PREV_BIN`). SQLite, and PostgreSQL with `OXID_TEST_PG_URL`.
+
+mod common;
+#[path = "backend_import/harness.rs"]
+mod harness;
+#[path = "common/project.rs"]
+mod project;
+#[path = "common/roots.rs"]
+mod roots;
+
+use harness::{config, text, tfstate};
+use roots::*;
+use serde_json::Value;
+use std::path::Path;
+
+/// `json` after a Terraform apply that changed `terraform_data.<name>`'s input: serial up.
+fn teammate_update(json: &str) -> String {
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    let r = (v["resources"].as_array_mut().unwrap().iter_mut())
+        .next()
+        .unwrap();
+    r["instances"][0]["attributes"]["input"] =
+        serde_json::json!({ "value": "changed by a teammate", "type": "string" });
+    v.to_string()
+}
+
+/// `json` with its serial up by one, nothing else changed.
+fn bumped(json: &str) -> String {
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    v.to_string()
+}
+
+/// `json` with another lineage (as `tofu init -migrate-state` to a new backend makes).
+fn relineaged(json: &str, lineage: &str) -> String {
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    v["lineage"] = lineage.into();
+    v.to_string()
+}
+
+/// `json` without the resource `terraform_data.<name>`, serial up (Terraform destroyed it).
+fn without(json: &str, name: &str) -> String {
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    (v["resources"].as_array_mut().unwrap()).retain(|r| r["name"] != name);
+    v.to_string()
+}
+
+#[track_caller]
+fn refused_with(t: &str, code: &str) {
+    let ours = match code {
+        "mirror_workspace" => ["mirrors", "oxid owns", "is oxid's", "-take-over from CI"]
+            .iter()
+            .any(|w| t.contains(w)),
+        "backend_changed" => t.contains("Nothing was changed") || t.contains("-force"),
+        "state_mismatch" => t.contains("names another state") || t.contains("-backend-config"),
+        "approval_required" => t.contains("is for a human to run"),
+        _ => unreachable!(),
+    };
+    assert!(ours, "expected {code}:\n{t}");
+}
+
+// ─── Rows 1, 4, 17 to 19, 23 to 25, 27 to 30: a remote import, then the take-over ───
+
+/// Init of a remote backend makes a mirror (`sync`): every write is refused while plan, query,
+/// output and drift work; a Terraform write refuses the take-over; sync, take-over, an oxid
+/// apply (sync then refused), the rollback (export, push, sync) and a Terraform write between
+/// push and sync (sync refused).
+fn remote_import_then_take_over(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let tf = |names: &[&str]| format!("{}{}", store.backend(), config(names));
+    let r = Root::new(base.path(), "app", &tf(&["a"]), db);
+    let t = r.ok(&["init"]);
+    assert!(t.contains("Imported 1"), "{t}");
+    assert!(
+        t.contains("Terraform still owns workspace \"default\" (a read-only mirror)")
+            && t.contains(
+                "`oxid sync`, `oxid plan -detailed-exitcode` and `oxid apply -take-over`"
+            ),
+        "{t}"
+    );
+    let warned = "the state of workspace \"default\" is now only in";
+    assert_eq!(t.matches(warned).count(), usize::from(!r.is_pg()), "{t}");
+    assert_eq!(r.last_write("default"), "sync");
+    for args in [
+        &["apply", "-auto-approve"][..],
+        &["destroy", "-auto-approve"],
+        &["refresh"],
+        &["apply", "-refresh-only", "-auto-approve"],
+        &["taint", "terraform_data.a"],
+        &["state", "rm", "terraform_data.a"],
+        &["state", "mv", "terraform_data.a", "terraform_data.z"],
+        &["import", "terraform_data.a", "x"],
+    ] {
+        let t = harness::fails(r.run(args, &[]));
+        assert!(t.contains("mirrors"), "{args:?}:\n{t}");
+    }
+    assert_eq!(r.addresses("default"), ["terraform_data.a"]);
+    r.no_changes();
+    r.ok(&["output"]);
+    let o = r.run(&["drift"], &[]);
+    assert!(matches!(o.status.code(), Some(0 | 2)), "{}", text(&o));
+    // Row 4: a re-init reads nothing.
+    let before = store.requests();
+    r.ok(&["init"]);
+    assert_eq!(store.requests(), before, "re-init made no backend call");
+    // Row 24: written by Terraform since: the take-over is refused.
+    store.set(&bumped(&store.get()));
+    let t = r.fails(&["apply", "-auto-approve", "-take-over"]);
+    assert!(t.contains("was written after oxid last read it"), "{t}");
+    assert_eq!(r.last_write("default"), "sync");
+    // Rows 17 and 23: synced, then taken over.
+    r.ok(&["sync"]);
+    r.ok(&["apply", "-auto-approve", "-take-over"]);
+    assert_eq!(r.last_write("default"), "apply");
+    // Row 29: the backend holds what oxid read.
+    r.stdout(&["state", "export"]);
+    // Row 18: oxid applied since: sync refused.
+    r.write("main.tf", &tf(&["a", "b"]));
+    r.ok(&["apply", "-auto-approve"]);
+    let t = r.fails(&["sync"]);
+    assert!(t.contains("oxid owns workspace \"default\""), "{t}");
+    // Row 19: the rollback. Exported and pushed: the sync makes it a mirror again.
+    let ours = r.stdout(&["state", "export"]);
+    store.set(&ours);
+    r.ok(&["sync"]);
+    assert_eq!(r.last_write("default"), "sync");
+    let rows = r.query(
+        "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE operation = 'sync' AND status = \
+         'succeeded'",
+    );
+    let rolled = |p: &String| serde_json::from_str::<Value>(p).unwrap()["rollback"] == true;
+    assert_eq!(rows.iter().filter(|p| rolled(p)).count(), 1, "{rows:?}");
+    let t = r.fails(&["apply", "-auto-approve"]);
+    assert!(t.contains("mirrors"), "{t}");
+    // Again, with a Terraform apply between the push and the sync: refused.
+    r.ok(&["apply", "-auto-approve", "-take-over"]);
+    r.write("main.tf", &tf(&["a", "b", "c"]));
+    r.ok(&["apply", "-auto-approve"]);
+    store.set(&teammate_update(&r.stdout(&["state", "export"])));
+    let t = r.fails(&["sync"]);
+    assert!(t.contains("oxid owns workspace \"default\""), "{t}");
+    assert_eq!(r.last_write("default"), "apply");
+}
+
+#[test]
+fn remote_import_is_a_mirror_until_a_person_takes_it_over() {
+    for db in dbs() {
+        remote_import_then_take_over(db);
+    }
+}
+
+// ─── Rows 1 and 2: an empty backend, an outputs-only state ───
+
+#[test]
+fn empty_backend_is_owned_at_once_and_outputs_only_state_is_a_mirror() {
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let empty = Store::new(None);
+        let r = Root::new(
+            base.path(),
+            "green",
+            &format!("{}{}", empty.backend(), config(&["a"])),
+            db,
+        );
+        let t = r.ok(&["init"]);
+        assert!(t.contains("No Terraform state at"), "{t}");
+        assert!(!t.contains("Terraform still owns"), "{t}");
+        assert_eq!(r.last_write("default"), "import");
+        r.ok(&["apply", "-auto-approve"]);
+        let outputs = r#"{"version":4,"terraform_version":"1.11.5","serial":2,"lineage":"0a0a0a0a-0000-4000-8000-00000000000a","outputs":{"o":{"value":"x","type":"string"}},"resources":[]}"#;
+        let store = Store::new(Some(outputs.into()));
+        let r = Root::new(
+            base.path(),
+            "outs",
+            &format!("{}output \"o\" {{\n  value = \"x\"\n}}\n", store.backend()),
+            db,
+        );
+        r.ok(&["init"]);
+        assert_eq!(r.last_write("default"), "sync");
+        let t = r.fails(&["apply", "-auto-approve"]);
+        assert!(t.contains("mirrors"), "{t}");
+    }
+}
+
+// ─── Rows 6 to 11: import tfstate ───
+
+fn imports(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let two = tfstate(base.path(), &["a", "b"], "default");
+    let store = Store::new(Some(two.clone()));
+    let tf = format!("{}{}", store.backend(), config(&["a", "b"]));
+    // Row 7: `tofu state pull | oxid import tfstate -` with a remote backend configured.
+    let r = Root::new(base.path(), "piped", &tf, db);
+    let t = harness::ok(r.run_in(&["import", "tfstate", "-"], &[], Some(&two)));
+    assert!(
+        t.contains("Terraform still owns workspace \"default\""),
+        "{t}"
+    );
+    assert_eq!(r.last_write("default"), "sync");
+    refused_with(&r.fails(&["apply", "-auto-approve"]), "mirror_workspace");
+    // Row 9: into a mirror.
+    let t = harness::fails(r.run_in(&["import", "tfstate", "-"], &[], Some(&two)));
+    assert!(t.contains("mirrors"), "{t}");
+    // Row 6: without a path.
+    let r = Root::new(base.path(), "pathless", &tf, db);
+    r.ok(&["import", "tfstate"]);
+    assert_eq!(r.last_write("default"), "sync");
+    // A copy a 0.11.2 runner imported applies; synced over by an import, it loses the rows the
+    // new state dropped and becomes a mirror.
+    let r = Root::new(base.path(), "copy", &tf, db);
+    r.ok(&["init"]);
+    r.exec("UPDATE runs SET operation = 'import' WHERE operation = 'sync'");
+    assert_eq!(r.last_write("default"), "import");
+    r.ok(&["apply", "-auto-approve"]);
+    let one = without(&two, "b");
+    harness::ok(r.run_in(&["import", "tfstate", "-"], &[], Some(&one)));
+    assert_eq!(r.addresses("default"), ["terraform_data.a"]);
+    assert_eq!(r.last_write("default"), "sync");
+    // Rows 8, 10, 11: an owned workspace with no recorded source.
+    let r = Root::new(base.path(), "owned", &config(&["a", "b"]), db);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    assert_eq!(r.last_write("default"), "apply");
+    r.write("other.tfstate", &two);
+    // With a remote backend configured: refused without -force (row 10)...
+    r.write("main.tf", &tf);
+    let t = r.fails(&[
+        "import",
+        "tfstate",
+        "other.tfstate",
+        "-allow-shared-objects",
+    ]);
+    assert!(t.contains("is oxid's") && t.contains("-force"), "{t}");
+    // ... with -force it stays owned (row 11), and sync is still refused.
+    r.ok(&["import", "tfstate", "-force", "other.tfstate"]);
+    assert_eq!(r.last_write("default"), "import -force");
+    let t = r.fails(&["sync", "other.tfstate"]);
+    assert!(t.contains("oxid owns workspace"), "{t}");
+    // With a local configuration, no recorded source: imported as before, recorded as owned.
+    let r = Root::new(base.path(), "local", &config(&["a"]), db);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    r.write("s.tfstate", &two);
+    r.ok(&["import", "tfstate", "s.tfstate", "-allow-shared-objects"]);
+    assert_eq!(r.last_write("default"), "import -force");
+    // Row 8: a file with no backend configured is a copy.
+    let r = Root::new(base.path(), "file", &config(&["a", "b"]), db);
+    r.write("s.tfstate", &two);
+    r.ok(&["import", "tfstate", "s.tfstate", "-allow-shared-objects"]);
+    assert_eq!(r.last_write("default"), "import");
+}
+
+#[test]
+fn imports_of_files_and_standard_input() {
+    for db in dbs() {
+        imports(db);
+    }
+}
+
+// ─── Rows 12 to 16: -adopt-lineage ───
+
+const LINEAGE_2: &str = "22222222-0000-4000-8000-000000000002";
+const LINEAGE_3: &str = "33333333-0000-4000-8000-000000000003";
+const LINEAGE_4: &str = "44444444-0000-4000-8000-000000000004";
+
+fn adopt_lineage(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let state = tfstate(base.path(), &["a"], "default");
+    // Row 12: a mirror.
+    let store = Store::new(Some(state.clone()));
+    let r = Root::new(
+        base.path(),
+        "mirror",
+        &format!("{}{}", store.backend(), config(&["a"])),
+        db,
+    );
+    r.ok(&["init"]);
+    store.set(&relineaged(&state, LINEAGE_2));
+    let t = r.fails(&["init", "-adopt-lineage"]);
+    assert!(t.contains("`oxid sync -adopt-lineage`"), "{t}");
+    assert_eq!(r.last_write("default"), "sync");
+    // Row 13: a copy (a local state file), its lineage changed and its content oxid's.
+    let r = Root::new(base.path(), "copy", &config(&["a"]), db);
+    r.write("terraform.tfstate", &state);
+    r.ok(&["init"]);
+    assert_eq!(r.last_write("default"), "import");
+    r.write("terraform.tfstate", &relineaged(&state, LINEAGE_2));
+    let t = r.ok(&["init", "-adopt-lineage"]);
+    assert!(t.contains(&format!("adopted lineage {LINEAGE_2}")), "{t}");
+    assert_eq!(r.last_write("default"), "import");
+    // Row 14: owned (tainted and untainted by oxid), content still equal: adopted, still
+    // owned; a sync of a file is still refused.
+    r.ok(&["taint", "terraform_data.a"]);
+    r.ok(&["untaint", "terraform_data.a"]);
+    assert_eq!(r.last_write("default"), "untaint");
+    r.write("terraform.tfstate", &relineaged(&state, LINEAGE_3));
+    r.ok(&["init", "-adopt-lineage"]);
+    assert_eq!(r.last_write("default"), "adopt-lineage");
+    let t = r.fails(&["sync", "terraform.tfstate"]);
+    assert!(t.contains("oxid owns workspace"), "{t}");
+    // Row 15: written by Terraform since, or applied by oxid since: refused, naming how to
+    // compare; row 16: -force adopts.
+    r.write(
+        "terraform.tfstate",
+        &relineaged(&teammate_update(&state), LINEAGE_4),
+    );
+    let t = r.fails(&["init", "-adopt-lineage"]);
+    assert!(
+        t.contains("tofu state pull") && t.contains("oxid state list") && t.contains("-force"),
+        "{t}"
+    );
+    assert_eq!(r.last_write("default"), "adopt-lineage");
+    let t = harness::fails(r.run(
+        &["init", "-adopt-lineage", "-force"],
+        &[("OXID_AGENT_ID", "bot")],
+    ));
+    refused_with(&t, "approval_required");
+    r.ok(&["init", "-adopt-lineage", "-force"]);
+    assert_eq!(r.last_write("default"), "adopt-lineage");
+    r.write("main.tf", &config(&["a", "b"]));
+    r.ok(&["apply", "-auto-approve"]);
+    r.write("terraform.tfstate", &relineaged(&state, LINEAGE_2));
+    let t = r.fails(&["init", "-adopt-lineage"]);
+    assert!(t.contains("-force"), "{t}");
+    // -force is read by -adopt-lineage only.
+    let t = r.fails(&["init", "-force"]);
+    assert!(t.contains("-force is read by -adopt-lineage only"), "{t}");
+    // Without the providers' schemas the export cannot be compared: refused, nothing changed;
+    // the rollback sync too.
+    let r = Root::new(base.path(), "noschema", &config(&["a"]), db);
+    r.write("terraform.tfstate", &state);
+    r.ok(&["init"]);
+    r.exec(
+        "UPDATE resources SET provider_source = 'provider[\"registry.terraform.io/acme/gone\"]'",
+    );
+    r.write("terraform.tfstate", &relineaged(&state, LINEAGE_2));
+    let t = r.fails(&["init", "-adopt-lineage"]);
+    assert!(
+        t.contains("the providers' schemas are not installed: run `oxid init` once without"),
+        "{t}"
+    );
+    assert_eq!(r.last_write("default"), "import");
+    r.exec("UPDATE runs SET operation = 'apply' WHERE operation = 'import'");
+    let t = r.fails(&["sync"]);
+    assert!(t.contains("run `oxid init` first"), "{t}");
+}
+
+#[test]
+fn adopt_lineage_keeps_the_class_and_needs_oxids_export() {
+    for db in dbs() {
+        adopt_lineage(db);
+    }
+}
+
+// ─── Rows 20 to 22: partial configuration ───
+
+fn partial(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let stub = s3(tfstate(base.path(), &["a"], "default"), &["bkt", "other"]);
+    let tf = format!(
+        "terraform {{\n  backend \"s3\" {{}}\n}}\n{}",
+        config(&["a"])
+    );
+    let mut r = Root::new(base.path(), "app", &tf, db);
+    for (k, v) in AWS {
+        r.set(k, v);
+    }
+    let settings = |bucket: &str| {
+        format!(
+            "bucket = \"{bucket}\"\nkey = \"app.tfstate\"\nregion = \"eu-central-1\"\nuse_path_style = true\nendpoints = {{ s3 = \"{}\" }}\n",
+            stub.url()
+        )
+    };
+    r.write("s3.hcl", &settings("bkt"));
+    r.write("other.hcl", &settings("other"));
+    let (ours, other) = ("-backend-config=s3.hcl", "-backend-config=other.hcl");
+    r.ok(&["init", ours]);
+    assert_eq!(r.last_write("default"), "sync");
+    // Sync: the flags are needed, and must name the same state.
+    let t = r.fails(&["sync"]);
+    assert!(
+        t.contains("state_mismatch") || t.contains("-backend-config"),
+        "{t}"
+    );
+    assert!(t.contains("pass the same -backend-config flags"), "{t}");
+    let t = r.fails(&["sync", other]);
+    assert!(t.contains("-backend-config"), "{t}");
+    r.ok(&["sync", ours]);
+    let t = r.fails(&["sync", "x.tfstate", ours]);
+    assert!(t.contains("omit the file"), "{t}");
+    r.no_changes();
+    // Export and take-over: without the flags refused (backend_changed), with another bucket
+    // refused (state_mismatch), with the same ones checked.
+    let t = r.fails(&["state", "export"]);
+    assert!(
+        t.contains("pass the same -backend-config flags as `oxid init`"),
+        "{t}"
+    );
+    let t = r.fails(&["state", "export", other]);
+    assert!(
+        t.contains("this run's -backend-config flags do not name"),
+        "{t}"
+    );
+    r.stdout(&["state", "export", ours]);
+    let t = r.fails(&["apply", "-auto-approve", ours]);
+    assert!(
+        t.contains("-backend-config is read by -take-over only"),
+        "{t}"
+    );
+    let t = r.fails(&["apply", "-auto-approve", "-take-over"]);
+    assert!(
+        t.contains("pass the same -backend-config flags as `oxid init`"),
+        "{t}"
+    );
+    // Refused by the cross-root guard's source check first (design 0009, 5.2).
+    let t = r.fails(&["apply", "-auto-approve", "-take-over", other]);
+    assert!(t.contains("this root's backend names another state"), "{t}");
+    assert_eq!(r.last_write("default"), "sync");
+    r.ok(&["apply", "-auto-approve", "-take-over", ours]);
+    assert_eq!(r.last_write("default"), "apply");
+}
+
+#[test]
+fn partial_configuration_through_sync_take_over_and_export() {
+    for db in dbs() {
+        partial(db);
+    }
+}
+
+/// A pathless sync whose backend block now names another state is refused (design 0009, 4.3).
+#[test]
+fn pathless_sync_refuses_an_edited_backend_block() {
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let state = tfstate(base.path(), &["a"], "default");
+        let (one, two) = (Store::new(Some(state.clone())), Store::new(Some(state)));
+        let r = Root::new(
+            base.path(),
+            "app",
+            &format!("{}{}", one.backend(), config(&["a"])),
+            db,
+        );
+        r.ok(&["init"]);
+        r.ok(&["sync"]);
+        r.write("main.tf", &format!("{}{}", two.backend(), config(&["a"])));
+        let t = r.fails(&["sync"]);
+        assert!(t.contains("this root's backend names another state"), "{t}");
+        assert_eq!(two.requests(), 1, "read once, then refused");
+    }
+}
+
+/// A backend that accepts and never answers: `apply -take-over` and `state export` refuse with
+/// `backend_changed` within the reader deadline, changing nothing.
+#[test]
+fn a_silent_backend_refuses_take_over_and_export() {
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+        let mut r = Root::new(
+            base.path(),
+            "app",
+            &format!("{}{}", store.backend(), config(&["a"])),
+            db,
+        );
+        r.ok(&["init"]);
+        store.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+        r.set("OXID_TEST_READER_TIMEOUT_SECS", "2");
+        for args in [
+            &["apply", "-auto-approve", "-take-over"][..],
+            &["state", "export"],
+        ] {
+            let started = std::time::Instant::now();
+            let t = r.fails(args);
+            assert!(
+                t.contains("Could not read the Terraform state this configuration names"),
+                "{args:?}:\n{t}"
+            );
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "{args:?}: {:?}",
+                started.elapsed()
+            );
+        }
+        assert_eq!(r.last_write("default"), "sync");
+        let exports = r.query("SELECT id FROM runs WHERE operation = 'state export'");
+        assert!(exports.is_empty(), "{exports:?}");
+    }
+}
+
+// ─── Row 26: two databases, one backend ───
+
+#[test]
+fn take_over_on_sqlite_is_refused_under_ci() {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = Root::new(
+        base.path(),
+        "app",
+        &format!("{}{}", store.backend(), config(&["a"])),
+        false,
+    );
+    r.ok(&["init"]);
+    let atlantis = [
+        ("BASE_REPO_OWNER", "ops0-ai"),
+        ("BASE_REPO_NAME", "infra"),
+        ("PULL_NUM", "7"),
+        ("HEAD_COMMIT", "abc"),
+    ];
+    for env in [&[("CI", "true")][..], &atlantis] {
+        let t = harness::fails(r.run(&["apply", "-auto-approve", "-take-over"], env));
+        assert!(
+            t.contains("-take-over from CI is refused") && t.contains("OXID_DATABASE_URL"),
+            "{t}"
+        );
+        let t = harness::fails(r.run(&["apply", "-auto-approve", "-take-over", "-force"], env));
+        assert!(t.contains("-take-over from CI is refused"), "{t}");
+        assert_eq!(r.last_write("default"), "sync");
+    }
+    let t = r.ok(&["apply", "-auto-approve", "-take-over"]);
+    assert!(
+        t.contains("a SQLite file on this machine only") && t.contains("OXID_DATABASE_URL"),
+        "{t}"
+    );
+    assert_eq!(r.last_write("default"), "apply");
+    // On PostgreSQL (the shared database) CI takes over.
+    if dbs().contains(&true) {
+        let store = Store::new(Some(tfstate(base.path(), &["a"], "pg")));
+        let r = Root::new(
+            base.path(),
+            "pg",
+            &format!("{}{}", store.backend(), config(&["a"])),
+            true,
+        );
+        r.ok(&["init"]);
+        harness::ok(r.run(&["apply", "-auto-approve", "-take-over"], &[("CI", "true")]));
+    }
+}
+
+// ─── Agent mode and sync (design 0009, 4.7) ───
+
+#[test]
+fn agent_syncs_a_mirror_only() {
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let state = tfstate(base.path(), &["a"], "default");
+        let store = Store::new(Some(state.clone()));
+        let tf = |names: &[&str]| format!("{}{}", store.backend(), config(names));
+        let r = Root::new(base.path(), "app", &tf(&["a"]), db);
+        let agent = [("OXID_AGENT_ID", "bot-1")];
+        // Into N and M, without a path: runs.
+        harness::ok(r.run(&["sync"], &agent));
+        store.set(&bumped(&state));
+        harness::ok(r.run(&["sync"], &agent));
+        assert_eq!(r.last_write("default"), "sync");
+        // With a path, or -adopt-lineage: for a human.
+        r.write("s.tfstate", &state);
+        refused_with(
+            &harness::fails(r.run(&["sync", "s.tfstate"], &agent)),
+            "approval_required",
+        );
+        refused_with(
+            &harness::fails(r.run_in(&["sync", "-"], &agent, Some(&state))),
+            "approval_required",
+        );
+        refused_with(
+            &harness::fails(r.run(&["sync", "-adopt-lineage"], &agent)),
+            "approval_required",
+        );
+        // Into a copy: for a human.
+        r.exec("UPDATE runs SET operation = 'import' WHERE operation = 'sync'");
+        refused_with(
+            &harness::fails(r.run(&["sync"], &agent)),
+            "approval_required",
+        );
+        r.ok(&["sync"]);
+        // Into an owned workspace: refused, even when the backend holds oxid's export.
+        r.ok(&["apply", "-auto-approve", "-take-over"]);
+        r.write("main.tf", &tf(&["a", "b"]));
+        r.ok(&["apply", "-auto-approve"]);
+        store.set(&r.stdout(&["state", "export"]));
+        let t = harness::fails(r.run(&["sync"], &agent));
+        assert!(t.contains("oxid owns workspace"), "{t}");
+        assert_eq!(r.last_write("default"), "apply");
+    }
+}
+
+// ─── Real OpenTofu: init -migrate-state, state push ───
+
+/// `tofu init -migrate-state` to a new backend (OpenTofu 1.11.5 gives it a new lineage): before
+/// an oxid apply the backend holds oxid's export, so `init -adopt-lineage` adopts it; after one
+/// it does not, and only -force adopts. Then the rollback through `tofu state push`, and a tofu
+/// apply between a push and a sync refusing the sync.
+#[test]
+fn tofu_migrate_state_and_rollback() {
+    let Some(tofu) = project::tofu() else { return };
+    let tofu_ok = |dir: &Path, args: &[&str]| project::ok(project::run_tofu(&tofu, dir, args));
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let (one, two) = (Store::new(None), Store::new(None));
+        let body = "resource \"terraform_data\" \"a\" {\n  input = \"x\"\n}\n";
+        let r = Root::new(base.path(), "app", body, db);
+        tofu_ok(&r.dir, &["init", "-input=false"]);
+        tofu_ok(&r.dir, &["apply", "-auto-approve", "-input=false"]);
+        r.ok(&["init"]);
+        assert_eq!(r.last_write("default"), "import");
+        // Before an oxid apply: migrated to an http backend, adopted.
+        let local: Value = serde_json::from_str(&r.read("terraform.tfstate")).unwrap();
+        r.write("main.tf", &format!("{}{body}", one.backend()));
+        tofu_ok(
+            &r.dir,
+            &["init", "-migrate-state", "-force-copy", "-input=false"],
+        );
+        let migrated: Value = serde_json::from_str(&one.get()).unwrap();
+        assert_ne!(migrated["lineage"], local["lineage"], "a new lineage");
+        let t = r.ok(&["init", "-adopt-lineage"]);
+        assert!(t.contains("adopted lineage"), "{t}");
+        assert_eq!(r.last_write("default"), "import");
+        // After an oxid apply: migrated again, refused, then -force.
+        let mut tf = format!("{}{}", one.backend(), body.replace("\"x\"", "\"y\""));
+        r.write("main.tf", &tf);
+        r.ok(&["apply", "-auto-approve"]);
+        assert_eq!(r.last_write("default"), "apply");
+        tf = format!("{}{}", two.backend(), body.replace("\"x\"", "\"y\""));
+        r.write("main.tf", &tf);
+        tofu_ok(
+            &r.dir,
+            &["init", "-migrate-state", "-force-copy", "-input=false"],
+        );
+        let t = r.fails(&["init", "-adopt-lineage"]);
+        assert!(t.contains("oxid state list") && t.contains("-force"), "{t}");
+        r.ok(&["init", "-adopt-lineage", "-force"]);
+        assert_eq!(r.last_write("default"), "adopt-lineage");
+        // The rollback: exported, pushed by tofu, synced: a mirror.
+        r.write("oxid.tfstate", &r.stdout(&["state", "export"]));
+        tofu_ok(&r.dir, &["state", "push", "oxid.tfstate"]);
+        tofu_ok(&r.dir, &["plan", "-detailed-exitcode", "-input=false"]);
+        r.ok(&["sync"]);
+        assert_eq!(r.last_write("default"), "sync");
+        refused_with(&r.fails(&["apply", "-auto-approve"]), "mirror_workspace");
+        // Taken over again, an oxid apply, pushed, then a tofu apply before the sync: refused.
+        r.ok(&["apply", "-auto-approve", "-take-over"]);
+        r.write("main.tf", &tf.replace("\"y\"", "\"z\""));
+        r.ok(&["apply", "-auto-approve"]);
+        std::fs::remove_file(r.dir.join("oxid.tfstate")).unwrap();
+        r.write("oxid.tfstate", &r.stdout(&["state", "export"]));
+        tofu_ok(&r.dir, &["state", "push", "oxid.tfstate"]);
+        r.write("main.tf", &tf.replace("\"y\"", "\"w\""));
+        tofu_ok(&r.dir, &["apply", "-auto-approve", "-input=false"]);
+        let t = r.fails(&["sync"]);
+        assert!(t.contains("oxid owns workspace"), "{t}");
+    }
+}
+
+// ─── A released 0.11.2 runner on the same database ───
+
+/// The released 0.11.2 binary (`OXID_PREV_BIN`; skipped without it, or for another version)
+/// reads 0.11.3's records as 0.11.3 does (design 0009, 4.1): nothing to migrate, the same
+/// state, a mirror's apply refused, an `adopt-lineage` workspace owned, a rollback a mirror;
+/// and a two-root database (`net` in `default`, `app` in `stage`) plans as 0.11.3 does.
+#[test]
+fn released_runner_reads_ownership_records() {
+    let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
+        eprintln!("skipped: OXID_PREV_BIN unset (the released 0.11.2 binary)");
+        return;
+    };
+    let version = std::process::Command::new(&prev)
+        .arg("version")
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&version.stdout).starts_with("oxid v0.11.2") {
+        eprintln!("skipped: OXID_PREV_BIN is not oxid 0.11.2 (these records are 0.11.3's)");
+        return;
+    }
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let old = |r: &Root, args: &[&str], env: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(&prev);
+            cmd.current_dir(&r.dir)
+                .args(["-c", ".", "-w", r.state.to_str().unwrap()])
+                .args(args)
+                .env("NO_COLOR", "1")
+                .env("OXID_AGENT_DETECT", "0")
+                .env_remove("OXID_DATABASE_URL")
+                .env_remove("OXID_DATABASE_SCHEMA")
+                .env_remove("OXID_WORKSPACE")
+                .stdin(std::process::Stdio::null());
+            for var in common::CI_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.envs(r.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            cmd.envs(env.iter().copied());
+            cmd.output().unwrap()
+        };
+        // A mirror: nothing to migrate, the same state, its apply refused.
+        let net_store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+        let net = Root::new(
+            base.path(),
+            "net",
+            &format!("{}{}", net_store.backend(), config(&["a"])),
+            db,
+        );
+        net.ok(&["init"]);
+        let t = harness::ok(old(&net, &["state", "migrate", "-dry-run"], &[]));
+        assert!(t.contains("no migration to apply"), "{t}");
+        let listed = old(&net, &["state", "list"], &[]);
+        assert!(listed.status.success(), "{}", text(&listed));
+        assert_eq!(
+            String::from_utf8_lossy(&listed.stdout),
+            net.stdout(&["state", "list"])
+        );
+        let t = harness::fails(old(&net, &["apply", "-auto-approve"], &[]));
+        assert!(t.contains("mirrors"), "{t}");
+        // Two roots on one database: `app` in `stage`, its backend empty.
+        let app_store = Store::new(None);
+        let mut app = Root::new(
+            base.path(),
+            "app",
+            &format!("{}{}", app_store.backend(), config(&["x", "y"])),
+            db,
+        )
+        .sharing(&net);
+        app.set("OXID_WORKSPACE", "stage");
+        app.ok(&["init"]);
+        let o = old(&net, &["plan", "-detailed-exitcode"], &[]);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        let o = old(&app, &["plan", "-detailed-exitcode"], &[]);
+        assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+        assert!(text(&o).contains("2 to add"), "{}", text(&o));
+        // adopt-lineage on an owned workspace: owned for 0.11.2 too (its sync refused).
+        let state = tfstate(base.path(), &["a"], "local");
+        let r = Root::new(base.path(), "owned", &config(&["a"]), db);
+        r.write("terraform.tfstate", &state);
+        r.ok(&["init"]);
+        r.ok(&["taint", "terraform_data.a"]);
+        r.ok(&["untaint", "terraform_data.a"]);
+        r.write("terraform.tfstate", &relineaged(&state, LINEAGE_2));
+        r.ok(&["init", "-adopt-lineage"]);
+        assert_eq!(r.last_write("default"), "adopt-lineage");
+        let t = harness::fails(old(&r, &["sync", "terraform.tfstate"], &[]));
+        assert!(t.contains("oxid owns workspace"), "{t}");
+        harness::ok(old(&r, &["apply", "-auto-approve"], &[]));
+        // A rollback: a mirror for 0.11.2 too.
+        r.write("main.tf", &config(&["a", "b"]));
+        r.ok(&["apply", "-auto-approve"]);
+        r.write("terraform.tfstate", &r.stdout(&["state", "export"]));
+        r.ok(&["sync"]);
+        let t = harness::fails(old(&r, &["apply", "-auto-approve"], &[]));
+        assert!(t.contains("mirrors"), "{t}");
+    }
+}

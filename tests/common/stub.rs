@@ -74,6 +74,24 @@ impl Stub {
                             .unwrap_or(0);
                         let mut body = vec![0; len];
                         reader.read_exact(&mut body).unwrap();
+                        // Go's client (OpenTofu's http backend) may send a chunked body.
+                        let chunked = (headers.iter()).any(|(k, v)| {
+                            k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked")
+                        });
+                        // A chunk at a time, until the empty one.
+                        if chunked {
+                            loop {
+                                let mut size = String::new();
+                                reader.read_line(&mut size).unwrap();
+                                let size = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                                let mut chunk = vec![0; size + 2]; // with its CRLF
+                                reader.read_exact(&mut chunk).unwrap();
+                                body.extend_from_slice(&chunk[..size]);
+                                if size == 0 {
+                                    break;
+                                }
+                            }
+                        }
                         let req = Request {
                             method,
                             path,

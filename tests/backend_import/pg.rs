@@ -50,6 +50,15 @@ fn pg_backend_with_pg_conn_str_and_workspaces() {
         !t.contains(&format!("{user}:{password}@")),
         "no credentials in the output:\n{t}"
     );
+    mirror_flow(&dir, &state, &env, || {
+        let bumped = quote(&bumped(&default));
+        pg_exec(
+            &url,
+            &[format!(
+                "UPDATE \"{schema}\".states SET data = '{bumped}' WHERE name = 'default'"
+            )],
+        );
+    });
     no_changes(&dir, &state, &env);
     let stage_env = [("PG_CONN_STR", url.as_str()), ("TF_WORKSPACE", "stage")];
     let t = ok(oxid(&dir, &state, &["init"], &stage_env));

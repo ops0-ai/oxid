@@ -6,7 +6,7 @@ use crate::harness::*;
 
 /// The HCP API paths a read needs, for organization `org`, workspace `ws` (execution mode
 /// `mode`), token `tok`.
-fn hcp(state: String, mode: &'static str) -> Stub {
+fn hcp(state: std::sync::Arc<std::sync::Mutex<String>>, mode: &'static str) -> Stub {
     let port = std::sync::Arc::new(std::sync::Mutex::new(0u16));
     let p2 = std::sync::Arc::clone(&port);
     let stub = Stub::start(move |r| {
@@ -16,7 +16,7 @@ fn hcp(state: String, mode: &'static str) -> Stub {
             return (405, "text/plain", "WRITE ATTEMPT".into());
         }
         if r.path == "/_archivist/state" {
-            return (200, "application/json", state.clone());
+            return (200, "application/json", state.lock().unwrap().clone());
         }
         if r.header("authorization") != Some("Bearer tok") {
             return (401, "application/json", "{}".into());
@@ -46,7 +46,12 @@ fn hcp(state: String, mode: &'static str) -> Stub {
 #[test]
 fn cloud_block_reads_hcp_read_only() {
     let root = tempfile::tempdir().unwrap();
-    let stub = hcp(tfstate(root.path(), &["a"], "default"), "remote");
+    let object = std::sync::Arc::new(std::sync::Mutex::new(tfstate(
+        root.path(),
+        &["a"],
+        "default",
+    )));
+    let stub = hcp(std::sync::Arc::clone(&object), "remote");
     let host = format!("127.0.0.1:{}", stub.port);
     let tf = format!(
         "terraform {{\n  cloud {{\n    hostname     = \"{host}\"\n    organization = \"org\"\n    workspaces {{\n      name = \"ws\"\n    }}\n  }}\n}}\n{}",
@@ -68,6 +73,10 @@ fn cloud_block_reads_hcp_read_only() {
         t.contains("will not see oxid's changes"),
         "execution-mode note:\n{t}"
     );
+    mirror_flow(&dir, &state, &env, || {
+        let mut o = object.lock().unwrap();
+        *o = bumped(&o);
+    });
     no_changes(&dir, &state, &env);
     let requests = stub.requests();
     assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");

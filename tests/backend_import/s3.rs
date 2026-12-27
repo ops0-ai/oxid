@@ -122,7 +122,11 @@ fn s3_export_and_take_over_refuse_a_newer_terraform_write() {
         ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
     ];
     ok(oxid(&dir, &state, &["init"], &aws));
-    // Unchanged since the import: exported.
+    mirror_flow(&dir, &state, &aws, || {
+        let mut o = object.lock().unwrap();
+        *o = o.as_deref().map(bumped);
+    });
+    // Unchanged since the take-over: exported.
     ok(oxid(&dir, &state, &["state", "export"], &aws));
     // A teammate applies with Terraform: export and take-over are refused, naming both serials.
     let theirs = teammate_write(object.lock().unwrap().as_deref().unwrap());

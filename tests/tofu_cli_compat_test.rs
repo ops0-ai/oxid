@@ -133,11 +133,13 @@ fn tofu_flags_are_accepted() {
             "-no-color",
         ],
     ));
+    // -backend=false opens no state database (design 0009, 8): plan needs an init without it.
     assert!(
-        text(&init).contains("-backend-config is ignored: oxid keeps state in .oxid/oxid.db"),
+        text(&init).contains("-backend-config is ignored with -backend=false"),
         "{}",
         text(&init)
     );
+    ok(oxid(d, &["-chdir=sub", "init", "-input=false"]));
     for refresh in ["-refresh", "-refresh=true", "-refresh=false"] {
         let o = oxid(
             d,
@@ -589,8 +591,11 @@ fn remote_state_of_an_imported_workspace_warns_once() {
         "{t}"
     );
     ok(oxid(d, &["apply", "-auto-approve"]));
+    // Written since: the outputs come from oxid's copy, said once (design 0009, 7).
     let t = text(&ok(oxid(d, &["plan"])));
-    assert!(t.contains("oxid has written that workspace since"), "{t}");
+    let note = "outputs read from oxid workspace \"default\"";
+    assert_eq!(t.matches(note).count(), 1, "{t}");
+    assert!(!t.contains(needle), "{t}");
     // Another state (another lineage) alone: no warning.
     std::fs::write(
         d.join("main.tf"),
