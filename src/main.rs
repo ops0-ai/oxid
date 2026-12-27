@@ -1947,14 +1947,32 @@ impl RemotePath {
     }
 }
 
-/// Where `plan` holds a sensitive output this run read through `terraform_remote_state`
-/// (`executor::eval::remote_state_secrets`), compared value by value in memory (a string
-/// containing one counts): every resource and data source attribute of its planned and prior
-/// objects, and its root outputs. No value leaves memory: only the places.
-fn remote_secret_paths(plan: &executor::engine::PlanSummary) -> Result<Vec<RemotePath>> {
+/// Where a plan holds a sensitive output its run read through `terraform_remote_state`
+/// ([`remote_findings`]), and whether it read every such data source (none deferred or
+/// skipped): only then does a resource it plans unchanged, or an output it evaluates, tell
+/// what that place holds now.
+#[derive(Debug, Clone, Default)]
+struct RemoteFindings {
+    places: Vec<RemotePath>,
+    complete: bool,
+}
+
+/// [`RemoteFindings`] of `plan` (made with `refresh`): every resource and data source
+/// attribute of its planned and prior objects, and its root outputs, compared value by value
+/// in memory with `executor::eval::remote_state_secrets` (a string containing one counts). No
+/// value leaves memory: only the places.
+fn remote_findings(plan: &executor::engine::PlanSummary, refresh: bool) -> Result<RemoteFindings> {
+    let unread = |c: &executor::engine::PlannedChange| {
+        c.address.contains("data.terraform_remote_state.")
+            && (c.planned_state.as_ref()).is_none_or(executor::unknown::contains_unknown)
+    };
+    let complete = refresh && !plan.changes.iter().any(unread);
     let secrets = executor::eval::remote_state_secrets();
     if secrets.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RemoteFindings {
+            places: Vec::new(),
+            complete,
+        });
     }
     let secrets = executor::engine::Secrets::new(&secrets)?;
     let mut out = std::collections::BTreeSet::new();
@@ -1974,53 +1992,133 @@ fn remote_secret_paths(plan: &executor::engine::PlanSummary) -> Result<Vec<Remot
             out.insert(RemotePath::Output(o.name.clone()));
         }
     }
-    Ok(out.into_iter().collect())
+    Ok(RemoteFindings {
+        places: out.into_iter().collect(),
+        complete,
+    })
 }
 
-/// The places of a saved plan being applied ([`remote_secret_paths`] when it was made): its
-/// data sources are not read again, so this run's own are not known.
-static SAVED_REMOTE_PATHS: std::sync::Mutex<Option<Vec<RemotePath>>> = std::sync::Mutex::new(None);
+/// The findings of a saved plan being applied (made with it): its data sources are not read
+/// again, so this run's own are not known.
+static SAVED_REMOTE_FINDINGS: std::sync::Mutex<Option<RemoteFindings>> =
+    std::sync::Mutex::new(None);
 
-/// `provenance` of an apply of `plan` with the [`state::models::REMOTE_SECRET_PATHS`] entry:
-/// the places, and whether the apply is whole (it planned every resource, so older entries
-/// no longer count).
-fn with_remote_paths(
-    mut p: state::models::RunProvenance,
+/// `provenance` of an apply of `plan` with the workspace's current set of places after it
+/// ([`state::models::REMOTE_SECRET_PATHS`]): the recorded set carried forward (moved blocks
+/// renamed), less the places of each resource the plan found unchanged (or data source it
+/// read) and each output it
+/// evaluated, when it read every remote state (what they hold is then known), plus the
+/// plan's own. A resource it creates loses the places an older object there had. A resource
+/// it changes otherwise keeps its old places too: the apply may fail and leave it as it was.
+/// A resource not planned (targeted out) keeps its places.
+async fn with_remote_paths(
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    p: state::models::RunProvenance,
     plan: &executor::engine::PlanSummary,
-    whole: bool,
+    refresh: bool,
 ) -> Result<state::models::RunProvenance> {
-    let saved = SAVED_REMOTE_PATHS
+    use executor::engine::ResourceAction;
+    let saved = SAVED_REMOTE_FINDINGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let paths = match saved {
-        Some(paths) => paths,
-        None => remote_secret_paths(plan)?,
+    let found = match saved {
+        Some(found) => found,
+        None => remote_findings(plan, refresh)?,
     };
-    if let Some(d) = p.details.as_mut().and_then(|d| d.as_object_mut()) {
-        let paths: Vec<_> = paths.iter().map(RemotePath::to_json).collect();
-        d.insert(
-            state::models::REMOTE_SECRET_PATHS.into(),
-            serde_json::json!({ "whole": whole, "paths": paths }),
-        );
-    }
-    Ok(p)
+    let prior = recorded_remote_paths(backend, ws_id).await?;
+    let moved: std::collections::HashMap<&str, &str> = (plan.changes.iter())
+        .filter_map(|c| Some((c.moved_from.as_deref()?, c.address.as_str())))
+        .collect();
+    // A create has no object before it (an older place there is of one destroyed since), and
+    // a failed create leaves none to show.
+    let created = |c: &&executor::engine::PlannedChange| {
+        c.action == ResourceAction::Create && c.moved_from.is_none()
+    };
+    let unchanged = |c: &&executor::engine::PlannedChange| {
+        found.complete
+            && matches!(c.action, ResourceAction::NoOp | ResourceAction::Read)
+            && (c.planned_state.as_ref()).is_some_and(|s| !executor::unknown::contains_unknown(s))
+    };
+    let known: std::collections::HashSet<&str> = (plan.changes.iter())
+        .filter(|c| created(c) || unchanged(c))
+        .map(|c| c.address.as_str())
+        .collect();
+    let evaluated: std::collections::HashSet<&str> = match found.complete {
+        true => (plan.outputs.iter())
+            .filter(|o| o.value_known)
+            .map(|o| o.name.as_str())
+            .collect(),
+        false => Default::default(),
+    };
+    let mut set: std::collections::BTreeSet<RemotePath> = (prior.into_iter())
+        .map(|place| match place {
+            RemotePath::Attribute(a, path) => match moved.get(a.as_str()) {
+                Some(to) => RemotePath::Attribute(to.to_string(), path),
+                None => RemotePath::Attribute(a, path),
+            },
+            other => other,
+        })
+        .filter(|place| match place {
+            RemotePath::Attribute(a, _) => !known.contains(a.as_str()),
+            RemotePath::Output(o) => !evaluated.contains(o.as_str()),
+        })
+        .collect();
+    set.extend(found.places);
+    Ok(with_place_set(p.clone(), &set).unwrap_or(p))
 }
 
-/// The places the workspace's runs recorded ([`with_remote_paths`]): the newest entry and
-/// the older ones back to the newest whole apply's, which planned every resource then (so a
-/// place a later whole apply no longer found stops counting). A targeted apply planned only
-/// part, so the entries before it still count.
-async fn recorded_remote_paths(backend: &dyn StateBackend, ws_id: &str) -> Result<Vec<RemotePath>> {
-    let mut out = Vec::new();
-    for entry in backend.remote_secret_records(ws_id).await? {
-        let paths = entry["paths"].as_array().into_iter().flatten();
-        out.extend(paths.filter_map(RemotePath::from_json));
-        if entry["whole"] == true {
-            break;
-        }
+/// `p` with `set` as its [`state::models::REMOTE_SECRET_PATHS`] entry.
+fn with_place_set(
+    mut p: state::models::RunProvenance,
+    set: &std::collections::BTreeSet<RemotePath>,
+) -> Option<state::models::RunProvenance> {
+    let d = p.details.as_mut()?.as_object_mut()?;
+    let paths: Vec<_> = set.iter().map(RemotePath::to_json).collect();
+    d.insert(
+        state::models::REMOTE_SECRET_PATHS.into(),
+        serde_json::json!({ "paths": paths }),
+    );
+    Some(p)
+}
+
+/// `provenance` of a state edit that moves rows (`moves`: from, to) or removes them
+/// (`removed`), with the workspace's places carried: renamed, or dropped. Unchanged when
+/// no place is recorded. The edit's run counts only once it wrote (`RUN_WROTE`), so a failed
+/// one leaves the set as it was.
+async fn with_places_edited(
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    p: state::models::RunProvenance,
+    moves: &[(String, String)],
+    removed: &[String],
+) -> Result<state::models::RunProvenance> {
+    let recorded = recorded_remote_paths(backend, ws_id).await?;
+    if recorded.is_empty() {
+        return Ok(p);
     }
-    Ok(out)
+    let set: std::collections::BTreeSet<RemotePath> = (recorded.into_iter())
+        .filter_map(|place| match place {
+            RemotePath::Attribute(a, _) if removed.contains(&a) => None,
+            RemotePath::Attribute(a, path) => match moves.iter().find(|(from, _)| *from == a) {
+                Some((_, to)) => Some(RemotePath::Attribute(to.clone(), path)),
+                None => Some(RemotePath::Attribute(a, path)),
+            },
+            other => Some(other),
+        })
+        .collect();
+    Ok(with_place_set(p.clone(), &set).unwrap_or(p))
+}
+
+/// The workspace's current set of places ([`with_remote_paths`]): the newest record's.
+async fn recorded_remote_paths(backend: &dyn StateBackend, ws_id: &str) -> Result<Vec<RemotePath>> {
+    let entry = backend
+        .remote_secret_record(ws_id)
+        .await?
+        .unwrap_or_default();
+    let paths = entry["paths"].as_array().into_iter().flatten();
+    Ok(paths.filter_map(RemotePath::from_json).collect())
 }
 
 /// The instance key of `address` as state JSON writes `index`: a number or a string.
@@ -5707,6 +5805,7 @@ async fn cmd_plan(
             trace_id: p.trace_id.clone(),
         };
         let keys = state::keys::write_keys(&*backend, &ws.id).await?;
+        let found = remote_findings(&plan, opts.refresh)?;
         let mut saved = SavedPlan {
             oxid_version: env!("CARGO_PKG_VERSION").to_string(),
             workspace: ws.name.clone(),
@@ -5724,9 +5823,8 @@ async fn cmd_plan(
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
             revision: revision::current().map(|c| c.revision),
             secrets: Vec::new(),
-            remote_secret_paths: (remote_secret_paths(&plan)?.iter())
-                .map(RemotePath::to_json)
-                .collect(),
+            remote_secret_paths: (found.places.iter()).map(RemotePath::to_json).collect(),
+            remote_reads_complete: found.complete,
             allow_stale_for: match cli.allow_stale {
                 // -allow-stale is not carried: it names no address.
                 true => Vec::new(),
@@ -5786,7 +5884,7 @@ async fn cmd_plan(
     if json
         && plan_json_has_sensitive(
             &output::formatter::plan_json(&plan),
-            !remote_secret_paths(&plan)?.is_empty(),
+            !remote_findings(&plan, opts.refresh)?.places.is_empty(),
         )
     {
         refuse_secret_output("`oxid plan --json`")?;
@@ -5923,9 +6021,11 @@ struct SavedPlan<P> {
     secrets: Vec<String>,
     /// Where the plan holds a remote state's sensitive output ([`remote_secret_paths`]):
     /// places, no values. Agent mode refuses `show -json` of it, and its apply records them.
-    /// None in a plan file made before 0.11.3.
     #[serde(default)]
     remote_secret_paths: Vec<serde_json::Value>,
+    /// The plan read every remote state ([`RemoteFindings`]).
+    #[serde(default)]
+    remote_reads_complete: bool,
     /// What `-allow-stale-for` let through when it was made: (address, the run that last wrote
     /// it). Apply lets each through again, as Terraform carries a plan's options, but only over
     /// that same writer (not `-allow-stale`, which names no address).
@@ -6193,11 +6293,14 @@ fn read_plan_bytes(
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
     saved.made_by = saved.made_by.map(provenance::sanitize_plan_maker);
     executor::eval::note_run_secrets(&saved.secrets);
-    *SAVED_REMOTE_PATHS.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-        (saved.remote_secret_paths.iter())
+    *SAVED_REMOTE_FINDINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(RemoteFindings {
+        places: (saved.remote_secret_paths.iter())
             .filter_map(RemotePath::from_json)
             .collect(),
-    );
+        complete: saved.remote_reads_complete,
+    });
     saved.sha256 = file.sha256;
     if let Some(origin) = origin {
         origin.made_by = saved.made_by.clone();
@@ -6683,9 +6786,10 @@ async fn cmd_apply(
             };
             if let Some(locks) = locks {
                 let stored = hold_run_locks(&*backend, &locks, async {
-                    let whole = plan_opts.targets.is_empty() && plan_opts.excludes.is_empty();
+                    let provenance = run_provenance(origin.as_ref());
                     let provenance =
-                        with_remote_paths(run_provenance(origin.as_ref()), &plan, whole)?;
+                        with_remote_paths(&*backend, &ws.id, provenance, &plan, plan_opts.refresh)
+                            .await?;
                     let run = begin_run(&*backend, &ws.id, operation, 0, &provenance).await?;
                     let stored = store_outputs(
                         &workspace,
@@ -6836,8 +6940,9 @@ async fn cmd_apply(
             return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
         }
         output::json_ui::set_applying(&plan);
-        let whole = plan_opts.targets.is_empty() && plan_opts.excludes.is_empty();
-        let mut provenance = with_remote_paths(run_provenance(origin.as_ref()), &plan, whole)?;
+        let provenance = run_provenance(origin.as_ref());
+        let mut provenance =
+            with_remote_paths(&*backend, &ws.id, provenance, &plan, plan_opts.refresh).await?;
         // The pin this apply advances, if it succeeds (team-trust T5).
         if let (true, Some(pin), Some(to)) = (
             advancing && plan_opts.targets.is_empty() && plan_opts.excludes.is_empty(),
@@ -8365,25 +8470,6 @@ struct Sync<'a> {
     rollback: Option<String>,
 }
 
-/// Whether workspace `ws` was exported (`oxid state export`) after its last write, the run
-/// `last_write`.
-async fn exported_since(
-    backend: &dyn StateBackend,
-    ws: &state::models::Workspace,
-    last_write: &str,
-) -> Result<bool> {
-    // Newest first: an export met before the last write is after it.
-    for r in backend.list_runs(&ws.id, 100).await? {
-        if r.id == last_write {
-            return Ok(false);
-        }
-        if r.operation == "state export" && r.status == "succeeded" {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Whether `sync` may write `source` into `ws`: refused when oxid wrote
 /// the workspace since (unless the rollback matched), when the state is another one, or
 /// older; and, without a file, when this root's backend names another state than the one the
@@ -8405,7 +8491,7 @@ async fn sync_allowed(
     if let Some((run, op)) = owned.filter(|(id, _)| !rolled_back(id)) {
         // An export since oxid's last write raised the workspace serial to its own: a later
         // serial of its lineage in the backend is a Terraform write after it.
-        let exported = sync.pathless && exported_since(backend, ws, run).await?;
+        let exported = sync.pathless && backend.exported_after(&ws.id, run).await?;
         let ours = exported && source.lineage.as_deref() == Some(ws.lineage.as_str());
         let why = match source.serial.filter(|_| ours) {
             Some(serial) if serial > ws.serial.max(0) as u64 => format!(
@@ -9432,7 +9518,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                     return Err(record_refusal(&*backend, &ws.id, OPERATION, None, e).await);
                 }
                 let n = rows.len() as i32;
-                let run = begin_run(&*backend, &ws.id, OPERATION, n, &run_provenance(None)).await?;
+                let provenance =
+                    with_places_edited(&*backend, &ws.id, run_provenance(None), &[], &addresses)
+                        .await?;
+                let run = begin_run(&*backend, &ws.id, OPERATION, n, &provenance).await?;
                 // One transaction, each delete checked against the version just read, with
                 // its history row.
                 let writes: Vec<state::models::BatchWrite> = rows
@@ -9507,8 +9596,15 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
                 // In a run, as every state write (design 0008, 22.5); the moves' history rows
                 // carry it.
                 let n = moves.len() as i32;
-                let run =
-                    begin_run(&*backend, &ws.id, "state mv", n, &run_provenance(None)).await?;
+                let provenance = with_places_edited(
+                    &*backend,
+                    &ws.id,
+                    run_provenance(None),
+                    &pairs(&moves),
+                    &[],
+                )
+                .await?;
+                let run = begin_run(&*backend, &ws.id, "state mv", n, &provenance).await?;
                 let moved = backend
                     .move_resources(&ws.id, &moves, state::lock::process_holder())
                     .await;

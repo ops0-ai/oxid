@@ -31,6 +31,9 @@ fn gcs_prefix_layout_and_token() {
                 "application/json",
                 r#"{"error":{"code":404,"message":"The specified bucket does not exist.","errors":[{"message":"The specified bucket does not exist.","domain":"global","reason":"notFound"}]}}"#.into(),
             ),
+            // A 404 that does not say the object is missing: failed closed.
+            p if p.starts_with("/storage/v1/b/empty/") => (404, "text/plain", String::new()),
+            p if p.starts_with("/storage/v1/b/brace/") => (404, "application/json", "{}".into()),
             p if p.ends_with("alt=media") => (
                 404,
                 "text/html; charset=UTF-8",
@@ -73,4 +76,17 @@ fn gcs_prefix_layout_and_token() {
     let t = fails(oxid(&dir4, &state4, &["init"], &[]));
     assert!(t.contains("bucket \"gone\" does not exist"), "{t}");
     assert!(!state4.join("oxid.db").exists());
+    for bucket in ["empty", "brace"] {
+        let (dir5, state5) = project(
+            root.path(),
+            &format!("app-{bucket}"),
+            &at(bucket, "x", "gtok"),
+        );
+        let t = fails(oxid(&dir5, &state5, &["init"], &[]));
+        assert!(
+            t.contains("404") && t.contains("without saying the object is missing"),
+            "{t}"
+        );
+        assert!(!state5.join("oxid.db").exists());
+    }
 }

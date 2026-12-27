@@ -2467,15 +2467,27 @@ impl StateBackend for PostgresBackend {
         .await?)
     }
 
-    async fn remote_secret_records(&self, workspace_id: &str) -> Result<Vec<serde_json::Value>> {
+    async fn remote_secret_record(&self, workspace_id: &str) -> Result<Option<serde_json::Value>> {
         Ok(sqlx::query_scalar(&format!(
             "SELECT provenance_json -> '{REMOTE_SECRET_PATHS}' FROM runs
              WHERE workspace_id = $1 AND ({RUN_WROTE})
                AND jsonb_typeof(provenance_json -> '{REMOTE_SECRET_PATHS}') = 'object'
-             ORDER BY started_at DESC LIMIT 500"
+             ORDER BY started_at DESC LIMIT 1"
         ))
         .bind(workspace_id)
-        .fetch_all(&self.pool)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn exported_after(&self, workspace_id: &str, run_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM runs e, runs w
+               WHERE w.id = $2 AND e.workspace_id = $1 AND e.operation = 'state export'
+                 AND e.status = 'succeeded' AND e.started_at > w.started_at)",
+        )
+        .bind(workspace_id)
+        .bind(run_id)
+        .fetch_one(&self.pool)
         .await?)
     }
 

@@ -310,3 +310,54 @@ fn an_encrypted_workspace_seals_a_multi_line_remote_secret() {
         }
     }
 }
+
+/// `oxid state mv` carries the recorded places to the new address, and `state rm` drops them:
+/// a row moved keeps being refused, and a new object at a removed address, written without
+/// the secret, is not. Before, the place stayed at the old address, so `show -json` printed
+/// the moved row's secret, and refused the new one.
+#[test]
+fn state_mv_and_rm_carry_the_recorded_places() {
+    for pg in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let tf = format!("{REMOTE}resource \"terraform_data\" \"a\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\n");
+        let r = Root::new(base.path(), "app", &tf, pg);
+        r.write("producer.tfstate", &producer(SECRET));
+        r.ok(&["init"]);
+        r.ok(&["apply", "-auto-approve"]);
+        r.ok(&["state", "mv", "terraform_data.a", "terraform_data.b"]);
+        refused(&r, &["show", "-json"]);
+        r.ok(&["state", "rm", "terraform_data.b"]);
+        r.write(
+            "main.tf",
+            "resource \"terraform_data\" \"b\" {\n  input = \"plain\"\n}\n",
+        );
+        r.ok(&["apply", "-auto-approve"]);
+        let t = harness::ok(r.run(&["show", "-json"], &AGENT));
+        assert!(t.contains("plain"), "{t}");
+    }
+}
+
+/// An apply whose plan read no remote state (`-refresh=false`), with the resource that copies
+/// the secret failing ("still unknown during apply") while another is created, keeps the
+/// recorded places. Before, it recorded none, and `show -json` printed the secret.
+#[test]
+fn an_apply_that_read_no_remote_state_keeps_the_places() {
+    for pg in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let tf = format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\n");
+        let r = Root::new(base.path(), "app", &tf, pg);
+        r.write("producer.tfstate", &producer(SECRET));
+        r.ok(&["init"]);
+        r.ok(&["apply", "-auto-approve"]);
+        r.write(
+            "main.tf",
+            &format!("{tf}resource \"terraform_data\" \"other\" {{}}\n"),
+        );
+        let t = r.fails(&["apply", "-auto-approve", "-refresh=false"]);
+        assert!(t.contains("still unknown during apply"), "{t}");
+        assert!(r
+            .addresses("default")
+            .contains(&"terraform_data.other".to_string()));
+        refused(&r, &["show", "-json"]);
+    }
+}

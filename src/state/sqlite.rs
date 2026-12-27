@@ -857,21 +857,38 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
-    async fn remote_secret_records(&self, workspace_id: &str) -> Result<Vec<serde_json::Value>> {
+    async fn remote_secret_record(&self, workspace_id: &str) -> Result<Option<serde_json::Value>> {
         let workspace_id = workspace_id.to_string();
         self.call(move |conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT json_extract(provenance_json, '$.{REMOTE_SECRET_PATHS}') FROM runs
-                 WHERE workspace_id = ?1 AND ({RUN_WROTE})
-                   AND json_type(provenance_json, '$.{REMOTE_SECRET_PATHS}') = 'object'
-                 ORDER BY started_at DESC, rowid DESC LIMIT 500"
-            ))?;
-            let rows = stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))?;
-            let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(rows
-                .iter()
-                .filter_map(|j| serde_json::from_str(j).ok())
-                .collect())
+            let found: Option<String> = conn
+                .query_row(
+                    &format!(
+                        "SELECT json_extract(provenance_json, '$.{REMOTE_SECRET_PATHS}') FROM runs
+                         WHERE workspace_id = ?1 AND ({RUN_WROTE})
+                           AND json_type(provenance_json, '$.{REMOTE_SECRET_PATHS}') = 'object'
+                         ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                    ),
+                    params![workspace_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.and_then(|j| serde_json::from_str(&j).ok()))
+        })
+        .await
+    }
+
+    async fn exported_after(&self, workspace_id: &str, run_id: &str) -> Result<bool> {
+        let (workspace_id, run_id) = (workspace_id.to_string(), run_id.to_string());
+        self.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM runs e, runs w
+                   WHERE w.id = ?2 AND e.workspace_id = ?1 AND e.operation = 'state export'
+                     AND e.status = 'succeeded'
+                     AND (e.started_at > w.started_at
+                          OR (e.started_at = w.started_at AND e.rowid > w.rowid)))",
+                params![workspace_id, run_id],
+                |r| r.get(0),
+            )?)
         })
         .await
     }
