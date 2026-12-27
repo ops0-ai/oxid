@@ -209,6 +209,26 @@ fn test_pg_reader_that_never_answers_times_out() {
     }
 }
 
+/// `OXID_BACKEND_READ_TIMEOUT=500ms` is said as 500ms. Before, "within 0s".
+#[test]
+fn test_a_reader_timeout_under_a_second_is_said_as_it_is() {
+    let port = silent_listener();
+    let config = format!(
+        "terraform {{\n  backend \"pg\" {{\n    conn_str = \
+         \"postgres://127.0.0.1:{port}/tfstate?sslmode=disable\"\n  }}\n}}\n"
+    );
+    let p = Project::new(&Db::Sqlite, &config);
+    let cmd = &mut p.cmd(&["init"], &[("OXID_BACKEND_READ_TIMEOUT", "500ms")]);
+    let (o, _) = run_within(cmd, Duration::from_secs(60));
+    let out = project::text(&o);
+    assert!(
+        out.contains(&format!(
+            "backend \"pg\": no answer from 127.0.0.1:{port}/tfstate within 500ms"
+        )),
+        "{out}"
+    );
+}
+
 fn init_within(p: &Project, env: &[(&str, &str)]) -> (Output, Duration) {
     let secs = READER_SECS.to_string();
     let mut env = env.to_vec();

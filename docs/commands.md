@@ -965,7 +965,10 @@ another Terraform workspace is selected (`TF_WORKSPACE` or `.terraform/environme
 the backend holds no state while oxid holds one (imported from a file or standard input). After an export was pushed and oxid changed the
 state again, the next export is refused the same way. `oxid state export -force` exports anyway,
 for a human only (refused in agent mode). `oxid apply -take-over` runs the same check just before
-it takes over (`-force` too); it is one read, not a lock on the backend. `oxid state pull` is
+it takes over (`-force` too); it is one read, not a lock on the backend. It writes nothing to the
+backend, so the Terraform workspace selected does not matter to it: it reads the one the
+workspace was imported from (or the one `TF_WORKSPACE` names), as `oxid sync` does.
+`oxid state pull` is
 this same command writing to stdout: it runs the check, records a `state export` run and raises
 oxid's serial to the one it wrote; use `oxid state list` or `oxid show` only to look. A workspace imported by oxid 0.10
 has its own random lineage: its first push needs `tofu state push -force`. An empty workspace

@@ -283,26 +283,29 @@ fn another_repository_is_another_root() {
 
 /// One repository through an SSH host alias (`git@github-work:`) in the second checkout: still
 /// refused (oxid cannot tell an alias from another host), but the message names the origin URL
-/// as the fix, not OXID_WORKSPACE.
+/// as the fix, not OXID_WORKSPACE. Also with the directory typed in another case, which is one
+/// root (before, that named OXID_WORKSPACE).
 #[test]
 fn an_ssh_host_alias_names_the_origin_as_the_fix() {
-    let base = tempfile::tempdir().unwrap();
-    let one = repo(base.path(), "one", Some("git@github.com:acme/infra.git"));
-    let two = repo(base.path(), "two", Some("git@github-work:acme/infra.git"));
-    let a = root(base.path(), "one", &config(&["a"]), false);
-    let mut b = root(base.path(), "two", &config(&["a", "b"]), false).sharing(&a);
-    b.set("GIT_CEILING_DIRECTORIES", base.path().to_str().unwrap());
-    commit(&one);
-    commit(&two);
-    a.ok(&["init"]);
-    a.ok(&["apply", "-auto-approve"]);
-    let t = b.fails(&["apply", "-auto-approve"]);
-    assert!(
-        t.contains("same repository through different hosts")
-            && t.contains("git remote set-url origin")
-            && !t.contains("Set OXID_WORKSPACE"),
-        "{t}"
-    );
+    for (pa, pb) in [("one", "two"), ("one/net", "two/NET")] {
+        let base = tempfile::tempdir().unwrap();
+        let one = repo(base.path(), "one", Some("git@github.com:acme/infra.git"));
+        let two = repo(base.path(), "two", Some("git@github-work:acme/infra.git"));
+        let a = root(base.path(), pa, &config(&["a"]), false);
+        let mut b = root(base.path(), pb, &config(&["a", "b"]), false).sharing(&a);
+        b.set("GIT_CEILING_DIRECTORIES", base.path().to_str().unwrap());
+        commit(&one);
+        commit(&two);
+        a.ok(&["init"]);
+        a.ok(&["apply", "-auto-approve"]);
+        let t = b.fails(&["apply", "-auto-approve"]);
+        assert!(
+            t.contains("same repository through different hosts")
+                && t.contains("git remote set-url origin")
+                && !t.contains("Set OXID_WORKSPACE"),
+            "{pb}: {t}"
+        );
+    }
 }
 
 /// The same root through an `https` and a `git@` remote, its directory typed in another case:
@@ -361,6 +364,43 @@ fn a_committed_move_is_accepted_by_a_whole_apply() {
     network.ok(&["plan"]);
     network.ok(&["apply", "-auto-approve"]);
     assert_eq!(network.addresses("default"), ["terraform_data.n"]);
+}
+
+/// Roots `b` and `d` of one repository on one workspace, `d` wrote last; `git mv d e`: `b`, there
+/// all along, is not where `d` went, so its apply is refused as its plan is, staged and
+/// committed, and `d`'s resource stays. Before, the apply destroyed it. `e` takes over by a
+/// whole apply.
+#[test]
+fn a_root_that_was_there_before_is_not_a_move() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = repo(base.path(), "repo", Some(REPO));
+    let db = Root::new(base.path(), "db", "", false);
+    let at = |path: &str, names: &[&str]| {
+        let mut r = root(base.path(), path, &config(names), false).sharing(&db);
+        r.set("GIT_CEILING_DIRECTORIES", base.path().to_str().unwrap());
+        r
+    };
+    let (b, d) = (at("repo/b", &["b"]), at("repo/d", &["d"]));
+    commit(&dir);
+    d.ok(&["init"]);
+    d.ok(&["apply", "-auto-approve"]);
+    let (recorded, now) = (format!("{ID} d"), format!("{ID} b"));
+    git(&dir, &["mv", "d", "e"]);
+    for committed in [false, true] {
+        if committed {
+            commit(&dir);
+        }
+        other_root(&b.fails(&["plan"]), &recorded, &now);
+        other_root(&b.fails(&["apply", "-auto-approve"]), &recorded, &now);
+        assert_eq!(b.addresses("default"), ["terraform_data.d"], "{committed}");
+    }
+    let e = at("repo/e", &["d", "e"]);
+    commit(&dir);
+    e.ok(&["apply", "-auto-approve"]);
+    assert_eq!(
+        b.addresses("default"),
+        ["terraform_data.d", "terraform_data.e"]
+    );
 }
 
 /// A root whose old directory is still there (a copy, not a move) cannot take over by applying.

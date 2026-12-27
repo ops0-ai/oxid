@@ -165,3 +165,41 @@ fn s3_export_and_take_over_refuse_a_newer_terraform_write() {
     let t = fails(oxid(&dir, &state, &["state", "export"], &aws));
     assert!(t.contains("The backend settings changed"), "{t}");
 }
+
+/// An S3 refusal is said by its HTTP status, code and message: not the SDK's dump of the
+/// response, whose body and headers hold request ids. Before, the whole response was in it.
+#[test]
+fn s3_error_is_its_code_and_message() {
+    let root = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_| {
+        (
+            403,
+            "application/xml",
+            "<Error><Code>AccessDenied</Code><Message>Access Denied</Message>\
+             <RequestId>REQ-0XID</RequestId><HostId>HOST-0XID</HostId></Error>"
+                .into(),
+        )
+    });
+    let tf = format!(
+        "terraform {{\n  backend \"s3\" {{\n    bucket = \"bkt\"\n    key    = \"app.tfstate\"\n    region = \"eu-central-1\"\n    use_path_style = true\n    endpoints = {{ s3 = \"{}\" }}\n  }}\n}}\n{}",
+        stub.url(),
+        config(&["a"])
+    );
+    let (dir, state) = project(root.path(), "app", &tf);
+    let aws = [
+        ("AWS_ACCESS_KEY_ID", "AKIABASE"),
+        ("AWS_SECRET_ACCESS_KEY", "base"),
+        ("AWS_REGION", "eu-central-1"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_CONFIG_FILE", "/dev/null"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+    ];
+    let t = fails(oxid(&dir, &state, &["init"], &aws));
+    assert!(
+        t.contains("service error (HTTP 403) AccessDenied: Access Denied"),
+        "{t}"
+    );
+    for dumped in ["REQ-0XID", "HOST-0XID", "<Error>", "headers", "SdkBody"] {
+        assert!(!t.contains(dumped), "{dumped}: {t}");
+    }
+}
