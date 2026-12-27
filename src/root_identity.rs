@@ -83,7 +83,10 @@ pub enum Remote {
 /// trailing `.git`; Azure DevOps' ssh form written as its https form.
 pub fn normalise_remote(url: &str) -> Remote {
     let url = url.split(['?', '#']).next().unwrap_or_default();
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:") {
+    if url
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+    {
         return Remote::Local;
     }
     let (authority, path) = match url.split_once("://") {

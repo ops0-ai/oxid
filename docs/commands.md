@@ -310,6 +310,14 @@ New in 0.10.0. As in OpenTofu, with one difference:
 
 `--log-file` is unchanged and independent of them.
 
+#### `OXID_BACKEND_READ_TIMEOUT`
+
+New in 0.11.3. How long one read of a Terraform backend may take (`init`, `import tfstate`,
+`sync`, `apply -take-over`, `state export`, `terraform_remote_state`), its retries and the
+download of the state included. The default is 60 seconds; a duration such as `90s` or `10m`
+raises it for a large state on a slow link. A value that is not a duration is ignored with a
+warning.
+
 #### `OXID_PROVIDER_RPC_TIMEOUT`
 
 New in 0.11.2. How long oxid waits for a provider to answer a call other than

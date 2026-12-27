@@ -75,7 +75,8 @@ after any configuration error) and create nothing. `-backend=false` still rewrit
 
 `oxid init` installs providers and modules and imports the configuration's Terraform state into
 oxid's state database. It reads the state; it never writes or locks the Terraform backend. Every
-backend read gives up after 60 seconds, naming the backend and its endpoint, never credentials.
+backend read gives up after 60 seconds, naming the backend and its endpoint, never credentials
+([`OXID_BACKEND_READ_TIMEOUT`](commands.md#oxid_backend_read_timeout) raises it for a large state).
 
 | Where the state is | What oxid reads |
 |---|---|
@@ -431,8 +432,10 @@ uploaded with `file`, an HTTPS clone with a token, or a key the machine image al
 Upgrade every runner that shares a database together. 0.11.3 needs no schema migration, and 0.11.2
 and 0.11.3 runners can share one database: 0.11.2 reads 0.11.3's mirrors as mirrors and refuses to
 apply to them. But 0.11.2 still imports a remote backend as a writable copy, and does not run the
-cross-root guard, so a 0.11.2 runner left behind can write where 0.11.3 would refuse. The
-behaviour changes are listed in the [CHANGELOG](../CHANGELOG.md).
+cross-root guard, so a 0.11.2 runner left behind can write where 0.11.3 would refuse. A 0.11.2
+run records no root either, so the guard compares the next 0.11.3 run with the last 0.11.3 one:
+a workspace a 0.11.2 runner wrote from another root may be refused until that root applies with
+0.11.3. The behaviour changes are listed in the [CHANGELOG](../CHANGELOG.md).
 
 ## Upgrading from oxid 0.10
 

@@ -3329,6 +3329,19 @@ fn decide_root(
     Ok(())
 }
 
+/// Two identities of one root in one repository whose origin URLs differ only in their host.
+fn same_repo_other_host(a: &root_identity::RootIdentity, b: &root_identity::RootIdentity) -> bool {
+    let repo_path = |r: &str| {
+        r.strip_prefix("url:")
+            .and_then(|r| r.split_once('/'))
+            .map(|(_, p)| p.to_string())
+    };
+    a.path == b.path
+        && a.repo != b.repo
+        && repo_path(&a.repo).is_some()
+        && repo_path(&a.repo) == repo_path(&b.repo)
+}
+
 /// The guard's refusal (`state_mismatch`), naming both roots.
 fn other_root(ws: &state::models::Workspace, p: &Pending) -> anyhow::Error {
     let shown = |r: &root_identity::RootIdentity| match r.path.as_str() {
@@ -3338,12 +3351,18 @@ fn other_root(ws: &state::models::Workspace, p: &Pending) -> anyhow::Error {
     state::error::Refused::with_details(
         "state_mismatch",
         format!(
-            "Workspace \"{}\" was last written from {}, and this is {}. Set OXID_WORKSPACE for \
-             this root. If the root moved, commit the move and apply the whole configuration \
-             from its new place. Nothing was changed.",
+            "Workspace \"{}\" was last written from {}, and this is {}. {} Nothing was changed.",
             ws.name,
             shown(&p.recorded),
-            shown(&p.now)
+            shown(&p.now),
+            if same_repo_other_host(&p.recorded, &p.now) {
+                "Both name the same repository through different hosts (an SSH host alias such \
+                 as git@github-work:): give every checkout the same origin URL with `git remote \
+                 set-url origin URL`."
+            } else {
+                "Set OXID_WORKSPACE for this root. If the root moved, commit the move and apply \
+                 the whole configuration from its new place."
+            }
         ),
         serde_json::json!({ "workspace": ws.name, "recorded": p.recorded, "now": p.now }),
     )
