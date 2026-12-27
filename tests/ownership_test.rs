@@ -392,6 +392,16 @@ fn partial(db: bool) {
     assert!(t.contains("pass the same -backend-config flags"), "{t}");
     let t = r.fails(&["sync", other]);
     assert!(t.contains("-backend-config"), "{t}");
+    // Flags naming a key that holds no state: they name a state that does not exist.
+    r.write(
+        "none.hcl",
+        &settings("bkt").replace("app.tfstate", "none.tfstate"),
+    );
+    let t = r.fails(&["sync", "-backend-config=none.hcl"]);
+    assert!(
+        t.contains("which holds no Terraform state") && !t.contains("tofu state pull"),
+        "{t}"
+    );
     r.ok(&["sync", ours]);
     let t = r.fails(&["sync", "x.tfstate", ours]);
     assert!(t.contains("omit the file"), "{t}");
@@ -419,9 +429,14 @@ fn partial(db: bool) {
         t.contains("pass the same -backend-config flags as `oxid init`"),
         "{t}"
     );
-    // Refused by the cross-root guard's source check first (design 0009, 5.2).
+    // Refused by the cross-root guard's source check first (design 0009, 5.2), naming the
+    // flags, not OXID_WORKSPACE.
     let t = r.fails(&["apply", "-auto-approve", "-take-over", other]);
-    assert!(t.contains("this root's backend names another state"), "{t}");
+    assert!(
+        t.contains("this run's -backend-config flags do not name")
+            && !t.contains("Set OXID_WORKSPACE for this root"),
+        "{t}"
+    );
     assert_eq!(r.last_write("default"), "sync");
     r.ok(&["apply", "-auto-approve", "-take-over", ours]);
     assert_eq!(r.last_write("default"), "apply");
@@ -654,7 +669,65 @@ fn tofu_migrate_state_and_rollback() {
         r.write("main.tf", &tf.replace("\"y\"", "\"w\""));
         tofu_ok(&r.dir, &["apply", "-auto-approve", "-input=false"]);
         let t = r.fails(&["sync"]);
-        assert!(t.contains("oxid owns workspace"), "{t}");
+        assert!(
+            t.contains("oxid owns workspace") && t.contains("Terraform wrote it since"),
+            "{t}"
+        );
+        // The way the refusal names: Terraform's changes imported, pushed again, synced.
+        let pulled = project::run_tofu(&tofu, &r.dir, &["state", "pull"]);
+        assert!(pulled.status.success(), "{}", text(&pulled));
+        let pulled = String::from_utf8(pulled.stdout).unwrap();
+        harness::ok(r.run_in(&["import", "tfstate", "-force", "-"], &[], Some(&pulled)));
+        std::fs::remove_file(r.dir.join("oxid.tfstate")).unwrap();
+        r.write("oxid.tfstate", &r.stdout(&["state", "export"]));
+        tofu_ok(&r.dir, &["state", "push", "oxid.tfstate"]);
+        r.ok(&["sync"]);
+        assert_eq!(r.last_write("default"), "sync");
+    }
+}
+
+/// OpenTofu's state names `registry.opentofu.org/hashicorp/random`, the lock file `oxid init`
+/// writes `registry.terraform.io/hashicorp/random`: one provider. The export loads its schema
+/// and keeps the state's address for every resource of it (one oxid created too), and the
+/// rollback's sync finds the schemas installed.
+#[test]
+fn rollback_of_a_state_on_the_opentofu_registry() {
+    let Some(tofu) = project::tofu() else { return };
+    let tofu_ok = |dir: &Path, args: &[&str]| project::ok(project::run_tofu(&tofu, dir, args));
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let body = "terraform {\n  required_providers {\n    random = { source = \"hashicorp/random\", version = \"3.7.2\" }\n  }\n}\nresource \"random_id\" \"x\" {\n  byte_length = 4\n}\n";
+        let r = Root::new(base.path(), "app", body, db);
+        tofu_ok(&r.dir, &["init", "-input=false"]);
+        tofu_ok(&r.dir, &["apply", "-auto-approve", "-input=false"]);
+        // A copy without OpenTofu's lock file: oxid's names the other registry.
+        std::fs::remove_file(r.dir.join(".terraform.lock.hcl")).unwrap();
+        std::fs::remove_dir_all(r.dir.join(".terraform")).unwrap();
+        r.ok(&["init"]);
+        assert!(r
+            .read(".terraform.lock.hcl")
+            .contains("registry.terraform.io/hashicorp/random"));
+        let more = format!("{body}resource \"random_id\" \"y\" {{\n  byte_length = 4\n}}\n");
+        r.write("main.tf", &more);
+        r.ok(&["apply", "-auto-approve"]);
+        let t = r.ok(&["state", "export", "-out=oxid.tfstate"]);
+        assert!(!t.contains("cannot load the schema"), "{t}");
+        let exported: Value = serde_json::from_str(&r.read("oxid.tfstate")).unwrap();
+        for res in exported["resources"].as_array().unwrap() {
+            assert_eq!(
+                res["provider"], "provider[\"registry.opentofu.org/hashicorp/random\"]",
+                "{res}"
+            );
+        }
+        std::fs::rename(
+            r.dir.join("terraform.tfstate"),
+            r.dir.join("pre-oxid.tfstate"),
+        )
+        .unwrap();
+        std::fs::rename(r.dir.join("oxid.tfstate"), r.dir.join("terraform.tfstate")).unwrap();
+        r.ok(&["sync"]);
+        assert_eq!(r.last_write("default"), "sync");
+        refused_with(&r.fails(&["apply", "-auto-approve"]), "mirror_workspace");
     }
 }
 

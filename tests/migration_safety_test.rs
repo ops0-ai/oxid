@@ -141,7 +141,9 @@ fn export_and_take_over_refuse_a_newer_terraform_write() {
         p.write(".terraform/environment", "other");
         let t = p.fails(&["state", "export"]);
         assert!(
-            t.contains("Terraform workspace \"other\" is selected"),
+            t.contains("Terraform workspace \"other\" is selected")
+                && t.contains("`tofu workspace select default`")
+                && !t.contains("Pass -force to go ahead"),
             "{t}"
         );
         // TF_WORKSPACE too, with OXID_WORKSPACE naming where oxid's state is.

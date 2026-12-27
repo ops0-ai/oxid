@@ -92,10 +92,14 @@ detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
   `show -json` of a state with a sensitive output or attribute, and `show -json PLANFILE` and
   `plan --json` when the plan holds a sensitive value (a marked one, or a value equal to one of
   the run's secrets, such as a sensitive output read through `terraform_remote_state`), and any
-  form of `output` whose value contains a marked attribute's or a sensitive output's value. `oxid
-  output` alone otherwise shows `<sensitive>`, and plain `plan` is allowed. A secret oxid holds
-  no mark for, or one changed on the way (`base64encode(var.pw)` in an output not marked
-  sensitive), still shows.
+  form of `output` whose value contains a marked attribute's or a sensitive output's value. A
+  sensitive output read through `terraform_remote_state` and copied into a resource or an
+  output is not marked, so in a workspace not encrypted each run records a digest of it, and
+  `show -json` and every form of `output` are refused when a value they would print is equal to
+  one. `oxid output` alone otherwise shows `<sensitive>`, and plain `plan` is allowed. A secret
+  oxid holds no mark for, or one changed on the way (`base64encode(var.pw)` in an output not
+  marked sensitive, a remote state secret inside a longer string, or one an encrypted
+  workspace's state holds), still shows.
 
 From 0.11.3, `oxid sync` without a file runs in agent mode into a new workspace or a mirror,
 keeping a mirror current from the configured backend; into a workspace oxid owns it is refused

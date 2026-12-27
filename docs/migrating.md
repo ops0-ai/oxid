@@ -69,7 +69,8 @@ does not run yet stops the run with an error naming it, before it changes anythi
 [compatibility](compatibility.md#not-supported-yet).
 
 `oxid plan`, `apply`, `refresh` and `destroy` before `oxid init` are refused (`not_initialized`,
-after any configuration error) and create nothing. `-backend=false` still rewrites
+after any configuration error) and create nothing. On PostgreSQL they create oxid's tables in an
+empty schema and fail with "No default workspace" ([commands](commands.md)). `-backend=false` still rewrites
 `.terraform/modules/modules.json`: see [side by side](#4-running-side-by-side-oxid-sync).
 
 ## 2. Import the state with `oxid init`
@@ -145,7 +146,7 @@ export TF_TOKEN_app_terraform_io="..."     # or `tofu login`: oxid reads credent
 oxid init
 ```
 
-- The workspace is `workspaces { name }` (a different `TF_WORKSPACE` is refused), `prefix` plus the workspace name, or with `workspaces { tags }` or `project`, the one `TF_WORKSPACE` names (without it, the one named like the oxid workspace).
+- The workspace is `workspaces { name }` (a different `TF_WORKSPACE` is refused), `prefix` plus the workspace name, or with `workspaces { tags }` or `project`, the one `TF_WORKSPACE` names (without it, the one named like the oxid workspace; for the oxid workspace `default`, `TF_WORKSPACE` is required and `init` is refused without it, as in `TF_WORKSPACE=app-prod oxid init`).
 - `organization` and `hostname` may come from `TF_CLOUD_ORGANIZATION` and `TF_CLOUD_HOSTNAME`.
   The token goes only to the configured host: API requests follow no redirects, and the state download, which may be redirected once over https, is sent without it.
 - When the HCP workspace runs plans and applies in HCP (execution mode `remote` or `agent`),
@@ -239,14 +240,19 @@ done
 Later commands read the Terraform workspace the import recorded (`OXID_WORKSPACE=app-prod oxid
 sync` reads `default`). oxid guards against one root writing another's workspace by
 mistake. Each run records its root: the repository (its normalised `origin`, or its first commit
-without one) and the directory in it, never the remote's URL as given. Before any provider call,
-plan, apply, refresh, destroy, taint, untaint, `import ADDRESS ID` and the state edits compare:
+without one) and the directory in it, never the remote's URL as given. Plan, apply, refresh,
+destroy, taint, untaint, `import ADDRESS ID` and the state edits compare, before anything is
+written:
 
 1. the state source, offline: the backend settings as written (without the environment or URL
    queries), or a local state file's lineage. Another state is refused (`state_mismatch`);
 2. where that cannot tell, the root that wrote last. From a different root, any apply that
    changes something is refused, a plan only when it deletes, replaces or forgets, and every
    other command at once (`state_mismatch`, naming both roots and `OXID_WORKSPACE`).
+
+The first comparison, and the second for commands other than plan and apply, come before any
+provider call. Plan and apply decide the second one on the plan, so their data sources are read
+and their changes planned first; nothing is applied or written before the refusal.
 
 A root moved with `git mv` and committed is accepted by a whole apply from its new place, which
 records it there. Outside git, and for workspaces only 0.11.2 or older wrote, nothing is
@@ -410,7 +416,9 @@ refused, naming these two moves.
 
 The last `oxid sync` (without a file) makes the workspace a mirror again when the backend holds
 exactly oxid's export and oxid wrote nothing since; the run records `rollback: true`. A Terraform
-apply between the push and the sync keeps it refused. It needs the providers' schemas (`oxid
+apply between the push and the sync keeps it refused, naming the serial the backend holds and
+oxid's: since that state holds oxid's changes, `tofu state pull | oxid import tfstate -force -`,
+then the push and the sync again, hand it back. It needs the providers' schemas (`oxid
 init`), and agent mode refuses it.
 
 Terraform 1.5 plans an in-place update after the push of each resource with a sensitive

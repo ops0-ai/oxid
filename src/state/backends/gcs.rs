@@ -38,12 +38,17 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
     url.path_segments_mut()
         .map_err(|_| anyhow::anyhow!("backend \"gcs\": bad endpoint"))?
         .pop_if_empty()
-        .extend([bucket, "o", &object]);
+        .push(bucket);
+    let bucket_url = url.clone();
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("backend \"gcs\": bad endpoint"))?
+        .extend(["o", &object]);
     url.set_query(Some("alt=media"));
     let token = crate::cloud_auth::gcp::access_token(settings, &[READ_SCOPE])
         .await
         .context("backend \"gcs\": no Google credentials")?;
-    let mut req = super::client(false)?.get(url).bearer_auth(token);
+    let client = super::client(false)?;
+    let mut req = client.get(url).bearer_auth(&token);
     if let Some(key) = text(settings, "encryption_key") {
         let b64 = base64::engine::general_purpose::STANDARD;
         let raw = b64
@@ -66,7 +71,26 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
                 .await
                 .context("backend \"gcs\": reading the state")?,
         ),
-        404 => None,
+        // No object is no state; no bucket is an error, as in OpenTofu ("bucket doesn't exist").
+        404 => {
+            let mut meta = bucket_url;
+            meta.set_query(Some("fields=name"));
+            let found = client
+                .get(meta)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .with_context(|| format!("backend \"gcs\": reading bucket {bucket} failed"))?
+                .status();
+            match found.as_u16() {
+                200 => None,
+                404 => bail!(
+                    "backend \"gcs\": bucket \"{bucket}\" does not exist, so {source} cannot be \
+                     read. Nothing was imported."
+                ),
+                _ => bail!("backend \"gcs\": reading bucket {bucket} returned {found}"),
+            }
+        }
         401 | 403 => bail!(
             "backend \"gcs\": reading {source} was refused ({status}): the credentials cannot \
              read this bucket"

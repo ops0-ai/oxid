@@ -1,6 +1,6 @@
 //! The gcs reader against a local stub (design 0008, 5.2.2): the
 //! `<prefix>/<workspace>.tfstate` layout through `storage_custom_endpoint`, a bearer token
-//! from `access_token`, 403 refused.
+//! from `access_token`, 403 refused, a missing object no state and a missing bucket an error.
 
 use crate::harness::*;
 
@@ -24,16 +24,20 @@ fn gcs_prefix_layout_and_token() {
             "/storage/v1/b/bkt/o/envs%2Fapp%2Fstage.tfstate?alt=media" => {
                 (200, "application/json", stage.clone())
             }
+            "/storage/v1/b/bkt?fields=name" => {
+                (200, "application/json", r#"{"name":"bkt"}"#.into())
+            }
             _ => (404, "application/json", "{}".into()),
         }
     });
-    let backend = |token: &str| {
+    let at = |bucket: &str, prefix: &str, token: &str| {
         format!(
-            "terraform {{\n  backend \"gcs\" {{\n    bucket = \"bkt\"\n    prefix = \"envs/app\"\n    access_token = \"{token}\"\n    storage_custom_endpoint = \"{}/storage/v1/\"\n  }}\n}}\n{}",
+            "terraform {{\n  backend \"gcs\" {{\n    bucket = \"{bucket}\"\n    prefix = \"{prefix}\"\n    access_token = \"{token}\"\n    storage_custom_endpoint = \"{}/storage/v1/\"\n  }}\n}}\n{}",
             stub.url(),
             config(&["a"])
         )
     };
+    let backend = |token: &str| at("bkt", "envs/app", token);
     let (dir, state) = project(root.path(), "app", &backend("gtok"));
     let t = ok(oxid(&dir, &state, &["init"], &[]));
     assert!(t.contains("gs://bkt/envs/app/default.tfstate"), "{t}");
@@ -51,4 +55,13 @@ fn gcs_prefix_layout_and_token() {
     let t = fails(oxid(&dir2, &state2, &["init"], &[]));
     assert!(t.contains("403"), "{t}");
     assert!(!state2.join("oxid.db").exists());
+    // No object in the bucket: no state yet. No bucket: refused, nothing created (before, read
+    // as no state, and a new workspace oxid owned).
+    let (dir3, state3) = project(root.path(), "app3", &at("bkt", "none", "gtok"));
+    let t = ok(oxid(&dir3, &state3, &["init"], &[]));
+    assert!(t.contains("No Terraform state"), "{t}");
+    let (dir4, state4) = project(root.path(), "app4", &at("gone", "x", "gtok"));
+    let t = fails(oxid(&dir4, &state4, &["init"], &[]));
+    assert!(t.contains("bucket \"gone\" does not exist"), "{t}");
+    assert!(!state4.join("oxid.db").exists());
 }

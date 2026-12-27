@@ -63,7 +63,7 @@ pub async fn workspaces(backend_type: &str, settings: &Settings) -> Result<Vec<S
 }
 
 /// How long one reader call may take, its retries (the S3 SDK's, a pg connect) included: 60 s,
-/// as the http readers' client timeout, or `OXID_BACKEND_READ_TIMEOUT` (`90s`, `10m`) for a large
+/// or `OXID_BACKEND_READ_TIMEOUT` (`90s`, `10m`) for a large
 /// state on a slow link; in debug builds `OXID_TEST_READER_TIMEOUT_SECS`.
 pub fn reader_timeout() -> std::time::Duration {
     if let Ok(v) = std::env::var("OXID_BACKEND_READ_TIMEOUT") {
@@ -288,7 +288,9 @@ pub(crate) fn switch(settings: &Settings, name: &str) -> Result<Option<bool>> {
 pub(crate) fn client(insecure: bool) -> Result<reqwest::Client> {
     let b = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(60))
+        // After the reader's deadline, so a stall ends with the deadline's message (naming the
+        // backend, its endpoint and the time), not the client's "operation timed out".
+        .timeout(reader_timeout() + std::time::Duration::from_secs(5))
         .user_agent(concat!("oxid/", env!("CARGO_PKG_VERSION")))
         .danger_accept_invalid_certs(insecure);
     #[cfg(debug_assertions)]

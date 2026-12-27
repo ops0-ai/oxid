@@ -2467,6 +2467,17 @@ impl StateBackend for PostgresBackend {
         .await?)
     }
 
+    async fn workspace_secret_digests(&self, workspace_id: &str) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT jsonb_array_elements_text(provenance_json -> 'secret_digests')
+             FROM runs WHERE workspace_id = $1
+               AND jsonb_typeof(provenance_json -> 'secret_digests') = 'array'",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn holder_renewed_since(
         &self,
         workspace_id: &str,

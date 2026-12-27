@@ -732,7 +732,10 @@ mode) and `human_only_command` (`state encryption rotate-key`, `rekey`, `disable
 `encryption_value_invalid` ([encryption at rest](encryption.md#fail-closed)); `write_not_permitted`
 and `migration_required` ([enforced writes](postgresql.md#enforced-writes-setup-roles-and-writer-logins));
 `state_mismatch`, `mirror_workspace` and `backend_changed` ([migrating](migrating.md)); 0.11.3
-adds `not_initialized` (plan, apply, refresh or destroy before `oxid init`) and raises
+adds `not_initialized` (plan, apply, refresh or destroy before `oxid init` on SQLite, where
+nothing is created; on PostgreSQL, whose database counts as there, the first such command
+creates oxid's tables in an empty schema and then fails with "No default workspace": run `oxid
+init` first there too) and raises
 `sensitive_output` (agent mode, [agents](agents.md)). `src/agent/codes.rs` holds the full table,
 and many of its codes are not raised
 yet: rely on the ones above. A backend oxid cannot import from is refused as `unsupported`. Error messages are masked with the run's secrets.

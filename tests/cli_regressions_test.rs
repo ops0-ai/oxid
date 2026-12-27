@@ -3202,6 +3202,25 @@ resource "local_file" "f" {
     assert!(t.contains("(1 issue)"), "{t}");
 }
 
+/// `drift` of a state imported from OpenTofu skips its data sources, as plan does: no
+/// "in state but not in config", no read of a data source as a managed resource.
+#[test]
+fn drift_skips_imported_data_sources() {
+    let dir = project(
+        "data \"terraform_remote_state\" \"p\" {\n  backend = \"local\"\n  config  = { path = \"p.tfstate\" }\n}\nresource \"terraform_data\" \"a\" {\n  input = data.terraform_remote_state.p.outputs.v\n}\n",
+    );
+    let producer = r#"{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"aaaa","outputs":{"v":{"value":"x","type":"string"}},"resources":[]}"#;
+    std::fs::write(dir.path().join("p.tfstate"), producer).unwrap();
+    // As OpenTofu 1.11.5 wrote it for this configuration.
+    let state = r#"{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"b77adbd0-cc6f-f079-816d-a3dd15452e7e","outputs":{},"resources":[{"mode":"data","type":"terraform_remote_state","name":"p","provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[{"schema_version":0,"attributes":{"backend":"local","config":{"value":{"path":"p.tfstate"},"type":["object",{"path":"string"}]},"defaults":null,"outputs":{"value":{"v":"x"},"type":["object",{"v":"string"}]},"workspace":null},"sensitive_attributes":[]}]},{"mode":"managed","type":"terraform_data","name":"a","provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[{"schema_version":0,"attributes":{"id":"0f174dcf-5e88-e116-351b-c20b390ec795","input":{"value":"x","type":"string"},"output":{"value":"x","type":"string"},"triggers_replace":null},"sensitive_attributes":[],"dependencies":["data.terraform_remote_state.p"]}]}],"check_results":null}"#;
+    std::fs::write(dir.path().join("terraform.tfstate"), state).unwrap();
+    ok(oxid(dir.path(), &["init"]));
+    let o = oxid(dir.path(), &["drift"]);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{t}");
+    assert!(!t.contains("data.terraform_remote_state.p"), "{t}");
+}
+
 /// `watch` reads `elapsed_seconds`, as Terraform and OpenTofu write it.
 #[test]
 fn watch_reads_elapsed_seconds() {

@@ -977,20 +977,25 @@ fn provider_configuration(p: &str) -> &str {
 /// resource's): on the resource, or for instances of a provider `for_each` configuration on
 /// every instance, as OpenTofu writes them. A short source names either default registry
 /// (`hashicorp/random` written by oxid next to `registry.opentofu.org/hashicorp/random`
-/// imported from tofu): written as the OpenTofu one, which tofu reads. `Err` when instances
-/// are of two configurations (keys left out), a state OpenTofu refuses to read ("Provider
-/// instance field conflict in state").
-fn settle_providers(r: &mut TfStateResource) -> Result<(), String> {
+/// imported from tofu): written as the OpenTofu one, which tofu reads, when this resource or
+/// another one names that provider (`namespace/type`, in `opentofu`, see [`opentofu_named`])
+/// on registry.opentofu.org: the state keeps the address it had. `Err` when instances are of
+/// two configurations (keys left out), a state OpenTofu refuses to read ("Provider instance
+/// field conflict in state").
+fn settle_providers(
+    r: &mut TfStateResource,
+    opentofu: &std::collections::HashSet<String>,
+) -> Result<(), String> {
     let resource = std::mem::take(&mut r.provider);
     for i in &mut r.instances {
         if i.provider.as_deref().is_none_or(str::is_empty) {
             i.provider = Some(resource.clone());
         }
     }
-    let opentofu = (r.instances.iter()).any(|i| i.provider_of(r).contains(OPENTOFU_PROVIDER_HOST));
     for p in r.instances.iter_mut().filter_map(|i| i.provider.as_mut()) {
-        if opentofu {
-            *p = p.replace(DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST);
+        for name in opentofu {
+            let default = format!("{DEFAULT_PROVIDER_HOST}/{name}\"");
+            *p = p.replace(&default, &format!("{OPENTOFU_PROVIDER_HOST}/{name}\""));
         }
     }
     let keyed = r
@@ -1018,6 +1023,27 @@ fn settle_providers(r: &mut TfStateResource) -> Result<(), String> {
         r.instances.iter_mut().for_each(|i| i.provider = None);
     }
     Ok(())
+}
+
+/// The providers (`namespace/type`, lowercase) some instance of `resources` names on
+/// registry.opentofu.org (`provider["registry.opentofu.org/hashicorp/random"]`), for
+/// [`settle_providers`].
+fn opentofu_named<'a>(
+    resources: impl Iterator<Item = &'a TfStateResource>,
+) -> std::collections::HashSet<String> {
+    let prefix = format!("{OPENTOFU_PROVIDER_HOST}/");
+    let mut out = std::collections::HashSet::new();
+    for r in resources {
+        for i in &r.instances {
+            let p = i.provider_of(r).to_ascii_lowercase();
+            if let Some((_, rest)) = p.split_once(&prefix) {
+                if let Some((name, _)) = rest.split_once('"') {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Where a mark's path points while it is walked: into a block of the resource schema, a
@@ -1513,7 +1539,8 @@ impl TfState {
                 skip_destroy: false,
                 identity: None,
             });
-            settle_providers(&mut self.resources[at]).map_err(|e| {
+            let opentofu = opentofu_named(self.resources.iter());
+            settle_providers(&mut self.resources[at], &opentofu).map_err(|e| {
                 anyhow::anyhow!("Cannot export this state faithfully; nothing was written:\n  {e}")
             })?;
         }
@@ -1675,23 +1702,25 @@ impl TfState {
             );
             grouped.entry(key).or_default().push(instance);
         }
-        let resources: Vec<TfStateResource> = grouped
+        let mut resources: Vec<TfStateResource> = grouped
             .into_iter()
-            .map(|((module, mode, resource_type, name), instances)| {
-                let mut r = TfStateResource {
+            .map(
+                |((module, mode, resource_type, name), instances)| TfStateResource {
                     module: (!module.is_empty()).then_some(module),
                     mode,
                     resource_type,
                     name,
                     provider: String::new(),
                     instances,
-                };
-                if let Err(e) = settle_providers(&mut r) {
-                    problems.push(e);
-                }
-                r
-            })
+                },
+            )
             .collect();
+        let opentofu = opentofu_named(resources.iter());
+        for r in &mut resources {
+            if let Err(e) = settle_providers(r, &opentofu) {
+                problems.push(e);
+            }
+        }
         if !problems.is_empty() {
             anyhow::bail!(
                 "Cannot export this state faithfully; nothing was written:\n  {}",

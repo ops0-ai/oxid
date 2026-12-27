@@ -229,6 +229,27 @@ fn test_a_reader_timeout_under_a_second_is_said_as_it_is() {
     );
 }
 
+/// An http reader whose server never answers, with a deadline past a minute: the deadline's
+/// message, naming the backend, its endpoint and the time. Before, the HTTP client's own 60 s
+/// timeout fired first ("error sending request", "operation timed out").
+#[test]
+fn test_http_reader_stall_past_a_minute_names_the_deadline() {
+    let port = silent_listener();
+    let config = format!(
+        "terraform {{\n  backend \"http\" {{\n    address = \"http://127.0.0.1:{port}/state\"\n  }}\n}}\n"
+    );
+    let p = Project::new(&Db::Sqlite, &config);
+    let cmd = &mut p.cmd(&["init"], &[("OXID_BACKEND_READ_TIMEOUT", "61s")]);
+    let (o, _) = run_within(cmd, Duration::from_secs(120));
+    let out = project::text(&o);
+    assert!(
+        out.contains(&format!(
+            "backend \"http\": no answer from http://127.0.0.1:{port}/state within 61s"
+        )),
+        "{out}"
+    );
+}
+
 fn init_within(p: &Project, env: &[(&str, &str)]) -> (Output, Duration) {
     let secs = READER_SECS.to_string();
     let mut env = env.to_vec();

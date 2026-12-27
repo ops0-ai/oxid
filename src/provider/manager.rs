@@ -293,6 +293,25 @@ impl ProviderManager {
         self.cache.is_locked(&key)
     }
 
+    /// The source to install or load for the provider a state records as `source` (no
+    /// alias): `source` when the lock file records it, else its twin on the other default
+    /// registry when the lock file records that (OpenTofu's state names
+    /// `registry.opentofu.org/hashicorp/random`, oxid's lock file `registry.terraform.io/...`:
+    /// one provider, as OpenTofu takes them); `None` when neither is locked.
+    pub fn locked_source(&self, source: &str) -> Result<Option<String>> {
+        use crate::state::models::{DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST};
+        if self.is_locked(source)? {
+            return Ok(Some(source.to_string()));
+        }
+        let key = self.instance_key(source)?;
+        let twin = match key.split_once('/') {
+            Some((DEFAULT_PROVIDER_HOST, rest)) => format!("{OPENTOFU_PROVIDER_HOST}/{rest}"),
+            Some((OPENTOFU_PROVIDER_HOST, rest)) => format!("{DEFAULT_PROVIDER_HOST}/{rest}"),
+            _ => return Ok(None),
+        };
+        Ok(self.is_locked(&twin)?.then_some(twin))
+    }
+
     /// Ensure a provider is installed and verified (downloaded, or re-hashed from the cache).
     /// The lock file address `source` is locked under (`host/namespace/type`).
     pub fn lock_address(&self, source: &str) -> Result<String> {
