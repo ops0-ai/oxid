@@ -1193,11 +1193,13 @@ impl Reseal {
 
 /// After the n-th committed batch of a re-encryption: the lock renewal and the interrupt
 /// handling of [`crate::state::lock::hold_key_change`] run (a backend's batches may never wait
-/// otherwise, as SQLite's), and an interrupt or a lost lock stops the change here, where a
-/// later run resumes it.
+/// otherwise, as SQLite's), a renewal in flight is waited for, and an interrupt or a lost lock
+/// stops the change here, where a later run resumes it.
 pub async fn batch_done(n: usize) -> anyhow::Result<()> {
     batch_fault(n);
+    // The heartbeat starts a renewal now due, and the next batch waits for its answer.
     tokio::task::yield_now().await;
+    crate::state::lock::renewal_settled().await;
     match crate::state::lock::stop_requested() {
         true => Err(crate::state::lock::Interrupted.into()),
         false => Ok(()),

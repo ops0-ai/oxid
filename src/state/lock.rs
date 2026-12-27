@@ -267,6 +267,36 @@ pub fn stop_requested() -> bool {
     STOP.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Set while [`hold`]'s heartbeat waits on a lock renewal; [`RENEWAL_DONE`] wakes on its end.
+static RENEWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the heartbeat's next renewal is due, while it runs and has not given up.
+static RENEWAL_DUE: std::sync::Mutex<Option<tokio::time::Instant>> = std::sync::Mutex::new(None);
+static RENEWAL_DONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Returns once no lock renewal is due or in flight. The heartbeat runs on the work's task, so
+/// a renewal only progresses while the work waits: a key change waits here between batches
+/// (see `crypto::batch_done`), or a batch that blocks the thread could start before the
+/// renewal got its answer (or before the timer that starts it fired), and the lease lapse.
+pub async fn renewal_settled() {
+    loop {
+        let done = RENEWAL_DONE.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        let due = *RENEWAL_DUE.lock().unwrap_or_else(|p| p.into_inner());
+        let overdue = due.is_some_and(|d| tokio::time::Instant::now() >= d);
+        if !overdue && !RENEWING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        done.await;
+    }
+}
+
+/// Record when the next renewal is due (`None`: none will be), waking [`renewal_settled`].
+fn renewal_due(due: Option<tokio::time::Instant>) {
+    *RENEWAL_DUE.lock().unwrap_or_else(|p| p.into_inner()) = due;
+    RENEWAL_DONE.notify_waiters();
+}
+
 /// Woken on a run's first interrupt.
 static INTERRUPT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -448,6 +478,32 @@ pub async fn hold_key_change<T>(
     hold(backend, lock_ids, ttl_secs, true, work).await
 }
 
+/// [`RENEWING`] for its lifetime, also where the heartbeat is dropped mid-renewal.
+struct Renewing;
+
+impl Renewing {
+    fn start() -> Self {
+        RENEWING.store(true, std::sync::atomic::Ordering::SeqCst);
+        Renewing
+    }
+}
+
+impl Drop for Renewing {
+    fn drop(&mut self) {
+        RENEWING.store(false, std::sync::atomic::Ordering::SeqCst);
+        RENEWAL_DONE.notify_waiters();
+    }
+}
+
+/// The heartbeat's [`RENEWAL_DUE`]: cleared however it ends.
+struct Heartbeat;
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        renewal_due(None);
+    }
+}
+
 async fn hold<T>(
     backend: &dyn super::backend::StateBackend,
     lock_ids: &[String],
@@ -465,6 +521,8 @@ async fn hold<T>(
                             // The locks' expiry is at most a TTL after the last renewal that succeeded (or after
                             // they were taken, just before this).
         let mut renewed = tokio::time::Instant::now();
+        let _due = Heartbeat;
+        renewal_due(Some(renewed + period));
         // The wall clock too: the monotonic one may not count a machine's sleep.
         let mut renewed_at = std::time::SystemTime::now();
         loop {
@@ -475,15 +533,20 @@ async fn hold<T>(
             // and a failed try (a database blip) is retried. Then the run stops rather than go
             // on unprotected.
             let limit = renewed + period * 3;
+            let renewing = Renewing::start();
             let failed = loop {
                 let sent = tokio::time::Instant::now();
                 let renew = async {
-                    // Test hooks (debug builds): the database hangs, or refuses.
+                    // Test hooks (debug builds): the database hangs, or refuses, or is slow.
                     if crate::executor::test_fault("hang-renew", "run") {
                         std::future::pending::<()>().await;
                     }
                     if crate::executor::test_fault("fail-renew", "run") {
                         anyhow::bail!("injected renewal failure");
+                    }
+                    // Or answers after a second (a new pool connection, a far database).
+                    if crate::executor::test_fault("slow-renew", "run") {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
                     backend.renew_locks(lock_ids, ttl_secs).await
                 };
@@ -492,6 +555,7 @@ async fn hold<T>(
                     Ok(Ok(())) => {
                         // The database's new expiry is at least a TTL after this was sent.
                         renewed = sent;
+                        renewal_due(Some(sent + period));
                         renewed_at = std::time::SystemTime::now();
                         break None;
                     }
@@ -520,6 +584,10 @@ async fn hold<T>(
                     }
                 }
             };
+            if failed.is_some() {
+                renewal_due(None);
+            }
+            drop(renewing);
             if let Some(e) = failed {
                 let e = e.context(
                     "the state locks could not be renewed, so other runs may take them over; no new \

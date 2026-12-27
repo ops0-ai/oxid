@@ -694,8 +694,9 @@ fn test_enable_existing_workspace_resumes_postgres() {
 }
 
 /// A key change keeps its leased workspace lock however long it runs: renewed between batches,
-/// also where a batch waits on nothing (SQLite's). Before, a re-encryption longer than the lease
-/// let it expire, and another run could write rows sealed with the key being replaced.
+/// also where a batch waits on nothing (SQLite's) and a renewal answers after the next batch
+/// would start (it is waited for). Before, a re-encryption longer than the lease let it expire,
+/// and another run could write rows sealed with the key being replaced.
 fn key_change_keeps_its_lease(db: &Db) {
     let (mut p, _) = project(db);
     p.unset_env("OXID_STATE_PASSPHRASE");
@@ -722,7 +723,11 @@ fn key_change_keeps_its_lease(db: &Db) {
             &[
                 ("OXID_TEST_LOCK_TTL_SECS", ttl),
                 ("OXID_TEST_BATCH_SECS", batch),
-                ("OXID_TEST_FAULT", "slow-encryption-batch:all"),
+                // Each renewal answers after a second: later than the next batch would start.
+                (
+                    "OXID_TEST_FAULT",
+                    "slow-encryption-batch:all,slow-renew:run",
+                ),
             ],
         )
         .stdout(std::process::Stdio::null())
