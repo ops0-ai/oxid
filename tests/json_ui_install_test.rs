@@ -142,10 +142,14 @@ fn test_json_ui_streams_opentofu_messages() {
     let done = of_type(&msgs, "apply_complete");
     assert_eq!(done.len(), 2);
     assert_eq!(done[0]["hook"]["id_key"], "id");
-    assert!(done[0]["@message"]
-        .as_str()
-        .unwrap()
-        .contains("Creation complete after 0s [id="));
+    // Any duration: a slow runner takes a second or more.
+    let msg = done[0]["@message"].as_str().unwrap();
+    assert!(
+        regex::Regex::new(r"Creation complete after \d+s \[id=")
+            .unwrap()
+            .is_match(msg),
+        "{msg}"
+    );
     let summary = of_type(&msgs, "change_summary");
     assert_eq!(
         summary.last().unwrap()["@message"],
