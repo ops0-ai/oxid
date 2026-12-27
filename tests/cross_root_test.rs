@@ -477,3 +477,30 @@ fn partial_configurations_of_two_environments() {
         assert_eq!(staging.addresses("default"), ["terraform_data.s"]);
     }
 }
+
+/// A recorded root that was never committed (it exists on disk, git tracks nothing there) is
+/// not a moved root: another root's plan and apply both refuse, and nothing is destroyed.
+/// Likewise a root that was committed and is still on disk though untracked now.
+#[test]
+fn an_uncommitted_root_is_not_a_move() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = repo(base.path(), "repo", Some(REPO));
+    let a = root(base.path(), "repo/a", &config(&["a"]), false);
+    let mut b = root(base.path(), "repo/b", &config(&["b"]), false).sharing(&a);
+    b.set("GIT_CEILING_DIRECTORIES", base.path().to_str().unwrap());
+    git(&dir, &["add", "b", ".gitignore"]);
+    git(&dir, &["commit", "-q", "-m", "b only"]);
+    a.ok(&["init"]);
+    a.ok(&["apply", "-auto-approve"]);
+    let (recorded, now) = (format!("{ID} a"), format!("{ID} b"));
+    other_root(&b.fails(&["plan"]), &recorded, &now);
+    other_root(&b.fails(&["apply", "-auto-approve"]), &recorded, &now);
+    assert_eq!(a.addresses("default"), ["terraform_data.a"]);
+    // Committed, then removed from the index but left on disk: still a root, not a move.
+    git(&dir, &["add", "a"]);
+    git(&dir, &["commit", "-q", "-m", "a"]);
+    git(&dir, &["rm", "-q", "--cached", "-r", "a"]);
+    git(&dir, &["commit", "-q", "-m", "untrack a"]);
+    other_root(&b.fails(&["apply", "-auto-approve"]), &recorded, &now);
+    assert_eq!(a.addresses("default"), ["terraform_data.a"]);
+}

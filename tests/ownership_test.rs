@@ -755,3 +755,171 @@ fn released_runner_reads_ownership_records() {
         assert!(t.contains("mirrors"), "{t}");
     }
 }
+
+/// The content rule compares content, not the order a writer lists it in: a state OpenTofu
+/// wrote with `count = 12` (`x[2]` before `x[10]`), a module, a data source and two sensitive
+/// attributes per instance is adopted without `-force`, and oxid's export of it, pushed back by
+/// tofu, rolls back. Before 0.11.3's fix the export listed `x[10]` before `x[2]` and both were
+/// refused.
+#[test]
+fn adopt_and_rollback_compare_content_not_order() {
+    let Some(tofu) = project::tofu() else { return };
+    let tofu_ok = |dir: &Path, args: &[&str]| project::ok(project::run_tofu(&tofu, dir, args));
+    let tf = "variable \"pw\" {\n  default   = \"s3cret\"\n  sensitive = true\n}\nresource \"terraform_data\" \"x\" {\n  count = 12\n  input = { a = count.index, b = var.pw, c = var.pw }\n}\nresource \"terraform_data\" \"after\" {\n  input = terraform_data.x[0].id\n}\nmodule \"m\" {\n  source = \"./m\"\n}\ndata \"terraform_remote_state\" \"r\" {\n  backend = \"local\"\n  config  = { path = \"other.tfstate\" }\n}\noutput \"o\" {\n  value = terraform_data.x[11].id\n}\n";
+    let other = r#"{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"aaaaaaaa-0000-4000-8000-00000000000a","outputs":{"v":{"value":"x","type":"string"}},"resources":[]}"#;
+    for db in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let r = Root::new(base.path(), "app", tf, db);
+        std::fs::create_dir_all(r.dir.join("m")).unwrap();
+        r.write("m/main.tf", "resource \"terraform_data\" \"in\" {}\n");
+        r.write("other.tfstate", other);
+        tofu_ok(&r.dir, &["init", "-input=false"]);
+        tofu_ok(&r.dir, &["apply", "-auto-approve", "-input=false"]);
+        r.ok(&["init"]);
+        let tofus = r.read("terraform.tfstate");
+        r.write("terraform.tfstate", &relineaged(&tofus, LINEAGE_2));
+        let t = r.ok(&["init", "-adopt-lineage"]);
+        assert!(t.contains(&format!("adopted lineage {LINEAGE_2}")), "{t}");
+        // The export lists instances as OpenTofu does.
+        let export: Value = serde_json::from_str(&r.stdout(&["state", "export"])).unwrap();
+        let x = (export["resources"].as_array().unwrap().iter())
+            .find(|r| r["name"] == "x")
+            .unwrap();
+        let keys: Vec<u64> = (x["instances"].as_array().unwrap().iter())
+            .map(|i| i["index_key"].as_u64().unwrap())
+            .collect();
+        assert_eq!(keys, (0..12).collect::<Vec<_>>());
+        // Owned, then handed back: tofu pushes oxid's export, and the sync rolls back.
+        r.ok(&["taint", "terraform_data.after"]);
+        r.ok(&["untaint", "terraform_data.after"]);
+        r.write("oxid.tfstate", &r.stdout(&["state", "export"]));
+        tofu_ok(&r.dir, &["state", "push", "oxid.tfstate"]);
+        r.ok(&["sync"]);
+        assert_eq!(r.last_write("default"), "sync");
+    }
+}
+
+#[cfg(feature = "postgres")]
+/// The roles `setup-roles` makes and a writer, dropped (with the schema) at the end, even on a
+/// panic.
+struct Roles {
+    url: String,
+    schema: String,
+    roles: Vec<String>,
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for Roles {
+    fn drop(&mut self) {
+        let mut sql = format!(
+            "DROP SCHEMA IF EXISTS {s}_redacted CASCADE; DROP SCHEMA IF EXISTS {s} CASCADE;",
+            s = self.schema
+        );
+        for role in &self.roles {
+            sql.push_str(&format!(
+                "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
+                 EXECUTE 'DROP OWNED BY {role} CASCADE'; EXECUTE 'DROP ROLE {role}'; END IF; \
+                 END $$;"
+            ));
+        }
+        let _ = project::pg_run(&self.url, None, &sql);
+    }
+}
+
+#[cfg(feature = "postgres")]
+/// A PostgreSQL writer scoped to one module (`setup-roles`, `grant-writer -module`) cannot
+/// import, sync or take over a remote backend's state: each changes the whole workspace, so
+/// each is refused naming the scope, and nothing outside its scope is written. An
+/// administrator's import, sync and take-over work as section 4.2 says.
+#[test]
+fn a_module_scoped_writer_cannot_change_the_whole_workspace() {
+    let Some(url) = common::pg_url() else { return };
+    let base = tempfile::tempdir().unwrap();
+    // Terraform state with a root resource and one in module.team_a.
+    let mut state: Value =
+        serde_json::from_str(&tfstate(base.path(), &["o", "r"], "default")).unwrap();
+    state["resources"][1]["module"] = "module.team_a".into();
+    let store = Store::new(Some(state.to_string()));
+    let tf = format!(
+        "{}{}module \"team_a\" {{\n  source = \"./a\"\n}}\n",
+        store.backend(),
+        config(&["o"])
+    );
+    let mut admin = Root::new(base.path(), "app", &tf, true);
+    std::fs::create_dir_all(admin.dir.join("a")).unwrap();
+    admin.write("a/main.tf", &config(&["r"]));
+    let get = |r: &Root, k: &str| r.env.iter().find(|(n, _)| n == k).unwrap().1.clone();
+    let schema = get(&admin, "OXID_DATABASE_SCHEMA");
+    let database = project::pg_run(&url, None, "SELECT current_database()::text").unwrap()[0]
+        .clone()
+        .unwrap();
+    let role = format!("w{}", &schema[schema.len() - 10..]);
+    let _roles = Roles {
+        url: url.clone(),
+        schema: schema.clone(),
+        roles: vec![
+            role.clone(),
+            oxid::state::postgres::query_role_name(&database, &schema),
+            oxid::state::postgres::roles::writers_role_name(&database, &schema),
+            oxid::state::postgres::roles::owner_role_name(&database, &schema),
+        ],
+    };
+    admin.ok(&["state", "migrate"]);
+    admin.ok(&["state", "setup-roles", "-auto-approve"]);
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    admin.set("OXID_WRITER_PASSWORD", &password);
+    admin.ok(&[
+        "state",
+        "grant-writer",
+        &role,
+        "-login",
+        "-workspace",
+        "default",
+        "-module",
+        "module.team_a",
+    ]);
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let mut writer = Root::new(base.path(), "writer", "", false).sharing(&admin);
+    writer.dir = admin.dir.clone();
+    writer.set(
+        "OXID_DATABASE_URL",
+        &format!("{scheme}://{role}:{password}@{host}"),
+    );
+    let scope = format!("database login {role} may not write __workspace__");
+    let written = |r: &Root| {
+        r.query(&format!(
+            "SELECT h.address FROM resource_history h JOIN runs ON runs.id = h.run_id WHERE \
+             runs.db_user = '{role}'"
+        ))
+    };
+    // The import (a mirror's sync): refused, nothing imported.
+    let t = writer.fails(&["init"]);
+    assert!(t.contains(&scope), "{t}");
+    assert!(admin.addresses("default").is_empty());
+    // An administrator imports: a mirror. The writer's sync and take-over are refused.
+    admin.ok(&["init"]);
+    assert_eq!(admin.last_write("default"), "sync");
+    for args in [&["sync"][..], &["apply", "-auto-approve", "-take-over"]] {
+        let t = writer.fails(args);
+        assert!(t.contains(&scope), "{args:?}:\n{t}");
+    }
+    assert_eq!(admin.last_write("default"), "sync");
+    // A copy synced over: refused for the writer too, done by the administrator.
+    admin.exec("UPDATE runs SET operation = 'import' WHERE operation = 'sync'");
+    assert!(writer.fails(&["sync"]).contains(&scope));
+    admin.ok(&["sync"]);
+    admin.ok(&["apply", "-auto-approve", "-take-over"]);
+    assert_eq!(admin.last_write("default"), "apply");
+    assert!(written(&admin).is_empty(), "{:?}", written(&admin));
+    // Taken over, the writer applies its own module.
+    admin.write("a/main.tf", &config(&["r", "s"]));
+    harness::ok(writer.run(&["apply", "-auto-approve", "-target", "module.team_a"], &[]));
+    assert!(
+        written(&admin)
+            .iter()
+            .all(|a| a.starts_with("module.team_a.")),
+        "{:?}",
+        written(&admin)
+    );
+}
