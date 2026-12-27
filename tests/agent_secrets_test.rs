@@ -633,3 +633,67 @@ fn apply_and_refresh_mask_every_output() {
         .ok(&["apply", "-auto-approve"])
         .contains("plain = \"shown\""));
 }
+
+/// A plan file made while the rule refused this workspace is refused wherever `show` reads
+/// it, also from another directory (its own configuration, no remote state; its own
+/// database), when its own plan read no sensitive
+/// output (the remote state's outputs are no longer sensitive). Before, it was shown there.
+#[test]
+fn a_plan_file_is_refused_from_another_directory() {
+    let base = tempfile::tempdir().unwrap();
+    let r = Root::new(base.path(), "app", &reader_config(""), false);
+    r.write("producer.tfstate", &producer(SECRET));
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    let plain = serde_json::json!({
+        "version": 4, "terraform_version": "1.11.5", "serial": 2,
+        "lineage": "5e5e5e5e-0000-4000-8000-00000000005f",
+        "outputs": { "pw": { "value": SECRET, "type": "string" } },
+        "resources": []
+    });
+    r.write("producer.tfstate", &plain.to_string());
+    r.ok(&["plan", "-out=p.tfplan"]);
+    let elsewhere = base.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::copy(r.dir.join("p.tfplan"), elsewhere.join("p.tfplan")).unwrap();
+    std::fs::write(
+        elsewhere.join("main.tf"),
+        "output \"o\" {\n  value = \"o\"\n}\n",
+    )
+    .unwrap();
+    for json in [true, false] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oxid"));
+        cmd.current_dir(&elsewhere)
+            .args(["-c", ".", "-w", ".oxid", "show"])
+            .args(json.then_some("-json"))
+            .arg("p.tfplan")
+            .env("NO_COLOR", "1")
+            .env_remove("OXID_DATABASE_URL")
+            .env_remove("OXID_DATABASE_SCHEMA")
+            .envs(AGENT);
+        let o = cmd.output().unwrap();
+        let t = harness::text(&o);
+        assert!(
+            !o.status.success() && !t.contains(SECRET),
+            "json={json}: {t}"
+        );
+        assert!(
+            t.contains("another state through `terraform_remote_state`"),
+            "{t}"
+        );
+    }
+}
+
+/// A `terraform_remote_state` with no instances (`count = 0`) reads nothing: once applied,
+/// the workspace is not refused. Before, it was refused for good (no writer recorded a flag).
+#[test]
+fn a_remote_state_with_no_instances_reads_nothing() {
+    let base = tempfile::tempdir().unwrap();
+    let tf = "data \"terraform_remote_state\" \"r\" {\n  count   = 0\n  backend = \"local\"\n  config  = { path = \"${path.module}/nope.tfstate\" }\n}\nresource \"terraform_data\" \"a\" {\n  input = \"a\"\n}\noutput \"x\" {\n  value = \"x\"\n}\n";
+    let r = Root::new(base.path(), "app", tf, false);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    let t = harness::ok(r.run(&["output", "x"], &AGENT));
+    assert!(t.contains('x'), "{t}");
+    harness::ok(r.run(&["show", "-json"], &AGENT));
+}
