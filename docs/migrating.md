@@ -15,8 +15,9 @@ push and one `oxid sync`.
 3. **Choose the state database**: for a team or CI, set `OXID_DATABASE_URL` before the first
    `oxid init` ([where your state goes](#where-your-state-goes)).
 4. **One `oxid init` per Terraform workspace** ([workspaces](#3-workspaces)). State read from a
-   remote backend becomes a read-only mirror: `oxid plan`, `oxid query`, `oxid output` and
-   `oxid drift` work, and every write is refused (`mirror_workspace`).
+   remote backend becomes a read-only mirror: `oxid plan`, `oxid query` (on PostgreSQL after
+   `oxid state setup-query-role`), `oxid output` and `oxid drift` work, and every write is
+   refused (`mirror_workspace`).
 5. **The take-over, by a person**: stop Terraform's writers, then
 
    ```bash
@@ -97,7 +98,7 @@ What the import makes of the workspace:
 
 | The configuration and the state | The workspace is | What oxid may do |
 |---|---|---|
-| a backend other than `local` names a state that exists | a **mirror** of it | plan, query, output, drift and `oxid sync`; every write is refused (`mirror_workspace`) until `oxid apply -take-over` |
+| a backend other than `local` names a state that exists | a **mirror** of it | plan, query (on PostgreSQL after `oxid state setup-query-role`), output, drift and `oxid sync`; every write is refused (`mirror_workspace`) until `oxid apply -take-over` |
 | `oxid import tfstate FILE` or `-` while the configuration has such a backend block | a **mirror** | the same |
 | a local state file, no backend block or `backend "local"` | a **copy**, oxid's | apply at once (stop Terraform's writers first, or run `oxid sync` to make it a mirror) |
 | the backend holds no state yet | **new**, oxid's | apply at once: there is nothing to take over |
@@ -160,6 +161,9 @@ and where it lands:
 
 - `TF_WORKSPACE` names the **Terraform workspace to read**.
 - `OXID_WORKSPACE` names the **oxid workspace it lands in** (and the workspace every later command uses). Without it, `TF_WORKSPACE` names both, as in OpenTofu. Without `TF_WORKSPACE`, the Terraform workspace read is the one named like the oxid workspace in use (`OXID_WORKSPACE`, or the one selected with `oxid workspace select`, `default` at first).
+- Once a workspace holds a Terraform state, `oxid sync` and `oxid apply -take-over` read the
+  Terraform workspace it was imported from, unless `TF_WORKSPACE` names one; a state that is
+  another one is refused (`state_mismatch`).
 
 ```bash
 oxid init                                        # Terraform's default into oxid's default
@@ -171,8 +175,10 @@ Every Terraform workspace, one `init` each:
 
 ```bash
 set -euo pipefail
-workspaces=$(tofu workspace list | tr -d '*')
-for ws in $workspaces; do TF_WORKSPACE="$ws" oxid init; done
+tofu workspace list | tr -d '* ' | while read -r ws; do
+  [ -n "$ws" ] || continue
+  TF_WORKSPACE="$ws" oxid init
+done
 ```
 
 `init` creates the workspace when it does not exist. When it has just read `default` from the
@@ -207,8 +213,31 @@ are for a person: agent mode refuses them.
 
 ### Several roots on one database
 
-On a shared database, give each configuration root its own workspaces: set `OXID_WORKSPACE` per
-root (`net-prod`, `app-prod`). oxid guards against one root writing another's workspace by
+On a shared database, give each configuration root its own workspaces, named for the root
+(`net-prod`, `app-prod`). `OXID_WORKSPACE` names the oxid workspace and `TF_WORKSPACE` the
+Terraform workspace `init` reads; without `TF_WORKSPACE`, `OXID_WORKSPACE=app-prod oxid init`
+reads a Terraform workspace named `app-prod`. Import each root's `default`, then set
+`OXID_WORKSPACE` for every later command in that root:
+
+```bash
+cd net && TF_WORKSPACE=default OXID_WORKSPACE=net-prod oxid init
+cd ../app && TF_WORKSPACE=default OXID_WORKSPACE=app-prod oxid init
+OXID_WORKSPACE=app-prod oxid plan
+```
+
+Or, instead, every Terraform workspace of a root, each into a workspace named for the root
+(`app-default`, `app-staging`; one state goes into one workspace only):
+
+```bash
+set -euo pipefail
+tofu workspace list | tr -d '* ' | while read -r ws; do
+  [ -n "$ws" ] || continue
+  TF_WORKSPACE="$ws" OXID_WORKSPACE="app-$ws" oxid init
+done
+```
+
+Later commands read the Terraform workspace the import recorded (`OXID_WORKSPACE=app-prod oxid
+sync` reads `default`). oxid guards against one root writing another's workspace by
 mistake. Each run records its root: the repository (its normalised `origin`, or its first commit
 without one) and the directory in it, never the remote's URL as given. Before any provider call,
 plan, apply, refresh, destroy, taint, untaint, `import ADDRESS ID` and the state edits compare:
@@ -225,11 +254,12 @@ compared: there, and for roots with no backend block, `OXID_WORKSPACE` is what k
 This guards against accidents; it is not a security control.
 
 Move the consumers of `terraform_remote_state` first, then their producers. Once a producer is
-oxid's, an oxid consumer reads its outputs from oxid's copy
-([compatibility](compatibility.md#terraform_remote_state)), but a consumer still on Terraform
-reads the producer's old backend, whose state stopped changing at the import. To keep such a
-consumer current, push the producer's state back after each oxid apply of the producer, with the
-producer's Terraform writers still stopped:
+oxid's, an oxid consumer on the same database reads its outputs from oxid's copy
+([compatibility](compatibility.md#terraform_remote_state)). A consumer still on Terraform, and an
+oxid consumer with a database of its own (a SQLite file per root), read the producer's old
+backend, whose state stopped changing at the import. To keep such a consumer current, push the
+producer's state back after each oxid apply of the producer, with the producer's Terraform
+writers still stopped:
 
 ```bash
 set -o pipefail
@@ -318,7 +348,7 @@ warns.
 With Atlantis ([`integrations/atlantis`](../integrations/atlantis)): oxid detects Atlantis as CI
 without `CI` set. A server-side `run` step gets none of the project's `extra_args`, so write
 `-backend-config` flags into the `oxid init` step, and with several projects on one database set
-`OXID_WORKSPACE` per project (the README shows how).
+`OXID_WORKSPACE` and `TF_WORKSPACE` per project (the README shows how).
 
 With GitLab CI:
 
@@ -403,7 +433,8 @@ that plan settles it. OpenTofu plans no changes.
   - the backend holds no state while oxid holds one it imported from a file or standard input
     (`oxid sync FILE`, `tofu state pull | oxid sync -` with a backend oxid cannot read): oxid
     cannot see the live state, so compare `tofu state pull | jq .serial` with the serial oxid
-    recorded (the `state_source` in `oxid query "SELECT operation, provenance_json FROM runs"`).
+    recorded (the `state_source` in `oxid query "SELECT operation, provenance_json FROM runs"`; on
+    PostgreSQL, run `oxid state setup-query-role` once first).
 
   On a mirror, `oxid sync` brings in a newer state; otherwise compare the two (`tofu state
   pull`, `oxid state list`) before you pass `-force`, which exports anyway. **After you pushed an

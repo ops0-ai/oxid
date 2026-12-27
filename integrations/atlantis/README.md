@@ -64,13 +64,16 @@ A `run` step gets none of the project's `extra_args`: write `-backend-config` fl
 
 `repos.yaml` sets `OXID_WORKSPACE=$WORKSPACE`, which is enough for one project per repository.
 With several projects in one repository on one database, give each its own oxid workspace, and
-read the Terraform workspace of the same name with `TF_WORKSPACE`; two projects sharing one
-would be refused by oxid's cross-root guard (`state_mismatch`):
+read the project's Terraform workspace with `TF_WORKSPACE`; two projects sharing one would be
+refused by oxid's cross-root guard (`state_mismatch`). Here the project at the repository's top
+level (`.`) gets `root@default`, `net/prod` gets `net+prod@default` and `net-prod` gets
+`net-prod@default`: names stay apart unless a directory name holds `+` or `@` (set
+`OXID_WORKSPACE` by hand for such a project):
 
 ```yaml
         - env:
             name: OXID_WORKSPACE
-            command: 'echo "$(printf %s "$REPO_REL_DIR" | tr / -)-$WORKSPACE"'
+            command: 'echo "$(printf %s "$REPO_REL_DIR" | sed "s|^\.$|root|; s|/|+|g")@$WORKSPACE"'
         - env:
             name: TF_WORKSPACE
             command: 'echo "$WORKSPACE"'

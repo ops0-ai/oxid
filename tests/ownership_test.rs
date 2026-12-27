@@ -923,3 +923,76 @@ fn a_module_scoped_writer_cannot_change_the_whole_workspace() {
         written(&admin)
     );
 }
+
+// ─── The Terraform workspace a workspace holds ───
+
+/// `TF_WORKSPACE=default OXID_WORKSPACE=app-prod oxid init`, then without TF_WORKSPACE: sync,
+/// the take-over, the export and the rollback's sync all read Terraform's `default`, the one the
+/// workspace holds. Before, sync read Terraform workspace `app-prod` ("No Terraform state").
+/// And workspace `staging` holding Terraform's `staging` with tofu's `default` selected
+/// (`.terraform/environment`): sync and the take-over read `staging`, which writes nothing to
+/// the backend (before, the take-over was refused naming the selection); a TF_WORKSPACE naming
+/// another state is refused by both. A plan of a workspace not imported yet names TF_WORKSPACE
+/// in its hint (before, only `OXID_WORKSPACE=<name> oxid init`, which reads another), and
+/// init's hint for another Terraform workspace names OXID_WORKSPACE when it is set.
+fn recorded_tf_workspace(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let mut r = Root::new(base.path(), "app", &config(&["a"]), db);
+    r.write(
+        "terraform.tfstate",
+        &tfstate(base.path(), &["a"], "default"),
+    );
+    let staging = "terraform.tfstate.d/staging";
+    std::fs::create_dir_all(r.dir.join(staging)).unwrap();
+    let state = tfstate(base.path(), &["a"], "staging");
+    r.write(&format!("{staging}/terraform.tfstate"), &state);
+    let t = text(&r.run(
+        &["init"],
+        &[("TF_WORKSPACE", "default"), ("OXID_WORKSPACE", "app-prod")],
+    ));
+    assert!(t.contains("Imported 1"), "{t}");
+    // TF_WORKSPACE alone would land in app-prod: the hint names OXID_WORKSPACE too.
+    assert!(
+        t.contains("import it with `TF_WORKSPACE=staging OXID_WORKSPACE=<name> oxid init`"),
+        "{t}"
+    );
+    // Another root's workspace not imported yet: the hint names the Terraform workspace to read.
+    let t = harness::fails(r.run(&["plan"], &[("OXID_WORKSPACE", "net-prod")]));
+    assert!(
+        t.contains("from Terraform workspace \"net-prod\"")
+            && t.contains("`TF_WORKSPACE=default OXID_WORKSPACE=net-prod oxid init`"),
+        "{t}"
+    );
+    r.set("OXID_WORKSPACE", "app-prod");
+    let synced = r.ok(&["sync"]);
+    assert!(synced.contains("terraform.tfstate"), "{synced}");
+    assert_eq!(r.last_write("app-prod"), "sync");
+    r.no_changes();
+    r.ok(&["apply", "-auto-approve", "-take-over"]);
+    assert_eq!(r.last_write("app-prod"), "apply");
+    r.write("terraform.tfstate", &r.stdout(&["state", "export"]));
+    r.ok(&["sync"]);
+    assert_eq!(r.last_write("app-prod"), "sync");
+
+    r.set("OXID_WORKSPACE", "staging");
+    r.ok(&["init"]);
+    std::fs::create_dir_all(r.dir.join(".terraform")).unwrap();
+    r.write(".terraform/environment", "default");
+    // TF_WORKSPACE still names the Terraform workspace to read: another state, refused.
+    for args in [&["sync"][..], &["apply", "-auto-approve", "-take-over"]] {
+        let t = harness::fails(r.run(args, &[("TF_WORKSPACE", "default")]));
+        assert!(t.contains("another state"), "{args:?}: {t}");
+    }
+    assert_eq!(r.last_write("staging"), "import");
+    r.ok(&["sync"]);
+    r.no_changes();
+    r.ok(&["apply", "-auto-approve", "-take-over"]);
+    assert_eq!(r.last_write("staging"), "apply");
+}
+
+#[test]
+fn sync_and_take_over_read_the_terraform_workspace_recorded() {
+    for db in dbs() {
+        recorded_tf_workspace(db);
+    }
+}

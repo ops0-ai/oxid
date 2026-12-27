@@ -2087,6 +2087,15 @@ async fn selected_workspace(
         Some(ws) => Ok(ws),
         None if name == DEFAULT_WORKSPACE => bail!("No default workspace. Run 'oxid init' first."),
         None => match workspace_override()? {
+            // `init` reads the Terraform workspace TF_WORKSPACE names, else the one named so.
+            Some(("OXID_WORKSPACE", _)) => match std::env::var("TF_WORKSPACE") {
+                Ok(tf) if !tf.is_empty() => bail!(
+                    "The workspace '{name}' set by OXID_WORKSPACE does not exist. Unset or change OXID_WORKSPACE, or run `TF_WORKSPACE={tf} OXID_WORKSPACE={name} oxid init` to create it from Terraform workspace \"{tf}\"."
+                ),
+                _ => bail!(
+                    "The workspace '{name}' set by OXID_WORKSPACE does not exist. Unset or change OXID_WORKSPACE, or run `OXID_WORKSPACE={name} oxid init` to create it from Terraform workspace \"{name}\" (`TF_WORKSPACE=default OXID_WORKSPACE={name} oxid init` from Terraform's default)."
+                ),
+            },
             Some((var, _)) => bail!(
                 "The workspace '{name}' set by {var} does not exist. Unset or change {var}, or run `{var}={name} oxid init` to create it."
             ),
@@ -3107,8 +3116,8 @@ enum SourceCheck {
     NotCompared,
 }
 
-/// The Terraform workspace a run's source check reads for `ws`: TF_WORKSPACE when set, else
-/// the one its stored source names, else the workspace's name.
+/// The Terraform workspace a run's source check, `sync` and `apply -take-over` read for `ws`:
+/// TF_WORKSPACE when set, else the one its stored source names, else the workspace's name.
 fn guard_tf_workspace(
     ws: &state::models::Workspace,
     stored: Option<&state::source::Source>,
@@ -3253,8 +3262,8 @@ async fn refuse_other_root(
     if root_identity::compare(&recorded, &now) != root_identity::Compared::Differs {
         return Ok(None);
     }
-    let moved =
-        recorded.repo == now.repo && root_moved(config_dir(config_path), &recorded.path).await;
+    let moved = recorded.repo == now.repo
+        && root_moved(config_dir(config_path), &recorded.path, &now.path).await;
     let pending = Pending {
         recorded,
         now,
@@ -3266,16 +3275,34 @@ async fn refuse_other_root(
     }
 }
 
-/// Whether the root recorded at `path` (below the repository's top level) was moved away: it
-/// was committed once, git tracks nothing there now, and no configuration file is left on
-/// disk. A directory never committed, or one still on disk, is another root.
-async fn root_moved(dir: &Path, path: &str) -> bool {
+/// Whether the root recorded at `path` (below the repository's top level) was moved to this
+/// root's path `now`: git tracks nothing at `path` now, no configuration file is left on disk
+/// there, and `now` appeared where `path` went away. Committed, in the last commit that touched
+/// `path`: absent from its first parent, which held `path`, and present in it. Not committed
+/// yet: staged, and not in HEAD, which holds `path`. A directory never committed, one still on
+/// disk, or a root that was there before (another root of the repository) is not a move.
+async fn root_moved(dir: &Path, path: &str, now: &str) -> bool {
     if root_identity::path_tracked(dir, path).await != Some(false) {
         return false;
     }
-    let spec = format!(":(top,literal){path}");
-    let committed = revision::git(dir, &["rev-list", "-1", "HEAD", "--", &spec]).await;
-    if !committed.is_some_and(|(code, out)| code == 0 && !out.trim().is_empty()) {
+    let appeared = match in_tree(dir, "HEAD", path).await {
+        true => {
+            !in_tree(dir, "HEAD", now).await
+                && root_identity::path_tracked(dir, now).await == Some(true)
+        }
+        false => {
+            let spec = format!(":(top,literal){path}");
+            let last = revision::git(dir, &["rev-list", "-1", "HEAD", "--", &spec]).await;
+            let Some((0, last)) = last.filter(|(_, out)| !out.trim().is_empty()) else {
+                return false;
+            };
+            let (after, before) = (last.trim().to_string(), format!("{}^", last.trim()));
+            in_tree(dir, &after, now).await
+                && in_tree(dir, &before, path).await
+                && !in_tree(dir, &before, now).await
+        }
+    };
+    if !appeared {
         return false;
     }
     let Some((0, top)) = revision::git(dir, &["rev-parse", "--show-toplevel"]).await else {
@@ -3292,6 +3319,15 @@ async fn root_moved(dir: &Path, path: &str) -> bool {
             .any(|e| config(&e.file_name().to_string_lossy()))
     });
     !left
+}
+
+/// Whether commit `rev` holds `path` (below the repository's top level).
+async fn in_tree(dir: &Path, rev: &str, path: &str) -> bool {
+    let object = format!("{rev}:{path}");
+    matches!(
+        revision::git(dir, &["cat-file", "-e", &object]).await,
+        Some((0, _))
+    )
 }
 
 /// Step 2 of the guard once the plan is known: a plan is refused when it deletes, replaces or
@@ -3336,7 +3372,7 @@ fn same_repo_other_host(a: &root_identity::RootIdentity, b: &root_identity::Root
             .and_then(|r| r.split_once('/'))
             .map(|(_, p)| p.to_string())
     };
-    a.path == b.path
+    a.path.eq_ignore_ascii_case(&b.path)
         && a.repo != b.repo
         && repo_path(&a.repo).is_some()
         && repo_path(&a.repo) == repo_path(&b.repo)
@@ -3768,7 +3804,8 @@ async fn refuse_mirror(backend: &dyn StateBackend, ws: &state::models::Workspace
 /// (the export about to be written, already pushed there). Run before `state export` and
 /// `apply -take-over`, so neither silently drops a Terraform apply oxid has not seen. Fails
 /// closed: a backend that cannot be read, settings oxid did not keep (`-backend-config`) or
-/// that changed since, another Terraform workspace selected, or an empty backend where oxid
+/// that changed since, another Terraform workspace selected (for the export only), or an empty
+/// backend where oxid
 /// read a state, are refused too. `-force` skips it, for a human only. Returns the serial the
 /// backend holds, when it holds a state: the export is written one above it, so a Terraform
 /// write after this read makes `tofu state push` refuse it.
@@ -3788,7 +3825,11 @@ async fn refuse_backend_changed(
         return Ok(None);
     };
     let config_path = Path::new(&cli.config);
-    let tf_ws = (stored.workspace.clone()).unwrap_or_else(|| tf_workspace(&ws.name));
+    // A take-over writes nothing to the backend: it reads what sync reads.
+    let tf_ws = match ours {
+        Some(_) => (stored.workspace.clone()).unwrap_or_else(|| tf_workspace(&ws.name)),
+        None => guard_tf_workspace(ws, Some(&stored)),
+    };
     let refused = |what: String| {
         state::error::Refused::error(
             "backend_changed",
@@ -3813,8 +3854,9 @@ async fn refuse_backend_changed(
     if stored.partial && !same_settings(&stored, &configured, &tf_ws) {
         return Err(partial_mismatch(ws, &stored, &tf_ws));
     }
-    // `tofu state push` writes to the workspace selected now.
-    if let Some(selected) = selected_tf_workspace(config_path).filter(|s| *s != tf_ws) {
+    // `tofu state push` writes the export to the workspace selected now.
+    let selected = selected_tf_workspace(config_path).filter(|s| ours.is_some() && *s != tf_ws);
+    if let Some(selected) = selected {
         return Err(refused(format!(
             "Terraform workspace \"{selected}\" is selected (TF_WORKSPACE or \
              .terraform/environment), but workspace \"{}\" holds the state of Terraform \
@@ -4099,9 +4141,14 @@ async fn hint_other_workspaces(
             None => false,
         };
         if !imported {
+            // With OXID_WORKSPACE set, TF_WORKSPACE alone would land in that workspace.
+            let into = match std::env::var("OXID_WORKSPACE") {
+                Ok(v) if !v.is_empty() => " OXID_WORKSPACE=<name>",
+                _ => "",
+            };
             eprintln!(
                 "  {} Terraform workspace \"{ws}\" has state too: import it with \
-                 `TF_WORKSPACE={ws} oxid init`",
+                 `TF_WORKSPACE={ws}{into} oxid init`",
                 "!".yellow()
             );
         }
@@ -8015,7 +8062,6 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>, backend_config: &[String]
     }
     refuse_enforced(root_settings(cli)?.as_ref(), "state", "oxid sync")?;
     let dest = selected_workspace_name(cli)?;
-    let tf_ws = tf_workspace(&dest);
     // Read before anything else: a pipe's writer may be waiting, and a failed read creates
     // nothing.
     let (source, state_json) = match state_file {
@@ -8032,17 +8078,20 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>, backend_config: &[String]
             (stdin_source(&json, path), json)
         }
         None => {
-            // Read with -backend-config at init: without the flags, what to read is not known.
-            if backend_config.is_empty() && state_database_exists(&cli.working_dir) {
+            let mut tf_ws = tf_workspace(&dest);
+            // An existing workspace reads the Terraform workspace its source records.
+            if state_database_exists(&cli.working_dir) {
                 let backend = open_backend_as(&cli.working_dir, false).await?;
                 backend.initialize().await?;
                 if let Some(ws) = backend.get_workspace(&dest).await? {
-                    if let (_, Some(stored)) = stored_source(&*backend, &ws).await? {
-                        if stored.partial {
-                            let tf_ws = guard_tf_workspace(&ws, Some(&stored));
-                            let e = partial_mismatch(&ws, &stored, &tf_ws);
-                            return Err(record_refusal(&*backend, &ws.id, "sync", None, e).await);
-                        }
+                    let (_, stored) = stored_source(&*backend, &ws).await?;
+                    tf_ws = guard_tf_workspace(&ws, stored.as_ref());
+                    // Read with -backend-config at init: without the flags, what to read is not
+                    // known.
+                    if let Some(stored) = stored.filter(|s| s.partial && backend_config.is_empty())
+                    {
+                        let e = partial_mismatch(&ws, &stored, &tf_ws);
+                        return Err(record_refusal(&*backend, &ws.id, "sync", None, e).await);
                     }
                 }
             }

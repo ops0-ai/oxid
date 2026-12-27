@@ -94,9 +94,8 @@ async fn deadline<T>(
     match tokio::time::timeout(limit, call).await {
         Ok(done) => done,
         Err(_) => bail!(
-            "backend \"{backend_type}\": no answer from {} within {}s",
+            "backend \"{backend_type}\": no answer from {} within {limit:?}",
             endpoint(backend_type, settings),
-            limit.as_secs()
         ),
     }
 }

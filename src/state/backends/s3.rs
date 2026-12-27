@@ -67,8 +67,7 @@ async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<St
         Ok(r) => r,
         Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_key()) => return Ok(None),
         Err(e) => {
-            let e = aws_sdk_s3::error::DisplayErrorContext(e);
-            return Err(anyhow::anyhow!("{e}"))
+            return Err(sdk_error(e))
                 .with_context(|| format!("Failed to fetch state from s3://{bucket}/{key}"));
         }
     };
@@ -90,6 +89,33 @@ async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<St
     }
     let state_json = String::from_utf8(body).context("S3 state file contains invalid UTF-8")?;
     Ok(Some(state_json))
+}
+
+/// An S3 SDK error as its kind, and for an answer its HTTP status, code and message: never the
+/// request ids, headers or body the SDK's own rendering holds.
+#[cfg(feature = "aws")]
+fn sdk_error<E>(
+    e: aws_sdk_s3::error::SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+) -> anyhow::Error
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + 'static,
+{
+    if let aws_sdk_s3::error::SdkError::ServiceError(s) = &e {
+        let status = s.raw().status().as_u16();
+        let code = s.err().code().unwrap_or("no error code");
+        return match s.err().message() {
+            Some(message) => anyhow::anyhow!("service error (HTTP {status}) {code}: {message}"),
+            None => anyhow::anyhow!("service error (HTTP {status}) {code}"),
+        };
+    }
+    // The other kinds (construction, timeout, dispatch, response) say why in their sources.
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        text = format!("{text}: {s}");
+        source = s.source();
+    }
+    anyhow::anyhow!(text)
 }
 
 /// An S3 client as the backend settings configure it (region, profile, roles, endpoints).
@@ -224,8 +250,7 @@ pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
         .send();
     let mut out = Vec::new();
     while let Some(page) = pages.next().await {
-        let page =
-            page.map_err(|e| anyhow::anyhow!("{}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+        let page = page.map_err(sdk_error)?;
         for o in page.contents() {
             let name = o.key().and_then(|k| k.strip_prefix(&prefix));
             if let Some(ws) = name.and_then(|n| n.strip_suffix(&format!("/{key}"))) {
