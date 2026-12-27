@@ -2467,15 +2467,16 @@ impl StateBackend for PostgresBackend {
         .await?)
     }
 
-    async fn remote_secret_record(&self, workspace_id: &str) -> Result<Option<serde_json::Value>> {
-        Ok(sqlx::query_scalar(&format!(
-            "SELECT provenance_json -> '{REMOTE_SECRET_PATHS}' FROM runs
-             WHERE workspace_id = $1 AND ({RUN_WROTE})
-               AND jsonb_typeof(provenance_json -> '{REMOTE_SECRET_PATHS}') = 'object'
-             ORDER BY started_at DESC LIMIT 1"
+    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<(bool, bool)> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT
+               EXISTS (SELECT 1 FROM runs WHERE workspace_id = $1
+                 AND provenance_json -> '{READ_REMOTE_SENSITIVE}' = 'true'::jsonb),
+               EXISTS (SELECT 1 FROM runs WHERE workspace_id = $1
+                 AND jsonb_typeof(provenance_json -> '{READ_REMOTE_SENSITIVE}') = 'boolean')"
         ))
         .bind(workspace_id)
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await?)
     }
 

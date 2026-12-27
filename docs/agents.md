@@ -91,23 +91,27 @@ detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
   `output -json NAME` of a sensitive output, `output -json` when any output is sensitive,
   `show -json` of a state with a sensitive output or attribute, and `show -json PLANFILE` and
   `plan --json` when the plan holds a sensitive value, and any form of `output` whose value
-  contains a marked attribute's or a sensitive output's value. A sensitive output read through
-  `terraform_remote_state` is not marked, so the plan, and each apply's run, record where it
-  holds one (the resource attribute or output, never the value): `show -json` of the state and
-  of the plan file, `plan --json` and every form of `output` that would print a value there are
-  refused. The places form one current set, kept in the newest run that wrote state: an apply
-  carries every place forward and replaces only those of the resources it creates, and of the
-  resources it planned unchanged and the outputs it evaluated when its plan read every remote
-  state (so `-refresh=false`, a targeted apply or a failed resource change keeps them). `oxid state mv` moves the places with
-  the rows, `moved` blocks too, and `oxid state rm` drops them. `oxid output` alone otherwise
-  shows `<sensitive>`, and plain `plan` is allowed.
+  contains a marked attribute's or a sensitive output's value. `oxid output` alone otherwise
+  shows `<sensitive>`, and plain `plan` is allowed;
+- from 0.11.3, for a workspace that reads another state: a sensitive output read through
+  `terraform_remote_state` is not marked, so oxid cannot tell which values came from it. Each
+  run that reads a `terraform_remote_state` records one flag, `read_remote_sensitive` (whether
+  any state it read had a sensitive output, used or not), and a saved plan file carries it too.
+  When the configuration declares a `data "terraform_remote_state"` (in any module) and a run
+  of the workspace ever recorded the flag true, or no run recorded it at all (not read by
+  0.11.3 yet), agent mode refuses (`sensitive_output`) `show -json` of the state and of a plan
+  file, `plan --json` with any flags, and every `output` form that prints a value (`output
+  NAME`, `-raw`, `-json`, `-json NAME`, and `output` alone when an output is not sensitive). A
+  plan file whose plan read one is refused from the file alone. This over-refuses: it applies
+  to every value, not only those from the other state, and stays after the secret is rotated
+  or no longer used. Removing the data source from the configuration lifts it; a remote state
+  with no sensitive output, once a 0.11.3 run has read it, is not refused. `plan`, `apply` and
+  a human's `show -json` still work. No value from the other state, and nothing derived from
+  one, is stored for this.
 
   Not covered: `oxid query` and `oxid state show` print what the state holds masked by marks
   only. A secret oxid holds no mark for, or one changed on the way (`base64encode(var.pw)` in an
-  output not marked sensitive), still shows, as does a remote state secret in a state imported
-  from Terraform before an oxid apply planned it, or in a copy the plan could not yet know
-  (an attribute known only after apply, such as `terraform_data`'s `output`, read by another
-  output).
+  output not marked sensitive), still shows in a workspace that reads no remote state.
 
 From 0.11.3, `oxid sync` without a file runs in agent mode into a new workspace or a mirror,
 keeping a mirror current from the configured backend; into a workspace oxid owns it is refused

@@ -28,10 +28,7 @@ fn refused(r: &Root, args: &[&str]) {
     let o = r.run(args, &AGENT);
     let t = harness::text(&o);
     assert!(!o.status.success(), "{args:?} succeeded:\n{t}");
-    assert!(
-        t.contains("a human must read this sensitive output"),
-        "{args:?}:\n{t}"
-    );
+    assert!(t.contains("a human must read this"), "{args:?}:\n{t}");
     assert!(!t.contains(SECRET), "{args:?} printed the secret:\n{t}");
 }
 
@@ -185,97 +182,6 @@ fn producer(secret: &str) -> String {
 
 const REMOTE: &str = "data \"terraform_remote_state\" \"p\" {\n  backend = \"local\"\n  config  = { path = \"producer.tfstate\" }\n}\n";
 
-/// [`refused`] for a secret other than [`SECRET`].
-#[track_caller]
-fn refused_without(r: &Root, args: &[&str], secret: &str) {
-    let o = r.run(args, &AGENT);
-    let t = harness::text(&o);
-    assert!(!o.status.success(), "{args:?} succeeded");
-    assert!(
-        t.contains("a human must read this sensitive output"),
-        "{args:?}"
-    );
-    assert!(
-        !t.contains(secret.lines().nth(1).unwrap_or(secret)),
-        "{args:?} printed it"
-    );
-}
-
-/// A remote state's sensitive output copied into a resource and an unmarked output, in a
-/// workspace not encrypted: `show -json` of the saved plan and of the state, and every
-/// `output` form that shows the copy, are refused in agent mode. Nothing marks the copies:
-/// the plan and the apply's run record where they are (no values), compared in memory, so a
-/// multi-line secret with quotes and backslashes is found too (an apply of a saved plan too).
-#[test]
-fn a_remote_state_secret_copied_into_state_is_refused() {
-    let cases = dbs().into_iter().flat_map(|pg| {
-        [
-            (pg, false, SECRET),
-            (pg, true, SECRET),
-            (pg, false, PEM),
-            (pg, true, PEM),
-        ]
-    });
-    for (pg, saved, secret) in cases {
-        let base = tempfile::tempdir().unwrap();
-        let tf = format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\noutput \"copy\" {{\n  value = data.terraform_remote_state.p.outputs.pw\n}}\noutput \"plain\" {{\n  value = \"shown\"\n}}\n");
-        let r = Root::new(base.path(), "app", &tf, pg);
-        r.write("producer.tfstate", &producer(secret));
-        r.ok(&["init"]);
-        match saved {
-            true => {
-                r.ok(&["plan", "-out=first.tfplan"]);
-                r.ok(&["apply", "first.tfplan"])
-            }
-            false => r.ok(&["apply", "-auto-approve"]),
-        };
-        r.ok(&["plan", "-out=p.tfplan"]);
-        // A human sees it.
-        let line = secret.lines().nth(1).unwrap_or(secret);
-        assert!(r.stdout(&["show", "-json", "p.tfplan"]).contains(line));
-        assert!(r.stdout(&["show", "-json"]).contains(line));
-        for args in [
-            &["show", "-json", "p.tfplan"][..],
-            &["show", "-json"],
-            &["plan", "--json"],
-            &["output", "copy"],
-            &["output", "-json"],
-            &["output"],
-        ] {
-            refused_without(&r, args, secret);
-        }
-        let t = harness::ok(r.run(&["output", "plain"], &AGENT));
-        assert!(t.contains("shown"), "{t}");
-        // The runs hold places, never the value.
-        let rows = r.query("SELECT provenance_json FROM runs");
-        assert!(
-            rows.iter().any(|p| p.contains("remote_secret_paths")),
-            "{rows:?}"
-        );
-        assert!(!rows.iter().any(|p| p.contains(line)), "{rows:?}");
-    }
-}
-
-/// Once a whole apply no longer reads the remote state, its record supersedes the older one:
-/// an equal value the configuration now writes itself (a port, 5432) is not refused. Before,
-/// every value equal to a secret any run had read was.
-#[test]
-fn a_value_no_longer_from_a_remote_state_is_not_refused() {
-    let base = tempfile::tempdir().unwrap();
-    let tf = format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\n");
-    let r = Root::new(base.path(), "app", &tf, false);
-    r.write("producer.tfstate", &producer("5432"));
-    r.ok(&["init"]);
-    r.ok(&["apply", "-auto-approve"]);
-    refused_without(&r, &["show", "-json"], "\"5432\"");
-    r.write("main.tf", "resource \"terraform_data\" \"use\" {\n  input = \"5432\"\n}\noutput \"port\" {\n  value = 5432\n}\n");
-    r.ok(&["apply", "-auto-approve"]);
-    let t = harness::ok(r.run(&["show", "-json"], &AGENT));
-    assert!(t.contains("5432"), "{t}");
-    let t = harness::ok(r.run(&["output", "port"], &AGENT));
-    assert!(t.contains("5432"), "{t}");
-}
-
 /// An encrypted workspace seals a remote state's multi-line secret with quotes and
 /// backslashes wherever it is stored, applied directly or from a saved plan. Before, the saved
 /// plan listed only the secrets its JSON body held unescaped, so its apply stored this one in
@@ -311,53 +217,228 @@ fn an_encrypted_workspace_seals_a_multi_line_remote_secret() {
     }
 }
 
-/// `oxid state mv` carries the recorded places to the new address, and `state rm` drops them:
-/// a row moved keeps being refused, and a new object at a removed address, written without
-/// the secret, is not. Before, the place stayed at the old address, so `show -json` printed
-/// the moved row's secret, and refused the new one.
+/// Every form agent mode refuses for a workspace reading a remote state with a sensitive
+/// output (design 0009, 9.1).
+const FORMS: &[&[&str]] = &[
+    &["show", "-json"],
+    &["show", "-json", "p.tfplan"],
+    &["plan", "--json"],
+    &["plan", "--json", "-refresh=false"],
+    &["output", "plain"],
+    &["output", "-raw", "plain"],
+    &["output", "-json"],
+    &["output", "-json", "plain"],
+    &["output"],
+];
+
+/// A configuration reading `producer.tfstate`, copying its `pw` into a resource, with an
+/// output not marked sensitive (`plain`).
+fn reader_config(extra: &str) -> String {
+    format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\noutput \"plain\" {{\n  value = \"shown\"\n}}\n{extra}")
+}
+
+/// Each of [`FORMS`] is refused in agent mode for this rule, printing neither `secret` nor
+/// the plain output; `plan` and a human's `show -json` still work.
+#[track_caller]
+fn every_form_refused(r: &Root, secret: &str) {
+    forms_refused(r, secret, FORMS);
+}
+
+/// [`every_form_refused`] for `forms`.
+#[track_caller]
+fn forms_refused(r: &Root, secret: &str, forms: &[&[&str]]) {
+    if !r.dir.join("p.tfplan").exists() {
+        r.ok(&["plan", "-out=p.tfplan"]);
+    }
+    for args in forms {
+        let o = r.run(args, &AGENT);
+        let t = harness::text(&o);
+        assert!(!o.status.success(), "{args:?} succeeded");
+        assert!(
+            t.contains("reads another state through `terraform_remote_state`"),
+            "{args:?}: {}",
+            t.replace(secret, "<secret>")
+        );
+        assert!(
+            !t.contains(secret) && !t.contains("\"shown\""),
+            "{args:?} printed a value"
+        );
+    }
+    harness::ok(r.run(&["plan"], &AGENT));
+    assert!(r.stdout(&["show", "-json"]).contains("format_version"));
+}
+
+/// A root reading a remote state with a sensitive output, applied: every form is refused.
 #[test]
-fn state_mv_and_rm_carry_the_recorded_places() {
+fn a_remote_sensitive_output_refuses_every_form_after_apply() {
     for pg in dbs() {
         let base = tempfile::tempdir().unwrap();
-        let tf = format!("{REMOTE}resource \"terraform_data\" \"a\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\n");
-        let r = Root::new(base.path(), "app", &tf, pg);
+        let r = Root::new(base.path(), "app", &reader_config(""), pg);
         r.write("producer.tfstate", &producer(SECRET));
         r.ok(&["init"]);
         r.ok(&["apply", "-auto-approve"]);
-        r.ok(&["state", "mv", "terraform_data.a", "terraform_data.b"]);
-        refused(&r, &["show", "-json"]);
-        r.ok(&["state", "rm", "terraform_data.b"]);
-        r.write(
-            "main.tf",
-            "resource \"terraform_data\" \"b\" {\n  input = \"plain\"\n}\n",
-        );
-        r.ok(&["apply", "-auto-approve"]);
-        let t = harness::ok(r.run(&["show", "-json"], &AGENT));
-        assert!(t.contains("plain"), "{t}");
+        every_form_refused(&r, SECRET);
+        // Also after an apply of a saved plan, and one with refresh off.
+        r.ok(&["apply", "p.tfplan"]);
+        every_form_refused(&r, SECRET);
+        // Refresh off: no remote state read; `terraform_data.use` is unknown and fails.
+        drop(r.fails(&["apply", "-auto-approve", "-refresh=false"]));
+        every_form_refused(&r, SECRET);
     }
 }
 
-/// An apply whose plan read no remote state (`-refresh=false`), with the resource that copies
-/// the secret failing ("still unknown during apply") while another is created, keeps the
-/// recorded places. Before, it recorded none, and `show -json` printed the secret.
+/// The same after an apply that failed (a provisioner), and after one killed (`kill -9`)
+/// once its run had started: a run that read it, whatever its status, counts.
 #[test]
-fn an_apply_that_read_no_remote_state_keeps_the_places() {
-    for pg in dbs() {
+fn a_remote_sensitive_output_refuses_after_a_failed_or_killed_apply() {
+    for kill in [false, true] {
         let base = tempfile::tempdir().unwrap();
-        let tf = format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\n");
-        let r = Root::new(base.path(), "app", &tf, pg);
+        let failing = "resource \"terraform_data\" \"f\" {\n  provisioner \"local-exec\" {\n    command = \"exit 1\"\n  }\n}\n";
+        let r = Root::new(base.path(), "app", &reader_config(failing), false);
         r.write("producer.tfstate", &producer(SECRET));
         r.ok(&["init"]);
-        r.ok(&["apply", "-auto-approve"]);
-        r.write(
-            "main.tf",
-            &format!("{tf}resource \"terraform_data\" \"other\" {{}}\n"),
-        );
-        let t = r.fails(&["apply", "-auto-approve", "-refresh=false"]);
-        assert!(t.contains("still unknown during apply"), "{t}");
-        assert!(r
-            .addresses("default")
-            .contains(&"terraform_data.other".to_string()));
-        refused(&r, &["show", "-json"]);
+        match kill {
+            false => drop(r.fails(&["apply", "-auto-approve"])),
+            true => {
+                let env = [("OXID_TEST_FAULT", "kill-at:apply:begun")];
+                assert!(!r.run(&["apply", "-auto-approve"], &env).status.success());
+            }
+        }
+        // The failed apply stored no output: the forms that would print one.
+        let no_outputs: Vec<&[&str]> = (FORMS.iter().copied())
+            .filter(|f| f[0] != "output")
+            .collect();
+        forms_refused(&r, SECRET, &no_outputs);
     }
+}
+
+/// The same after the remote secret was rotated, with the secret a map key, and after a
+/// released 0.11.2 runner's `state mv` (`OXID_PREV_BIN`, which records nothing of it).
+#[test]
+fn a_remote_sensitive_output_refuses_after_rotation_a_map_key_and_an_old_runner() {
+    let base = tempfile::tempdir().unwrap();
+    let r = Root::new(base.path(), "app", &reader_config(""), false);
+    r.write("producer.tfstate", &producer(SECRET));
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    r.write("producer.tfstate", &producer("rotated-canary"));
+    r.ok(&["apply", "-auto-approve"]);
+    every_form_refused(&r, "rotated-canary");
+    // A map whose key is the secret.
+    let keyed = serde_json::json!({
+        "version": 4, "terraform_version": "1.11.5", "serial": 2,
+        "lineage": "5e5e5e5e-0000-4000-8000-00000000005f",
+        "outputs": { "pw": { "value": { SECRET: "v" }, "type": ["map", "string"], "sensitive": true } },
+        "resources": []
+    });
+    r.write("producer.tfstate", &keyed.to_string());
+    std::fs::remove_file(r.dir.join("p.tfplan")).unwrap();
+    r.ok(&["apply", "-auto-approve"]);
+    every_form_refused(&r, SECRET);
+    let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
+        eprintln!("skipped: OXID_PREV_BIN unset (the released 0.11.2 binary)");
+        return;
+    };
+    let mut cmd = std::process::Command::new(&prev);
+    cmd.current_dir(&r.dir)
+        .args(["-c", ".", "-w", r.state.to_str().unwrap()])
+        .args(["state", "mv", "terraform_data.use", "terraform_data.moved"])
+        .env("NO_COLOR", "1")
+        .env("OXID_AGENT_DETECT", "0")
+        .stdin(std::process::Stdio::null());
+    for var in common::CI_VARS {
+        cmd.env_remove(var);
+    }
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "{}", harness::text(&o));
+    std::fs::remove_file(r.dir.join("p.tfplan")).unwrap();
+    every_form_refused(&r, SECRET);
+}
+
+/// A remote state with no sensitive output is not refused once a 0.11.3 run has read it; a
+/// root reading no remote state is never refused by this rule, even with no run recorded.
+#[test]
+fn no_sensitive_remote_output_or_no_remote_state_is_not_refused() {
+    for pg in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let plain = serde_json::json!({
+            "version": 4, "terraform_version": "1.11.5", "serial": 1,
+            "lineage": "5e5e5e5e-0000-4000-8000-00000000005f",
+            "outputs": { "pw": { "value": "not-secret", "type": "string" } },
+            "resources": []
+        });
+        let r = Root::new(base.path(), "app", &reader_config(""), pg);
+        r.write("producer.tfstate", &plain.to_string());
+        r.ok(&["init"]);
+        // Never read by 0.11.3: unknown, refused.
+        refused_by_rule(&r, &["show", "-json"]);
+        r.ok(&["apply", "-auto-approve"]);
+        r.ok(&["plan", "-out=p.tfplan"]);
+        for args in FORMS {
+            let t = harness::ok(r.run(args, &AGENT));
+            assert!(
+                !t.contains("terraform_remote_state` that has"),
+                "{args:?}: {t}"
+            );
+        }
+        // No terraform_remote_state: no run read one, nothing refused.
+        let base = tempfile::tempdir().unwrap();
+        let tf = "resource \"terraform_data\" \"use\" {\n  input = \"x\"\n}\noutput \"plain\" {\n  value = \"shown\"\n}\n";
+        let r = Root::new(base.path(), "app", tf, pg);
+        r.ok(&["init"]);
+        r.ok(&["apply", "-auto-approve"]);
+        r.ok(&["plan", "-out=p.tfplan"]);
+        for args in FORMS {
+            harness::ok(r.run(args, &AGENT));
+        }
+    }
+}
+
+#[track_caller]
+fn refused_by_rule(r: &Root, args: &[&str]) {
+    let o = r.run(args, &AGENT);
+    let t = harness::text(&o);
+    assert!(!o.status.success(), "{args:?} succeeded");
+    assert!(
+        t.contains("reads another state through `terraform_remote_state`"),
+        "{t}"
+    );
+}
+
+/// Nothing derived from a remote state's secret is kept by the rule: no run row and no plan
+/// file field but the plan itself holds the secret, its JSON-escaped form or its SHA-256.
+#[test]
+fn nothing_secret_derived_is_recorded() {
+    use sha2::Digest;
+    let base = tempfile::tempdir().unwrap();
+    let r = Root::new(base.path(), "app", &reader_config(""), false);
+    r.write("producer.tfstate", &producer(PEM));
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    r.ok(&["plan", "-out=p.tfplan"]);
+    let escaped = serde_json::to_string(PEM).unwrap();
+    let forms = [
+        PEM.to_string(),
+        escaped[1..escaped.len() - 1].to_string(),
+        hex::encode(sha2::Sha256::digest(PEM.as_bytes())),
+    ];
+    let runs = r.query("SELECT provenance_json FROM runs").join("\n");
+    assert!(runs.contains("\"read_remote_sensitive\":true"), "{runs}");
+    let file: serde_json::Value = serde_json::from_str(&r.read("p.tfplan")).unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(file["body"].as_str().unwrap()).unwrap();
+    body.as_object_mut().unwrap().remove("plan");
+    assert_eq!(body["read_remote_sensitive"], true);
+    let body = body.to_string();
+    let db = std::fs::read(r.state.join("oxid.db")).unwrap();
+    for f in &forms {
+        assert!(
+            !runs.contains(f.as_str()) && !body.contains(f.as_str()),
+            "{f}"
+        );
+    }
+    let hash = forms[2].as_bytes();
+    assert!(
+        !db.windows(hash.len()).any(|w| w == hash),
+        "a digest in oxid.db"
+    );
 }

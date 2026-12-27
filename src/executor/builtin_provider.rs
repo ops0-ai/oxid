@@ -436,6 +436,8 @@ pub async fn read(
             }
         }
     };
+    let sensitive = |o: &Value| o.get("sensitive").and_then(Value::as_bool) == Some(true);
+    crate::executor::eval::note_remote_read(stored.values().any(sensitive));
     for (name, output) in &stored {
         let value = attr(Some(output), "value");
         let ty = match output.get("type") {
@@ -446,10 +448,10 @@ pub async fn read(
         let v = crate::cty::json::from_plain_json(value, &ty)
             .with_context(|| format!("output \"{name}\" of the remote state"))?;
         // Unmarked for display, but a secret of the run: what holds it is sealed at rest.
-        if output.get("sensitive").and_then(Value::as_bool) == Some(true) {
+        if sensitive(output) {
             let mut leaves = Vec::new();
             crate::executor::eval::value_string_leaves(&v, &mut leaves);
-            crate::executor::eval::note_remote_state_secrets(&leaves);
+            crate::executor::eval::note_run_secrets(&leaves);
         }
         outputs.insert(name.clone(), v);
     }

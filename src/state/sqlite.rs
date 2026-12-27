@@ -857,22 +857,22 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
-    async fn remote_secret_record(&self, workspace_id: &str) -> Result<Option<serde_json::Value>> {
+    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<(bool, bool)> {
         let workspace_id = workspace_id.to_string();
         self.call(move |conn| {
-            let found: Option<String> = conn
-                .query_row(
-                    &format!(
-                        "SELECT json_extract(provenance_json, '$.{REMOTE_SECRET_PATHS}') FROM runs
-                         WHERE workspace_id = ?1 AND ({RUN_WROTE})
-                           AND json_type(provenance_json, '$.{REMOTE_SECRET_PATHS}') = 'object'
-                         ORDER BY started_at DESC, rowid DESC LIMIT 1"
-                    ),
-                    params![workspace_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(found.and_then(|j| serde_json::from_str(&j).ok()))
+            Ok(conn.query_row(
+                &format!(
+                    "SELECT
+                       EXISTS (SELECT 1 FROM runs WHERE workspace_id = ?1
+                         AND json_extract(provenance_json, '$.{READ_REMOTE_SENSITIVE}') = 1
+                         AND json_type(provenance_json, '$.{READ_REMOTE_SENSITIVE}') = 'true'),
+                       EXISTS (SELECT 1 FROM runs WHERE workspace_id = ?1
+                         AND json_type(provenance_json, '$.{READ_REMOTE_SENSITIVE}')
+                             IN ('true', 'false'))"
+                ),
+                params![workspace_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
         })
         .await
     }
