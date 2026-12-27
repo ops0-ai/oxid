@@ -2467,17 +2467,35 @@ impl StateBackend for PostgresBackend {
         .await?)
     }
 
-    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<(bool, bool)> {
-        Ok(sqlx::query_as(&format!(
-            "SELECT
-               EXISTS (SELECT 1 FROM runs WHERE workspace_id = $1
-                 AND provenance_json -> '{READ_REMOTE_SENSITIVE}' = 'true'::jsonb),
-               EXISTS (SELECT 1 FROM runs WHERE workspace_id = $1
-                 AND jsonb_typeof(provenance_json -> '{READ_REMOTE_SENSITIVE}') = 'boolean')"
-        ))
-        .bind(workspace_id)
-        .fetch_one(&self.pool)
-        .await?)
+    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<RemoteReads> {
+        let skip: Vec<String> = NON_WRITING_OPERATIONS
+            .iter()
+            .map(|o| o.to_string())
+            .collect();
+        // Writers: runs that wrote state (no plan).
+        let writers = format!(
+            "SELECT provenance_json -> '{READ_REMOTE_SENSITIVE}' AS v, started_at FROM runs
+             WHERE workspace_id = $1 AND operation <> ALL($2) AND ({RUN_WROTE})"
+        );
+        let (writer_true, writer_absent, writer_bool, newest): (bool, bool, bool, Option<bool>) =
+            sqlx::query_as(&format!(
+                "WITH w AS ({writers}) SELECT
+                   EXISTS (SELECT 1 FROM w WHERE v = 'true'::jsonb),
+                   EXISTS (SELECT 1 FROM w WHERE v IS NULL),
+                   EXISTS (SELECT 1 FROM w WHERE jsonb_typeof(v) = 'boolean'),
+                   (SELECT CASE WHEN jsonb_typeof(v) = 'boolean' THEN (v #>> '{{}}')::boolean END
+                      FROM w ORDER BY started_at DESC LIMIT 1)"
+            ))
+            .bind(workspace_id)
+            .bind(&skip)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(RemoteReads {
+            writer_true,
+            writer_absent,
+            writer_bool,
+            newest,
+        })
     }
 
     async fn exported_after(&self, workspace_id: &str, run_id: &str) -> Result<bool> {
