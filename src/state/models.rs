@@ -85,9 +85,34 @@ pub const NON_WRITING_OPERATIONS: &[&str] = &[
     "encryption disable -lost-key",
 ];
 
-/// The provenance entry of a run that read a `terraform_remote_state`: `true` when one it
-/// read had a sensitive output, else `false` (agent mode, design 0009, 9.1). A flag only.
+/// The provenance entry of every 0.11.3 run: `true` when a `terraform_remote_state` it read
+/// (or planned to read at apply) had a sensitive output, `false` when those it read had none,
+/// and for a run that reads none the newest state-writing run's value (`null` when that is
+/// unknown). A flag only (agent mode, design 0009, 9.1).
 pub const READ_REMOTE_SENSITIVE: &str = "read_remote_sensitive";
+
+/// What a workspace's state-writing runs (not plans) recorded of [`READ_REMOTE_SENSITIVE`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteReads {
+    /// One recorded `true`.
+    pub writer_true: bool,
+    /// One recorded nothing (0.11.2 or older).
+    pub writer_absent: bool,
+    /// One recorded `true` or `false`.
+    pub writer_bool: bool,
+    /// The newest one's `true` or `false`.
+    pub newest: Option<bool>,
+}
+
+/// Whether agent mode refuses to print values for a workspace with `reads` (design 0009,
+/// 9.1): when a writer recorded a sensitive read, whatever the configuration; or when the
+/// configuration declares a `terraform_remote_state` (or does not load: `declares`) and this
+/// command read a sensitive one (`current`), a writer recorded nothing (an older runner:
+/// unknown, failing closed) or none recorded either value yet. A writer that recorded nothing
+/// does not refuse on its own: every workspace an older runner wrote would stay refused.
+pub fn remote_values_refused(reads: RemoteReads, declares: bool, current: bool) -> bool {
+    reads.writer_true || (declares && (current || reads.writer_absent || !reads.writer_bool))
+}
 
 /// SQL (on `runs`, both backends) for a run that wrote the state: it succeeded, or it committed
 /// rows before it failed or stopped (a partly failed `destroy -target`), which its history shows.

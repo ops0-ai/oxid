@@ -26,8 +26,8 @@ use super::backend::StateBackend;
 use super::crypto::{KeyCache, KeyRow, Reseal, ResealReport};
 use super::models::{
     BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, Origin, OutputValue, PendingOp,
-    Pin, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance,
-    RunRecord, RunWriter, SyncResult, Workspace,
+    Pin, RemoteReads, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision,
+    RunProvenance, RunRecord, RunWriter, SyncResult, Workspace,
 };
 
 /// Wrap a PostgreSQL backend so its reads are bounded.
@@ -158,7 +158,7 @@ impl StateBackend for Bounded {
             .await
     }
 
-    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<(bool, bool)> {
+    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<RemoteReads> {
         self.read(self.0.remote_sensitive_reads(workspace_id)).await
     }
 

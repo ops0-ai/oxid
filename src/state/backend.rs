@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use super::crypto::{KeyCache, KeyRow, Reseal, ResealReport};
 use super::models::{
     BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, Origin, OutputValue, PendingOp,
-    Pin, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance,
-    RunRecord, RunWriter, SyncResult, Workspace,
+    Pin, RemoteReads, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision,
+    RunProvenance, RunRecord, RunWriter, SyncResult, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -102,11 +102,9 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
     ) -> Result<Option<serde_json::Value>>;
 
-    /// (any run of the workspace recorded `read_remote_sensitive: true`, any run recorded it
-    /// at all): whether it read a `terraform_remote_state` with a sensitive output, ever, and
-    /// whether a run that records it ever ran (`models::READ_REMOTE_SENSITIVE`; agent mode,
-    /// design 0009, 9.1).
-    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<(bool, bool)>;
+    /// What the workspace's state-writing runs recorded of `read_remote_sensitive`
+    /// (`models::RemoteReads`; agent mode, design 0009, 9.1).
+    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<RemoteReads>;
 
     /// Whether a `state export` of the workspace succeeded after run `run_id` started.
     async fn exported_after(&self, workspace_id: &str, run_id: &str) -> Result<bool>;

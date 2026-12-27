@@ -857,22 +857,47 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
-    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<(bool, bool)> {
+    async fn remote_sensitive_reads(&self, workspace_id: &str) -> Result<RemoteReads> {
         let workspace_id = workspace_id.to_string();
         self.call(move |conn| {
-            Ok(conn.query_row(
+            let skip = NON_WRITING_OPERATIONS
+                .iter()
+                .map(|o| format!("'{o}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // Writers, newest first: runs that wrote state (no plan).
+            let writers = format!(
+                "SELECT json_type(provenance_json, '$.{READ_REMOTE_SENSITIVE}') AS k,
+                        json_extract(provenance_json, '$.{READ_REMOTE_SENSITIVE}') AS v
+                 FROM runs WHERE workspace_id = ?1 AND operation NOT IN ({skip}) AND ({RUN_WROTE})"
+            );
+            let (writer_true, writer_absent, writer_bool) = conn.query_row(
                 &format!(
-                    "SELECT
-                       EXISTS (SELECT 1 FROM runs WHERE workspace_id = ?1
-                         AND json_extract(provenance_json, '$.{READ_REMOTE_SENSITIVE}') = 1
-                         AND json_type(provenance_json, '$.{READ_REMOTE_SENSITIVE}') = 'true'),
-                       EXISTS (SELECT 1 FROM runs WHERE workspace_id = ?1
-                         AND json_type(provenance_json, '$.{READ_REMOTE_SENSITIVE}')
-                             IN ('true', 'false'))"
+                    "WITH w AS ({writers}) SELECT
+                       EXISTS (SELECT 1 FROM w WHERE k = 'true'),
+                       EXISTS (SELECT 1 FROM w WHERE k IS NULL),
+                       EXISTS (SELECT 1 FROM w WHERE k IN ('true', 'false'))"
                 ),
                 params![workspace_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let newest: Option<Option<String>> = conn
+                .query_row(
+                    &format!("{writers} ORDER BY started_at DESC, rowid DESC LIMIT 1"),
+                    params![workspace_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(RemoteReads {
+                writer_true,
+                writer_absent,
+                writer_bool,
+                newest: match newest.flatten().as_deref() {
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    _ => None,
+                },
+            })
         })
         .await
     }

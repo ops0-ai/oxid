@@ -1927,26 +1927,49 @@ fn declares_remote_state(ws: &config::types::WorkspaceConfig) -> bool {
 // `terraform_remote_state` (`executor::eval::read_remote_sensitive`).
 use state::models::READ_REMOTE_SENSITIVE;
 
-/// Agent mode only: refused (`sensitive_output`) when the configuration `config` declares a
-/// `terraform_remote_state` (one that does not load counts) and some run of workspace `ws_id`
-/// read one with a sensitive output, or no run of it recorded whether it did (never read by
-/// 0.11.3; this run's own read counts): oxid does not mark a remote state's sensitive
-/// outputs, so it cannot tell which values came from them.
+/// Whether agent mode refuses to print values for workspace `ws_id`
+/// (`state::models::remote_values_refused`): `config` is the configuration (`None`: it does
+/// not load, so it may declare one). Never outside agent mode.
+async fn remote_values_refused(
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    config: Option<&config::types::WorkspaceConfig>,
+) -> Result<bool> {
+    if !agent::mode::agent_mode() {
+        return Ok(false);
+    }
+    let reads = backend.remote_sensitive_reads(ws_id).await?;
+    let declares = config.is_none_or(declares_remote_state);
+    let current = executor::eval::read_remote_sensitive() == Some(true);
+    Ok(state::models::remote_values_refused(
+        reads, declares, current,
+    ))
+}
+
+/// Refused (`sensitive_output`, naming `what`) when [`remote_values_refused`].
 async fn refuse_remote_sensitive(
     backend: &dyn StateBackend,
     ws_id: &str,
     config: Option<&config::types::WorkspaceConfig>,
     what: &str,
 ) -> Result<()> {
-    if !agent::mode::agent_mode() || config.is_some_and(|c| !declares_remote_state(c)) {
-        return Ok(());
+    match remote_values_refused(backend, ws_id, config).await? {
+        true => Err(remote_sensitive_refusal(what)),
+        false => Ok(()),
     }
-    let (sensitive, recorded) = backend.remote_sensitive_reads(ws_id).await?;
-    let this_run = executor::eval::read_remote_sensitive();
-    if this_run == Some(true) || sensitive || !(recorded || this_run.is_some()) {
-        return Err(remote_sensitive_refusal(what));
+}
+
+/// A plan that will read a `terraform_remote_state` only at apply (its settings depend on
+/// what the apply makes, or it `depends_on` a changing resource) may read a sensitive output
+/// then: it counts as having read one, recorded before the apply's run starts.
+fn note_unread_remote(plan: &executor::engine::PlanSummary) {
+    let unread = plan.changes.iter().any(|c| {
+        c.address.contains("data.terraform_remote_state.")
+            && (c.planned_state.as_ref()).is_none_or(executor::unknown::contains_unknown)
+    });
+    if unread {
+        executor::eval::note_remote_read(true);
     }
-    Ok(())
 }
 
 /// The refusal of [`refuse_remote_sensitive`].
@@ -1955,11 +1978,11 @@ fn remote_sensitive_refusal(what: &str) -> anyhow::Error {
         "sensitive_output",
         format!(
             "{what} would print values in plain text, and oxid is in agent mode (OXID_AGENT_ID \
-             or an agent runtime was detected): this workspace reads another state through \
-             `terraform_remote_state` that has sensitive outputs (or no oxid 0.11.3 run has read \
-             it yet), and oxid cannot tell which values came from them, so a human must read \
-             this. `oxid plan` and `oxid apply` still work, and a human may run the same \
-             command. Removing the `terraform_remote_state` from the configuration lifts this."
+             or an agent runtime was detected): this workspace reads, or has read, another state \
+             through `terraform_remote_state` that has sensitive outputs (or a run that did not \
+             record it, by oxid 0.11.2 or older, wrote it), and oxid cannot tell which values \
+             came from them, so a human must read this. `oxid plan` and `oxid apply` still \
+             work, with outputs shown as <sensitive>, and a human may run the same command."
         ),
     )
 }
@@ -5138,6 +5161,32 @@ async fn finish_dropped_run(working_dir: &str) {
     }
 }
 
+/// `provenance` with its [`READ_REMOTE_SENSITIVE`] entry: a run that read no
+/// `terraform_remote_state` (a state edit, an import, a sync) carries the newest state-writing
+/// run's value forward, `null` when none is known. Remembered for [`finish_run`].
+async fn with_remote_read(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    provenance: &state::models::RunProvenance,
+) -> Result<state::models::RunProvenance> {
+    let mut p = provenance.clone();
+    let Some(d) = p.details.as_mut().and_then(|d| d.as_object_mut()) else {
+        return Ok(p);
+    };
+    if !d.contains_key(READ_REMOTE_SENSITIVE) {
+        let newest = backend.remote_sensitive_reads(workspace_id).await?.newest;
+        d.insert(READ_REMOTE_SENSITIVE.into(), newest.into());
+    }
+    *RECORDED_REMOTE_READ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) =
+        d.get(READ_REMOTE_SENSITIVE).and_then(|v| v.as_bool());
+    Ok(p)
+}
+
+/// What [`with_remote_read`] recorded for this process's last run.
+static RECORDED_REMOTE_READ: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
 /// Start a run: its row, the root span's `oxid.run.id`, and the `run.started` audit event.
 async fn begin_run(
     backend: &dyn StateBackend,
@@ -5148,6 +5197,7 @@ async fn begin_run(
 ) -> Result<Run> {
     stdout::run_started();
     let started = std::time::Instant::now();
+    let provenance = &with_remote_read(backend, workspace_id, provenance).await?;
     // Bounded as the run's end is: a database gone silent must not hang its start either.
     let id = bounded_call(async {
         // Debug builds: a database that never answers the run's first record.
@@ -5194,6 +5244,12 @@ async fn finish_run(
     error_message: Option<&str>,
 ) -> Result<()> {
     executor::kill_at(run.operation, "written");
+    // A `terraform_remote_state` read with a sensitive output after the run began (at apply):
+    // recorded by a run of its own, as the row records only what was known when it started.
+    let recorded = *RECORDED_REMOTE_READ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let late = executor::eval::read_remote_sensitive() == Some(true) && recorded != Some(true);
     let written = bounded_call(backend.complete_run(
         &run.id,
         status,
@@ -5223,6 +5279,28 @@ async fn finish_run(
         resources_failed,
         run.started,
     );
+    if late {
+        // Its provenance now holds `true` (`run_provenance`); a succeeded run counts as a writer.
+        let provenance = run_provenance(None);
+        let recorded = async {
+            let id = (backend.start_run(&run.workspace_id, run.operation, 0, &provenance)).await?;
+            backend
+                .complete_run(&id, "succeeded", 0, 0, None, None)
+                .await
+        };
+        match bounded_call(recorded).await {
+            Ok(()) => {
+                *RECORDED_REMOTE_READ
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(true)
+            }
+            Err(e) => eprintln!(
+                "{} the run read a sensitive output of another state, which could not be \
+                 recorded ({e:#}): agent mode may print values until a run records it",
+                "warning:".yellow().bold()
+            ),
+        }
+    }
     executor::kill_at(run.operation, "finished");
     written
 }
@@ -5613,6 +5691,7 @@ async fn cmd_plan(
         }
         Err(e) => return Err(e),
     };
+    note_unread_remote(&plan);
     engine.shutdown().await?;
     if let Some(pending) = &other_root {
         if let Err(e) = decide_root(&ws, pending, RootCheck::Plan, &plan, false) {
@@ -6300,23 +6379,25 @@ async fn cmd_show(cli: &Cli, plan_file: &str, json: bool) -> Result<()> {
     let saved = read_plan_file(plan_file, &mut None)?;
     let plan: PlanSummary = saved.plan;
 
+    // From the file alone (its plan read a sensitive remote output), then as for the state;
+    // the human form too, which shows the plan's values.
+    if agent::mode::agent_mode() {
+        let what = match json {
+            true => format!("`oxid show -json {plan_file}`"),
+            false => format!("`oxid show {plan_file}`"),
+        };
+        if saved.read_remote_sensitive == Some(true) {
+            return Err(remote_sensitive_refusal(&what));
+        }
+        let config = load_selected_workspace(cli).ok();
+        let backend = open_backend(&cli.working_dir).await?;
+        backend.initialize().await?;
+        refuse_remote_sensitive(&*backend, &saved.workspace_id, config.as_ref(), &what).await?;
+    }
     if json {
         let what = format!("`oxid show -json {plan_file}`");
         if plan_json_has_sensitive(&output::formatter::plan_json(&plan)) {
             refuse_secret_output(&what)?;
-        }
-        // From the file alone (its plan read a sensitive remote output), then as for the state.
-        if agent::mode::agent_mode() {
-            if saved.read_remote_sensitive == Some(true) {
-                return Err(remote_sensitive_refusal(&what));
-            }
-            let config = load_selected_workspace(cli).ok();
-            if config.as_ref().is_none_or(declares_remote_state) {
-                let backend = open_backend(&cli.working_dir).await?;
-                backend.initialize().await?;
-                refuse_remote_sensitive(&*backend, &saved.workspace_id, config.as_ref(), &what)
-                    .await?;
-            }
         }
         output::formatter::print_plan_json(&plan);
     } else {
@@ -6486,6 +6567,7 @@ async fn cmd_apply(
             Err(e) => return Err(e),
         },
     };
+    note_unread_remote(&plan);
     if plan_opts.refresh_only {
         operation = state::models::operation::REFRESH;
     }
@@ -8130,6 +8212,11 @@ async fn store_outputs(
     Summary(pending, counts).print();
     // By name, as OpenTofu lists them.
     values.sort_by(|(a, ..), (b, ..)| a.name.cmp(&b.name));
+    // Agent mode, a workspace whose values may come from another state's sensitive outputs:
+    // every value masked (design 0009, 9.1).
+    let mask_all = remote_values_refused(&**backend, workspace_id, Some(workspace))
+        .await
+        .unwrap_or(true);
     println!();
     println!("{}:", "Outputs".bold());
     println!();
@@ -8153,7 +8240,7 @@ async fn store_outputs(
                 output.name
             );
         }
-        let display = if sensitive {
+        let display = if sensitive || mask_all {
             "<sensitive>".to_string()
         } else {
             output::formatter::format_output_value(&value, 0)
@@ -8172,7 +8259,7 @@ async fn store_outputs(
                     .outputs
                     .iter()
                     .any(|o| o.name == name && o.sensitive);
-                let sensitive = declared || planned.is_some_and(|p| p.sensitive);
+                let sensitive = declared || planned.is_some_and(|p| p.sensitive) || mask_all;
                 (name, sensitive, ty, value)
             })
             .collect();
