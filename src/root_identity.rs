@@ -36,6 +36,9 @@ pub async fn detect(config_dir: &Path) -> Option<RootIdentity> {
         return None;
     };
     let path = prefix.trim_end_matches(['\r', '\n']).trim_end_matches('/');
+    if path.chars().any(char::is_control) {
+        return None; // it is echoed in refusals; a path with control characters is not compared
+    }
     let remote = match git(config_dir, &["remote", "get-url", "origin"]).await? {
         (0, url) => normalise_remote(url.trim()),
         _ => Remote::Local,

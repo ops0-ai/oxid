@@ -460,8 +460,9 @@ jobs:
         run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
-          VERSION=${{ steps.version.outputs.VERSION }}
           # The previous tag this one contains, in version order with v1.2.3-rc.1 before v1.2.3;
           # a stable release compares with the previous stable one.
           case "$VERSION" in *-*) skip='^$' ;; *) skip='-' ;; esac

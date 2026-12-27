@@ -108,12 +108,13 @@ pub fn redact_url(url: &str) -> String {
     }) else {
         return "(a connection string that is not a postgres:// URL, not shown)".to_string();
     };
-    let rest = rest.split('?').next().unwrap_or("");
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
     match rest.rsplit_once('@') {
         Some((userinfo, host)) => {
             let user = userinfo.split(':').next().unwrap_or("");
             format!("{scheme}://{user}:***@{host}")
         }
-        None => url.to_string(),
+        // A URL without a user may still carry `?password=` (or a token in its fragment).
+        None => format!("{scheme}://{rest}"),
     }
 }

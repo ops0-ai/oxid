@@ -3720,6 +3720,12 @@ fn redacts_database_urls() {
         "postgres://oxid:***@db:5432/oxid"
     );
     assert_eq!(redact_url("postgres://db/oxid"), "postgres://db/oxid");
+    // Without a user part the query and fragment are dropped too.
+    assert_eq!(
+        redact_url("postgres://127.0.0.1:5433/db?user=oxid&password=SECRETPW123"),
+        "postgres://127.0.0.1:5433/db"
+    );
+    assert_eq!(redact_url("https://mirror/p#tok"), "https://mirror/p");
     // #114: the keyword form is not a URL; none of it is shown.
     for keywords in ["host=db password=s3cret", "host=db password='a ?b://c'"] {
         let shown = redact_url(keywords);

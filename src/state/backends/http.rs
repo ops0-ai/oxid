@@ -43,6 +43,7 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
     let _ = bare.set_username("");
     let mut shown = bare.clone();
     shown.set_query(None);
+    shown.set_fragment(None);
     let source = shown.to_string();
     let mut req = super::client(insecure)?.get(bare);
     let decode = |s: &str| super::percent_decode(s);
