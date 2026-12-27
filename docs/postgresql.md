@@ -133,7 +133,9 @@ Behind PgBouncer or RDS Proxy in transaction pooling mode:
   client-side TCP keepalives (oxid's driver ignores `keepalives` parameters); oxid bounds its
   own calls instead: state writes, the run's first and final records and the lock release have
   client-side deadlines (5.5 minutes for a state write by default), so a database that stops
-  answering cannot hang the start or end of a run. Other reads have no client-side deadline.
+  answering cannot hang the start or end of a run. From 0.11.3 every state read has one too: the
+  pool's wait for a connection plus the statement timeout (5.5 minutes by default), after which
+  the command fails naming it. `oxid query` keeps its own `OXID_QUERY_TIMEOUT`.
   Locks are transaction-scoped advisory locks, which transaction pooling keeps.
 
 From 0.11.2, oxid also sets `default_transaction_isolation = 'read committed'` after connecting

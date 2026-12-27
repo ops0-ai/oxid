@@ -129,8 +129,12 @@ tag below.
 `uid`, `tty`, `sudo_user`, `request_id` (`OXID_REQUEST_ID`), `ci` (run id and attempt, job,
 workflow, repository, ref, pull request, event, actors), `ci_generic`, `run_context`
 (`OXID_RUN_CONTEXT`, a flat JSON object of at most 32 keys and 2 KiB), `rejected` (fields whose
-value looked like a secret and was dropped), and for an apply of a saved plan `plan.sha256` and
-`plan.made_by`, who made the plan as the file records it. Every value is cleaned first: control
+value looked like a secret and was dropped), for an apply of a saved plan `plan.sha256` and
+`plan.made_by`, who made the plan as the file records it, and from 0.11.3 `root_identity`
+(`repo`: the normalised `origin` as `url:<host>/<path>`, or `commit:<sha>` of the first commit
+without a remote; `path`: the directory in the repository), which the
+[cross-root guard](migrating.md#several-roots-on-one-database) compares, and `rollback: true`
+on a sync that made a workspace a mirror again. Every value is cleaned first: control
 characters dropped, capped at 256 bytes (512 for `reason`; a longer `ci_run_url` is dropped,
 never cut), and values that look like keys or
 tokens (AWS, GitHub, GitLab, Slack, Google, `sk-` API keys, JWTs, private keys, URLs with a
@@ -373,7 +377,8 @@ oxid init -backend-config=KEY=VALUE    # settings for reading the Terraform back
 oxid init -upgrade                     # allow module and provider versions other than the pinned ones
 oxid init -plugin-dir=PATH             # install providers only from this local directory (repeatable)
 oxid init -lockfile=readonly           # install what .terraform.lock.hcl records; fail rather than change it
-oxid init -adopt-lineage               # take the backend's lineage and serial for a workspace imported before (0.10)
+oxid init -backend=false               # install modules and providers only: no state database, no import (0.11.3)
+oxid init -adopt-lineage               # take the backend's lineage when it holds exactly oxid's export (-force otherwise)
 OXID_WORKSPACE=stage oxid init         # import Terraform workspace stage's state into workspace stage
 oxid -chdir=infra plan                 # run in another directory (before the command, as tofu)
 oxid plan                              # preview changes
@@ -394,7 +399,7 @@ oxid apply --reason "rotate keys"      # record why with the run (0.9.0; any com
 oxid apply -allow-stale                # change resources last written from a commit this one lacks (0.11; recorded)
 oxid apply -allow-stale-for=ADDRESS    # the same, for this address only (repeatable)
 oxid apply -allow-other-identity tfplan # a saved plan whose provider has another account, region or tenant now (recorded)
-oxid apply -take-over                  # take over a workspace that mirrors Terraform state (0.11; recorded)
+oxid apply -take-over                  # take over a workspace that mirrors Terraform state (0.11; recorded; -backend-config)
 oxid workspace pin <commit> [-advance] # plans and applies need a commit containing it (0.11)
 oxid workspace unpin                   # remove the pin
 oxid destroy                           # tear down infrastructure (refreshes every resource first)
@@ -414,7 +419,7 @@ oxid state recover <file>              # save the objects of .oxid/errored-<run>
 oxid state pending clear <address>     # forget a journaled create that never happened
 oxid state pending clear -all <address> # also forget its deposed or replaced old objects
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
-oxid state export [-out=FILE] [-force] # write the state as a Terraform .tfstate (encrypted as the `encryption` block says; -unencrypted); refused if Terraform wrote since
+oxid state export [-out=FILE] [-force] [-backend-config=...] # write the state as a Terraform .tfstate (encrypted as the `encryption` block says; -unencrypted); refused if Terraform wrote since
 oxid state pull                        # the same, to stdout
 oxid state encryption status [-json]   # mode, key provider, key id, rows not yet encrypted
 oxid state encryption enable           # encrypt this workspace's state with the configured key (OXID_STATE_PASSPHRASE or the encryption block)
@@ -440,15 +445,15 @@ oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
 oxid history <resource>                # resource change audit trail
 oxid drift                             # detect drift (exit 2 when found; never writes)
-oxid sync [FILE|-]                     # mirror Terraform state: the configured backend, a file or stdin (-adopt-lineage)
+oxid sync [FILE|-]                     # mirror Terraform state: the configured backend, a file or stdin (-adopt-lineage, -backend-config)
 oxid output --json                     # show outputs (Terraform-compatible)
 oxid watch                             # watch Terraform/OpenTofu JSON output
 oxid graph                             # dependency graph (DOT format)
 oxid providers                         # required providers, source and locked version
 oxid workspace new|select|list|delete|show  # workspaces; the selected one applies to other commands
                                        # (`new` and `select -or-create` switch to it; `delete -force` if it has resources)
-oxid validate                          # validate configuration
-oxid validate -json                    # the result in tofu's validate -json format (exit 1 if invalid)
+oxid validate                          # validate configuration, and warn of what plan or apply would refuse
+oxid validate -json                    # the result in tofu's validate -json format (exit 1 if invalid; warnings too)
 oxid version [-json]                   # oxid version, OpenTofu version it follows (-json: terraform_version), locked providers
 ```
 
@@ -468,11 +473,14 @@ flags, and usage errors exit with status 1, as in OpenTofu (2 means "changes" wi
 
 OpenTofu's CI flags are accepted: `-no-color`, `-refresh`/`-refresh=false` (plan, apply, destroy),
 `-input=false`; `-lock=false`, `-compact-warnings` and `-concise` have no effect (oxid always
-takes its per-resource locks). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`,
-`-get=…` and `-backend=…` with no effect. From 0.11, `-backend-config=FILE` and
-`-backend-config=key=value` are merged into the backend block's settings, as in `tofu init`, and
-used only to read the Terraform state to import; oxid keeps its own state in `.oxid/oxid.db`
-(`-w`, on a local disk: SQLite on a network file system can stall or corrupt it), or in
+takes its per-resource locks). `init` accepts `-reconfigure`, `-migrate-state`, `-force-copy`
+and `-get=…` with no effect. From 0.11.3, `-backend=false` installs modules and providers and
+opens no state database: nothing is imported, no backend is read, and on PostgreSQL no connection
+is made; with `oxid validate` it is a preflight that changes nothing ([migrating](migrating.md)).
+From 0.11, `-backend-config=FILE` and `-backend-config=key=value` are merged into the backend
+block's settings, as in `tofu init`, and used only to read the Terraform state; `oxid sync`,
+`oxid apply -take-over` and `oxid state export` take the same flags (0.11.3). oxid keeps its
+own state in `.oxid/oxid.db` (`-w`, on a local disk: SQLite on a network file system can stall or corrupt it), or in
 PostgreSQL with `OXID_DATABASE_URL`. Without a backend block they are ignored, with
 a notice. Each Terraform workspace lands in its own oxid workspace: see
 [migrating](migrating.md#3-workspaces). On/off flags take
@@ -715,8 +723,10 @@ mode) and `human_only_command` (`state encryption rotate-key`, `rekey`, `disable
 `encryption_key_missing`, `encryption_key_invalid`, `encryption_key_mismatch` and
 `encryption_value_invalid` ([encryption at rest](encryption.md#fail-closed)); `write_not_permitted`
 and `migration_required` ([enforced writes](postgresql.md#enforced-writes-setup-roles-and-writer-logins));
-`state_mismatch`, `mirror_workspace` and `backend_changed` ([migrating](migrating.md)).
-`src/agent/codes.rs` holds the full table of design 0004, and many of its codes are not raised
+`state_mismatch`, `mirror_workspace` and `backend_changed` ([migrating](migrating.md)); 0.11.3
+adds `not_initialized` (plan, apply, refresh or destroy before `oxid init`) and raises
+`sensitive_output` (agent mode, [agents](agents.md)). `src/agent/codes.rs` holds the full table,
+and many of its codes are not raised
 yet: rely on the ones above. A backend oxid cannot import from is refused as `unsupported`. Error messages are masked with the run's secrets.
 
 The `--json` of `plan`, `show` with a plan file, `apply`, `destroy`, `output`, `validate`,
@@ -906,8 +916,9 @@ as oxid's database user reads them. Columns sharing a name are kept, the later o
 `name_2`, `name_3`, ... in every format.
 
 Two commands ignore the selected workspace: `oxid query` sees every workspace's rows (filter on
-`workspace_id`), and `oxid init` imports existing Terraform state into `default` (only while
-`default` is empty and has never run).
+`workspace_id`), and `oxid init` imports existing Terraform state into the workspace
+`OXID_WORKSPACE` (or `TF_WORKSPACE`) names, `default` without them, only while that workspace
+is empty and has never run.
 
 ### Moving back to Terraform or OpenTofu
 
@@ -926,8 +937,10 @@ tofu plan                                  # No changes.
 ```
 
 `-out` writes the whole file to a temporary file next to it and links it into place, so it never
-leaves a partial file and never replaces one: if a `terraform.tfstate` from before oxid is
-still there, move it away first (or export to another name). For a remote backend, push it after `init`:
+leaves a partial file and never replaces one: over an existing `terraform.tfstate` (often the
+state oxid imported from) it is refused, naming the way through: `oxid state export
+-out=oxid.tfstate`, then `mv terraform.tfstate terraform.tfstate.pre-oxid && mv oxid.tfstate
+terraform.tfstate`. For a remote backend, push it after `init`:
 `terraform state push terraform.tfstate`. A workspace imported from Terraform state keeps that
 state's lineage. Export first reads the Terraform state the configuration's backend holds now
 (where `tofu state push` writes) and refuses (`backend_changed`) unless it has the lineage oxid
@@ -937,8 +950,9 @@ serial is one above the serial it read there, so the push needs no `-force`, als
 the import and after oxid applied, and a Terraform apply between export and push makes
 `tofu state push` refuse it. With no backend state to go by (`-force`, or nothing there), the
 serial is one above every serial oxid imported, synced or wrote. The check fails closed: refused
-too when that state cannot be read, when the workspace was imported with `-backend-config`
-(oxid does not keep those settings), when the backend settings changed since the import, when
+too when that state cannot be read (each backend read gives up after 60 seconds), when the
+workspace was imported with `-backend-config` and the same flags are not given again (oxid keeps
+only their hash), when the backend settings changed since the import, when
 another Terraform workspace is selected (`TF_WORKSPACE` or `.terraform/environment`), and when
 the backend holds no state while oxid holds one (imported from a file or standard input). After an export was pushed and oxid changed the
 state again, the next export is refused the same way. `oxid state export -force` exports anyway,

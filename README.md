@@ -51,8 +51,9 @@ AGENT_ID | OPERATION | STATUS
 my-agent | apply     | succeeded
 ```
 
-On an existing project, `oxid init` imports your Terraform state (local, S3, GCS, HTTP, pg, or HCP
-Terraform, read only); then `oxid plan` and `oxid apply` as usual. See
+On an existing project, `oxid init` imports your Terraform state (local, S3, GCS, Azure Blob
+Storage, HTTP, pg, or HCP Terraform, read only); `oxid plan` works at once, and state from a
+remote backend stays a read-only mirror until you run `oxid apply -take-over`. See
 [migrating](docs/migrating.md). Also: Homebrew (`brew tap ops0-ai/tap && brew trust ops0-ai/tap && brew install oxid`; `brew trust`
 only on Homebrew versions that ask for it), or binaries on the
 [releases page](https://github.com/ops0-ai/oxid/releases) (signed: see

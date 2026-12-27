@@ -182,7 +182,7 @@ runs:
       run: |
         set -uo pipefail
         if [ -z "${OXID_DATABASE_URL:-}" ]; then
-          echo "::warning::OXID_DATABASE_URL is not set: planning against a new, empty SQLite state on this runner"
+          echo "::warning::OXID_DATABASE_URL is not set: init imports into a new SQLite file on this runner (a read-only mirror for remote state), which is gone when the job ends"
         fi
         oxid init -input=false -no-color || exit 1
         # GitHub runs bash with -e: exit 2 (changes) must not end the step.

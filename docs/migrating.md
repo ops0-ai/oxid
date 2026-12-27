@@ -1,7 +1,37 @@
 # Migrating to oxid, and upgrading
 
 How to bring an existing Terraform or OpenTofu project to oxid, run both side by side for a
-while, hand the state back, and upgrade oxid itself from 0.10 to 0.11.
+while, hand the state back, and upgrade oxid itself.
+
+## The flow
+
+Until a person takes a Terraform workspace over, oxid only reads it. Going back is an export, a
+push and one `oxid sync`.
+
+1. **Upgrade every oxid runner first** (laptops, CI, Atlantis) to the same release, 0.11.3 or
+   later: an older runner on the same database keeps its own, weaker rules.
+2. **Preflight**, changing nothing: `oxid init -backend=false && oxid validate`
+   ([below](#1-preflight)).
+3. **Choose the state database**: for a team or CI, set `OXID_DATABASE_URL` before the first
+   `oxid init` ([where your state goes](#where-your-state-goes)).
+4. **One `oxid init` per Terraform workspace** ([workspaces](#3-workspaces)). State read from a
+   remote backend becomes a read-only mirror: `oxid plan`, `oxid query`, `oxid output` and
+   `oxid drift` work, and every write is refused (`mirror_workspace`).
+5. **The take-over, by a person**: stop Terraform's writers, then
+
+   ```bash
+   oxid sync
+   oxid plan -detailed-exitcode     # exit 0: oxid plans no changes
+   oxid apply -take-over
+   ```
+
+Steps 2 to 4 are safe for an agent. Step 5 and the rollback ([going back](#5-going-back)) need a
+person, and oxid refuses them in agent mode. Agent mode is a convenience, not a control: the
+control that holds is encrypting the state and withholding the key
+([encryption at rest](encryption.md), [agents](agents.md)).
+
+Run every pipe below with `set -o pipefail` (bash), so a failed `tofu state pull` or `oxid state
+export` stops the pipe instead of feeding the next command nothing.
 
 ## Where your state goes
 
@@ -13,20 +43,39 @@ first `oxid init`**, so every runner sees the same state; on PostgreSQL, sensiti
 key ([PostgreSQL](postgresql.md), [encryption at rest](encryption.md)). Add `.oxid/` to
 `.gitignore`: it holds the state.
 
-## 1. Check the configuration
+A SQLite file keeps the state on that machine only. `init` warns when it makes a mirror there,
+and `oxid apply -take-over` of a remote backend's state into SQLite is refused in CI (`CI` set to
+anything but `0` or `false`, or a CI system oxid detects, such as GitHub Actions, GitLab CI or
+Atlantis), naming `OXID_DATABASE_URL`: two jobs with a SQLite copy each could both take the same
+backend over. Take over from the shared database.
 
-Copy the project, and in the copy run `oxid init`, then `oxid plan` (with `OXID_DATABASE_URL`
-unset, so the copy's state stays in its own `.oxid/oxid.db`). `oxid plan` needs `init` first, and
-`oxid validate` does too for a configuration with registry or git modules. oxid stops with an
-error naming anything it does not run yet, before it changes anything. See
-[compatibility](compatibility.md#not-supported-yet). `remote-exec`, `file` and `ephemeral`
-resources are refused only when a plan would run them. `oxid plan` never writes resource state.
-Delete the copy afterwards: its `.oxid/oxid.db` holds the state's secrets in plain text.
+## 1. Preflight
+
+```bash
+oxid init -backend=false     # install modules and providers only
+oxid validate                # errors, and warnings for what plan or apply would refuse
+```
+
+`-backend=false` opens no state database: nothing is imported, no workspace is created, no backend
+is read, and on PostgreSQL no connection is made (`-backend-config` is said to be ignored with
+it). `oxid validate` then lists, from the configuration alone and through every module, what a
+later plan or apply would refuse: WinRM provisioners, connection types other than SSH,
+`proxy_host`, an unknown `target_platform`, ephemeral values where they are not allowed (outputs,
+module variables, `for_each`, import IDs), `try` and `can` with `...`, `base64gzip`, and
+`terraform_remote_state` backends and settings oxid does not read. `oxid validate -json` reports
+them as warnings (`warning_count`); the exit status stays 0 without errors. Anything else oxid
+does not run yet stops the run with an error naming it, before it changes anything. See
+[compatibility](compatibility.md#not-supported-yet).
+
+`oxid plan`, `apply`, `refresh` and `destroy` before `oxid init` are refused (`not_initialized`,
+after any configuration error) and create nothing. `-backend=false` still rewrites
+`.terraform/modules/modules.json`: see [side by side](#4-running-side-by-side-oxid-sync).
 
 ## 2. Import the state with `oxid init`
 
 `oxid init` installs providers and modules and imports the configuration's Terraform state into
-oxid's state database. It reads the state; it never writes or locks the Terraform backend.
+oxid's state database. It reads the state; it never writes or locks the Terraform backend. Every
+backend read gives up after 60 seconds, naming the backend and its endpoint, never credentials.
 
 | Where the state is | What oxid reads |
 |---|---|
@@ -43,25 +92,44 @@ oxid init
 oxid plan          # expect: No changes.
 ```
 
-- `-backend-config=FILE` and `-backend-config=key=value` work as in `tofu init`: they are merged into the backend's settings, and used only to read the Terraform state. Only `init` takes them: a later `oxid sync`, or `oxid import tfstate` without a path, reads the block alone.
+What the import makes of the workspace:
+
+| The configuration and the state | The workspace is | What oxid may do |
+|---|---|---|
+| a backend other than `local` names a state that exists | a **mirror** of it | plan, query, output, drift and `oxid sync`; every write is refused (`mirror_workspace`) until `oxid apply -take-over` |
+| `oxid import tfstate FILE` or `-` while the configuration has such a backend block | a **mirror** | the same |
+| a local state file, no backend block or `backend "local"` | a **copy**, oxid's | apply at once (stop Terraform's writers first, or run `oxid sync` to make it a mirror) |
+| the backend holds no state yet | **new**, oxid's | apply at once: there is nothing to take over |
+| oxid applied, took it over or edited its state | **owned** by oxid | everything; `oxid sync` is refused (except the [rollback](#5-going-back)), and `oxid import tfstate` needs `-force` |
+
+`init` ends by naming the take-over steps when it made a mirror. A workspace oxid 0.11.2 imported
+from a remote backend stays writable until `oxid sync` or a take-over.
+
+- `-backend-config=FILE` and `-backend-config=key=value` work as in `tofu init`: they are merged
+  into the backend's settings, and used only to read the Terraform state. Pass the same flags to
+  `oxid sync`, `oxid apply -take-over` and `oxid state export` (`state pull`): without them those
+  are refused, naming them (`backend_changed` for the take-over and the export, `state_mismatch`
+  for sync), and flags that name another state are refused with `state_mismatch`.
 - Backend settings in the block must be literals. An expression (`bucket = var.bucket`) is refused: in a setting oxid reads for `s3`, in any setting for the other backends. Leave it out of the block and pass it with `-backend-config` (a partial configuration), or pipe the state in. A `backend "local"` whose `path` is an expression is a warning: nothing is imported.
 - Settings that change what is read or how oxid authenticates, and that oxid does not implement
   (`sse_customer_key`, static `access_key`, `source_identity`, ...), are refused by name, never
   ignored.
 - Not read yet: other backends (`kubernetes`, `consul`, ...). Pipe the state in instead:
-  `tofu state pull | oxid import tfstate -`.
+  `tofu state pull | oxid import tfstate -`. With the backend block in place, that makes a
+  mirror too.
 - State that OpenTofu encrypted with `pbkdf2` and `aes_gcm` is decrypted with the configuration's
   `encryption` block (or `TF_ENCRYPTION`) and stored encrypted with the same key
   ([encryption at rest](encryption.md)).
 - If the state cannot be read, `init` fails and creates nothing. If the backend holds no state yet,
   nothing is imported and planning starts empty.
+- A re-run of `oxid init` on a workspace already imported or written makes no backend call.
 - `oxid import tfstate [path|-]` imports into the selected workspace by hand: a file, standard
-  input, or with no path, the configured backend.
-- Behaviour change (0.11.2): `oxid import tfstate` into a workspace imported before is refused
-  (`mirror_workspace`) once oxid has written to it since (an apply, a destroy, a `state` edit):
-  an import only adds rows, so objects oxid destroyed since would be tracked again and the
-  outputs reverted. Keep a workspace that follows Terraform state current with `oxid sync`
-  instead; `-force` imports anyway, and is refused in agent mode.
+  input, or with no path, the configured backend. Into a workspace oxid owns it is refused
+  (`mirror_workspace`), also when no source is recorded if the configuration names a remote
+  backend: an import only adds rows, so objects removed since would be tracked again and the
+  outputs reverted. `-force` imports anyway and the workspace stays oxid's (`oxid sync` stays
+  refused); `-force` is refused in agent mode. An import into a copy that makes it a mirror
+  replaces its rows, as `sync` does.
 
 The import keeps the state's lineage and serial, and records where it came from.
 
@@ -98,10 +166,20 @@ TF_WORKSPACE=staging oxid init                   # Terraform's staging into oxid
 TF_WORKSPACE=prod OXID_WORKSPACE=prod-eu oxid init   # Terraform's prod into oxid's prod-eu
 ```
 
-`init` creates the workspace when it does not exist, and after importing `default` it names the
-other Terraform workspaces a local, `s3`, `gcs`, `azurerm` or `pg` backend has (not `http` or
-HCP). When tofu has another workspace selected (`.terraform/environment`) and neither variable is
-set, `init` refuses and asks which one you mean.
+Every Terraform workspace, one `init` each:
+
+```bash
+set -euo pipefail
+workspaces=$(tofu workspace list | tr -d '*')
+for ws in $workspaces; do TF_WORKSPACE="$ws" oxid init; done
+```
+
+`init` creates the workspace when it does not exist. When it has just read `default` from the
+backend, it names the other Terraform workspaces that hold state and that no workspace of this
+database holds yet, for a local, `s3`, `gcs`, `azurerm` or `pg` backend (not `http` or HCP), and
+prints one warning when the listing fails. When tofu has another workspace selected
+(`.terraform/environment`) and neither variable is set, `init` refuses and asks which one you
+mean.
 
 ### One state, one workspace
 
@@ -114,8 +192,51 @@ Import it into a workspace of its own:
 TF_WORKSPACE=prod OXID_WORKSPACE=<name> oxid init
 ```
 
-`tofu init -migrate-state` gives a state a new lineage. If that is why the lineage changed, pass
-`-adopt-lineage` to `oxid sync` or `oxid import tfstate` (recorded in the run).
+`tofu init -migrate-state` gives a state a new lineage. If that is why the lineage changed:
+
+- on a mirror, `oxid sync -adopt-lineage` reads the new state and takes its lineage
+  (`oxid init -adopt-lineage` is refused there, naming it);
+- on a copy or a workspace oxid owns, `oxid init -adopt-lineage` takes the lineage only when the
+  backend holds exactly what `oxid state export` writes now. Otherwise it is refused
+  (`backend_changed`): compare `tofu state pull` with `oxid state list`, and when Terraform wrote
+  nothing, pass `oxid init -adopt-lineage -force`. The workspace keeps its ownership.
+
+Both need the providers' schemas, so run `oxid init` once first. `-adopt-lineage` and `-force`
+are for a person: agent mode refuses them.
+
+### Several roots on one database
+
+On a shared database, give each configuration root its own workspaces: set `OXID_WORKSPACE` per
+root (`net-prod`, `app-prod`). oxid guards against one root writing another's workspace by
+mistake. Each run records its root: the repository (its normalised `origin`, or its first commit
+without one) and the directory in it, never the remote's URL as given. Before any provider call,
+plan, apply, refresh, destroy, taint, untaint, `import ADDRESS ID` and the state edits compare:
+
+1. the state source, offline: the backend settings as written (without the environment or URL
+   queries), or a local state file's lineage. Another state is refused (`state_mismatch`);
+2. where that cannot tell, the root that wrote last. From a different root, any apply that
+   changes something is refused, a plan only when it deletes, replaces or forgets, and every
+   other command at once (`state_mismatch`, naming both roots and `OXID_WORKSPACE`).
+
+A root moved with `git mv` and committed is accepted by a whole apply from its new place, which
+records it there. Outside git, and for workspaces only 0.11.2 or older wrote, nothing is
+compared: there, and for roots with no backend block, `OXID_WORKSPACE` is what keeps roots apart.
+This guards against accidents; it is not a security control.
+
+Move the consumers of `terraform_remote_state` first, then their producers. Once a producer is
+oxid's, an oxid consumer reads its outputs from oxid's copy
+([compatibility](compatibility.md#terraform_remote_state)), but a consumer still on Terraform
+reads the producer's old backend, whose state stopped changing at the import. To keep such a
+consumer current, push the producer's state back after each oxid apply of the producer, with the
+producer's Terraform writers still stopped:
+
+```bash
+set -o pipefail
+oxid state export -force | tofu state push -      # in the producer's directory
+```
+
+`-force` turns off the export's check that Terraform wrote nothing since, which is why the
+writers must stay stopped.
 
 ## 4. Running side by side: `oxid sync`
 
@@ -129,18 +250,21 @@ tofu state pull | oxid sync -      # from standard input
 ```
 
 A workspace kept current by `sync` is a mirror: Terraform still owns it. oxid refuses to apply
-to it (`mirror_workspace`), so the two never write over each other. `sync` refuses a state that is another one (`state_mismatch`), or older than the last one it synced (`-adopt-lineage` lets both through).
+to it (`mirror_workspace`), so the two never write over each other. `sync` refuses a state that
+is another one (`state_mismatch`), also when the backend block now names another state than the
+one the workspace holds, and one older than the last one it synced (`-adopt-lineage` lets both
+through). In agent mode, `oxid sync` without a file is allowed into a new workspace or a mirror.
 
-A workspace imported by `oxid init` (or `oxid import tfstate`) is not a mirror: oxid may apply to
-it at once. If Terraform or OpenTofu still applies to the same state, run `oxid sync` once after
-the import so the workspace becomes a mirror, or stop Terraform's writers before the first
-`oxid apply`.
+`oxid init` and `tofu init` share `.terraform/`: `oxid init` (also with `-backend=false`) rewrites
+`.terraform/modules/modules.json`, so run `tofu init` (or `terraform init`) again before using
+tofu in that checkout, and commit `.terraform.lock.hcl` first.
 
-When you are ready to move, stop Terraform's writers, sync once more, then take the workspace
-over:
+When you are ready to move, stop Terraform's writers, sync once more, check the plan, then take
+the workspace over:
 
 ```bash
 oxid sync
+oxid plan -detailed-exitcode       # exit 0
 oxid apply -take-over
 ```
 
@@ -155,15 +279,72 @@ turn off the CI jobs that run `terraform apply`.
 (below): sync again to bring in a newer one. `-force` takes it over anyway. The check is one
 read just before the take-over, so stop Terraform's writers first: a write after it is not seen.
 
-From then on oxid owns the workspace, and `sync` refuses to overwrite it (`mirror_workspace`), as it does after any oxid write to a workspace (an apply, a `state` edit).
-`oxid state export` is not such a write: a mirror stays a mirror after it.
-`-take-over` is recorded in the run, and refused in agent mode (`approval_required`): a person
-runs it.
+From then on oxid owns the workspace, and `sync` refuses to overwrite it (`mirror_workspace`), as
+it does after any oxid write to a workspace (an apply, a `state` edit). `oxid state export` is
+not such a write: a mirror stays a mirror after it. `-take-over` is recorded in the run, and
+refused in agent mode (`approval_required`): a person runs it.
 
-Keep the `backend` block after the move. With it, a CI job whose `OXID_DATABASE_URL` is missing or
-wrong is refused instead of planning every resource as new, and a rollback can still be checked
-against the backend. `oxid init` still lists the backend's other workspaces, so it needs that
-backend's credentials and network access.
+### In CI
+
+A job that applied on merge right after `init` stops at `mirror_workspace` until the take-over,
+which a person runs once against the shared database. Until then, a scheduled job running `oxid
+sync` keeps the mirrors current (CI is not agent mode). Remove it at the take-over: after it,
+that sync is refused (`mirror_workspace`).
+
+With the GitHub Action ([`integrations/github-actions`](../integrations/github-actions)):
+
+```yaml
+      - uses: actions/checkout@<full commit SHA>
+        with:
+          fetch-depth: 0                   # oxid checks each resource's last writer
+      - uses: ops0-ai/oxid/integrations/github-actions@<full commit SHA>
+        with:
+          version: 0.11.3
+          working-directory: infra
+        env:
+          OXID_DATABASE_URL: ${{ secrets.OXID_DATABASE_URL }}
+          OXID_STALE_GUARD: strict
+          TF_CLI_ARGS_plan: -var-file=prod.tfvars
+```
+
+The action runs `oxid init` and `oxid plan -detailed-exitcode -out`; `-var-file` and other plan
+flags go through `TF_CLI_ARGS_plan`, as in OpenTofu. `OXID_STALE_GUARD=strict` is recommended in
+CI: it refuses an update over a writer the history cannot check
+([safe concurrency](concurrency.md)). Without `OXID_DATABASE_URL` the job imports into a new
+SQLite file on the runner (a mirror for remote state), which is gone when the job ends, and
+warns.
+
+With Atlantis ([`integrations/atlantis`](../integrations/atlantis)): oxid detects Atlantis as CI
+without `CI` set. A server-side `run` step gets none of the project's `extra_args`, so write
+`-backend-config` flags into the `oxid init` step, and with several projects on one database set
+`OXID_WORKSPACE` per project (the README shows how).
+
+With GitLab CI:
+
+```yaml
+oxid-plan:
+  image: debian:12
+  variables:
+    OXID_VERSION: v0.11.3
+    GIT_DEPTH: "0"                     # the full history
+    OXID_STALE_GUARD: strict
+  script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates git
+    - curl -fsSL https://raw.githubusercontent.com/ops0-ai/oxid/main/install.sh | bash
+    - cd infra
+    - oxid init -input=false
+    - oxid plan -input=false -detailed-exitcode -out=oxid.tfplan || [ $? -eq 2 ]
+```
+
+Set `OXID_DATABASE_URL` as a masked CI/CD variable.
+
+### Keep the `backend` block
+
+Keep the `backend` block after the move, as long as you may want a rollback. With it, a CI job
+whose `OXID_DATABASE_URL` is missing imports into a fresh SQLite mirror and is warned, and its
+`-take-over` is refused, instead of planning every resource as new; and a rollback, or
+`-adopt-lineage`, can still be checked against the backend. Delete the block once the workspace
+was taken over and no rollback is wanted.
 
 ## 5. Going back
 
@@ -175,12 +356,35 @@ raises the backend's serial to the export's or above, so `tofu state push` refus
 With no backend state to go by (`-force`, or nothing there yet), the serial is one above every
 serial oxid imported, synced or wrote.
 
+A remote backend, by a person:
+
+```bash
+set -o pipefail
+oxid state export | tofu state push -    # no -force needed
+tofu plan -detailed-exitcode             # exit 0
+oxid sync                                # the workspace is a mirror again
+```
+
+A local state file:
+
 ```bash
 oxid state export -out=oxid.tfstate
-tofu init
-tofu state push oxid.tfstate       # no -force needed
-tofu plan                          # No changes.
+mv terraform.tfstate terraform.tfstate.pre-oxid && mv oxid.tfstate terraform.tfstate
+tofu plan -detailed-exitcode             # exit 0
+oxid sync                                # the workspace is a mirror again
 ```
+
+`oxid state export -out` never replaces a file: over an existing `terraform.tfstate` it is
+refused, naming these two moves.
+
+The last `oxid sync` (without a file) makes the workspace a mirror again when the backend holds
+exactly oxid's export and oxid wrote nothing since; the run records `rollback: true`. A Terraform
+apply between the push and the sync keeps it refused. It needs the providers' schemas (`oxid
+init`), and agent mode refuses it.
+
+Terraform 1.5 plans an in-place update after the push of each resource with a sensitive
+attribute, changing no value, only which attributes are marked sensitive; `terraform apply` of
+that plan settles it. OpenTofu plans no changes.
 
 - **Nothing written since?** A push replaces whatever the backend holds, so `oxid state export`
   first reads the Terraform state the configuration's backend holds now (where `tofu state push`
@@ -191,7 +395,7 @@ tofu plan                          # No changes.
 
   It refuses, failing closed, when it cannot tell:
   - the backend cannot be read (no credentials, unreachable, the block removed);
-  - the workspace was imported with `-backend-config` settings, which oxid does not keep;
+  - the workspace was imported with `-backend-config` settings and the same flags are not given;
   - the backend settings changed since the import;
   - another Terraform workspace is selected (`TF_WORKSPACE`, or `tofu workspace select` in
     `.terraform/environment`) than the one oxid imported, since that is where the push writes;
@@ -221,6 +425,14 @@ OpenTofu does (`agent`, or `SSH_AUTH_SOCK` set). Unlike OpenTofu, it never forwa
 the server: a remote script that uses your keys from there (`git clone git@...` over SSH, `ssh`
 to a third host) fails under oxid. Give the server its own credential instead: a deploy key
 uploaded with `file`, an HTTPS clone with a token, or a key the machine image already has.
+
+## Upgrading from oxid 0.11.2
+
+Upgrade every runner that shares a database together. 0.11.3 needs no schema migration, and 0.11.2
+and 0.11.3 runners can share one database: 0.11.2 reads 0.11.3's mirrors as mirrors and refuses to
+apply to them. But 0.11.2 still imports a remote backend as a writable copy, and does not run the
+cross-root guard, so a 0.11.2 runner left behind can write where 0.11.3 would refuse. The
+behaviour changes are listed in the [CHANGELOG](../CHANGELOG.md).
 
 ## Upgrading from oxid 0.10
 
