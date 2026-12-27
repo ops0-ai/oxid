@@ -857,6 +857,20 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
+    async fn workspace_secret_digests(&self, workspace_id: &str) -> Result<Vec<String>> {
+        let workspace_id = workspace_id.to_string();
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT d.value FROM runs, json_each(runs.provenance_json, '$.secret_digests') d
+                 WHERE runs.workspace_id = ?1
+                   AND json_type(runs.provenance_json, '$.secret_digests') = 'array'",
+            )?;
+            let rows = stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn holder_renewed_since(
         &self,
         workspace_id: &str,

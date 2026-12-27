@@ -168,3 +168,45 @@ fn an_unmarked_output_that_copies_a_secret_is_refused() {
     let t = harness::ok(r.run(&["output", "fine"], &AGENT));
     assert!(t.contains("shown"), "{t}");
 }
+
+/// A remote state's sensitive output copied into a resource and an unmarked output, in a
+/// workspace not encrypted: `show -json` of the saved plan and of the state, and every
+/// `output` form that shows the copy, are refused in agent mode. Nothing marks the copies:
+/// the plan file lists its secrets, and the runs record which values they read (an apply of a
+/// saved plan too).
+#[test]
+fn a_remote_state_secret_copied_into_state_is_refused() {
+    for (pg, saved) in dbs().into_iter().flat_map(|pg| [(pg, false), (pg, true)]) {
+        let base = tempfile::tempdir().unwrap();
+        let producer = format!(
+            r#"{{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"5e5e5e5e-0000-4000-8000-00000000005f","outputs":{{"pw":{{"value":"{SECRET}","type":"string","sensitive":true}}}},"resources":[]}}"#
+        );
+        let tf = "data \"terraform_remote_state\" \"p\" {\n  backend = \"local\"\n  config  = { path = \"producer.tfstate\" }\n}\nresource \"terraform_data\" \"use\" {\n  input = data.terraform_remote_state.p.outputs.pw\n}\noutput \"copy\" {\n  value = data.terraform_remote_state.p.outputs.pw\n}\noutput \"plain\" {\n  value = \"shown\"\n}\n";
+        let r = Root::new(base.path(), "app", tf, pg);
+        r.write("producer.tfstate", &producer);
+        r.ok(&["init"]);
+        match saved {
+            true => {
+                r.ok(&["plan", "-out=first.tfplan"]);
+                r.ok(&["apply", "first.tfplan"])
+            }
+            false => r.ok(&["apply", "-auto-approve"]),
+        };
+        r.ok(&["plan", "-out=p.tfplan"]);
+        // A human sees it.
+        assert!(r.stdout(&["show", "-json", "p.tfplan"]).contains(SECRET));
+        assert!(r.stdout(&["show", "-json"]).contains(SECRET));
+        for args in [
+            &["show", "-json", "p.tfplan"][..],
+            &["show", "-json"],
+            &["plan", "--json"],
+            &["output", "copy"],
+            &["output", "-json"],
+            &["output"],
+        ] {
+            refused(&r, args);
+        }
+        let t = harness::ok(r.run(&["output", "plain"], &AGENT));
+        assert!(t.contains("shown"), "{t}");
+    }
+}

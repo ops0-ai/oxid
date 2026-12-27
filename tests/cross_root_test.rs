@@ -366,6 +366,37 @@ fn a_committed_move_is_accepted_by_a_whole_apply() {
     assert_eq!(network.addresses("default"), ["terraform_data.n"]);
 }
 
+/// `git mv net network`, committed, and a whole apply from `network` with no changes: it records
+/// the new place, so after `git mv network core` a change applies from `core`.
+#[test]
+fn a_move_applied_without_changes_is_recorded() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = repo(base.path(), "repo", Some(REPO));
+    let db = Root::new(base.path(), "db", "", false);
+    let ceiling = base.path().to_str().unwrap();
+    let mut net = root(base.path(), "repo/net", &config(&["n"]), false).sharing(&db);
+    net.set("GIT_CEILING_DIRECTORIES", ceiling);
+    commit(&dir);
+    net.ok(&["init"]);
+    net.ok(&["apply", "-auto-approve"]);
+    git(&dir, &["mv", "net", "network"]);
+    commit(&dir);
+    let mut network = root(base.path(), "repo/network", &config(&["n"]), false).sharing(&net);
+    network.set("GIT_CEILING_DIRECTORIES", ceiling);
+    let t = network.ok(&["apply", "-auto-approve"]);
+    assert!(t.contains("No changes"), "{t}");
+    git(&dir, &["mv", "network", "core"]);
+    commit(&dir);
+    let mut core = root(base.path(), "repo/core", &config(&["n", "m"]), false).sharing(&net);
+    core.set("GIT_CEILING_DIRECTORIES", ceiling);
+    commit(&dir);
+    core.ok(&["apply", "-auto-approve"]);
+    assert_eq!(
+        core.addresses("default"),
+        ["terraform_data.m", "terraform_data.n"]
+    );
+}
+
 /// Roots `b` and `d` of one repository on one workspace, `d` wrote last; `git mv d e`: `b`, there
 /// all along, is not where `d` went, so its apply is refused as its plan is, staged and
 /// committed, and `d`'s resource stays. Before, the apply destroyed it. `e` takes over by a

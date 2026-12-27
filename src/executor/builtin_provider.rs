@@ -449,7 +449,7 @@ pub async fn read(
         if output.get("sensitive").and_then(Value::as_bool) == Some(true) {
             let mut leaves = Vec::new();
             crate::executor::eval::value_string_leaves(&v, &mut leaves);
-            crate::executor::eval::note_run_secrets(&leaves);
+            crate::executor::eval::note_remote_state_secrets(&leaves);
         }
         outputs.insert(name.clone(), v);
     }

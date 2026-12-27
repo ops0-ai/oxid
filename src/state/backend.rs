@@ -102,6 +102,10 @@ pub trait StateBackend: Send + Sync {
         workspace_id: &str,
     ) -> Result<Option<serde_json::Value>>;
 
+    /// The `secret_digests` provenance entries of the workspace's runs, together: what
+    /// remote state secrets its runs read (agent mode, design 0009, 9.1).
+    async fn workspace_secret_digests(&self, workspace_id: &str) -> Result<Vec<String>>;
+
     // ─── Resource CRUD ──────────────────────────────────────────────────────
 
     /// Get a resource by workspace and address.

@@ -929,6 +929,38 @@ pub fn run_secrets() -> Vec<String> {
     RUN_SECRETS.read().map(|v| v.clone()).unwrap_or_default()
 }
 
+/// The run's secrets read from a remote state's sensitive outputs: unmarked, so what copies
+/// them into the state is not marked either. A run on a workspace not encrypted records their
+/// [`secret_digest`]s, which agent mode looks for in what it would print.
+static REMOTE_STATE_SECRETS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Add `secrets` (a remote state's sensitive outputs) to the run's secrets and to
+/// [`REMOTE_STATE_SECRETS`].
+pub fn note_remote_state_secrets(secrets: &[String]) {
+    note_run_secrets(secrets);
+    if let Ok(mut all) = REMOTE_STATE_SECRETS.write() {
+        for s in secrets {
+            if !all.contains(s) {
+                all.push(s.clone());
+            }
+        }
+    }
+}
+
+/// The secrets noted by [`note_remote_state_secrets`].
+pub fn remote_state_secrets() -> Vec<String> {
+    REMOTE_STATE_SECRETS
+        .read()
+        .map(|v| v.clone())
+        .unwrap_or_default()
+}
+
+/// What a run records of the secret `s` (SHA-256, hex): a value found again by its digest.
+pub fn secret_digest(s: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(format!("oxid-secret\0{s}").as_bytes()))
+}
+
 /// `text` with each secret of this run it shows replaced by "(sensitive value)".
 pub fn mask_run_secrets(text: &str) -> String {
     let secrets = match RUN_SECRETS.read() {
