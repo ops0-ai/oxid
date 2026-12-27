@@ -3,3 +3,8 @@
 /scripts/   @chaitanya-sistla
 /Cross.toml @chaitanya-sistla
 /.cargo/    @chaitanya-sistla
+/build.rs   @chaitanya-sistla
+/Cargo.toml @chaitanya-sistla
+/Cargo.lock @chaitanya-sistla
+/rust-toolchain.toml @chaitanya-sistla
+/mise.toml  @chaitanya-sistla
