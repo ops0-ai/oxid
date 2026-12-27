@@ -45,7 +45,7 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
     shown.set_query(None);
     shown.set_fragment(None);
     let source = shown.to_string();
-    let mut req = super::client(insecure)?.get(bare);
+    let mut req = super::reader_client(insecure)?.get(bare);
     let decode = |s: &str| super::percent_decode(s);
     let user = (text(settings, "username").map(str::to_string))
         .or(Some(decode(url.username())).filter(|u| !u.is_empty()));

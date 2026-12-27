@@ -110,7 +110,7 @@ impl Container {
             account: account.to_string(),
             url,
             auth,
-            client: super::client(false)?,
+            client: super::reader_client(false)?,
             timeout,
         })
     }

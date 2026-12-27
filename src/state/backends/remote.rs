@@ -112,7 +112,7 @@ pub async fn metadata(
     let name = workspace_name(backend_type, settings, workspace)?;
     let (host, base) = host_and_base(settings);
     let token = token(settings, &host)?;
-    let client = super::client(false)?;
+    let client = super::reader_client(false)?;
     let ws_url = format!(
         "{base}/api/v2/organizations/{}/workspaces/{}",
         enc(org),
@@ -160,7 +160,7 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
         .and_then(|v| v.as_str())
         .context("the state version has no hosted-state-download-url")?;
     let url = reqwest::Url::parse(url).context("hosted-state-download-url is not a URL")?;
-    let mut req = super::client(false)?.get(url.clone());
+    let mut req = super::reader_client(false)?.get(url.clone());
     // The token only to the configured host: the download URL is signed, and may be another.
     if crate::svchost::host_port(&url) == host.to_ascii_lowercase() {
         req = req.bearer_auth(token(settings, &host)?);
@@ -186,7 +186,7 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
         if next.scheme() != "https" && !super::test_plain_http() {
             bail!("the HCP state download redirected to a URL that is not https");
         }
-        resp = super::client(false)?
+        resp = super::reader_client(false)?
             .get(next)
             .send()
             .await

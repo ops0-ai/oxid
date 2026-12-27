@@ -397,6 +397,35 @@ fn a_move_applied_without_changes_is_recorded() {
     );
 }
 
+/// The same on a copy (imported, never applied): the no-change apply from the new place is
+/// accepted and records nothing, so the workspace stays a copy; the first apply that changes
+/// something records the new place.
+#[test]
+fn a_move_applied_without_changes_keeps_a_copy_a_copy() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = repo(base.path(), "repo", Some(REPO));
+    let db = Root::new(base.path(), "db", "", false);
+    let ceiling = base.path().to_str().unwrap();
+    let mut net = root(base.path(), "repo/net", &config(&["n"]), false).sharing(&db);
+    net.set("GIT_CEILING_DIRECTORIES", ceiling);
+    commit(&dir);
+    net.ok(&["init"]);
+    let state = harness::tfstate(base.path(), &["n"], "default");
+    harness::ok(net.run_in(&["import", "tfstate", "-"], &[], Some(&state)));
+    assert_eq!(net.last_write("default"), "import");
+    git(&dir, &["mv", "net", "network"]);
+    commit(&dir);
+    let mut network = root(base.path(), "repo/network", &config(&["n"]), false).sharing(&net);
+    network.set("GIT_CEILING_DIRECTORIES", ceiling);
+    let t = network.ok(&["apply", "-auto-approve"]);
+    assert!(t.contains("No changes"), "{t}");
+    assert_eq!(network.last_write("default"), "import");
+    network.write("main.tf", &config(&["n", "m"]));
+    commit(&dir);
+    network.ok(&["apply", "-auto-approve"]);
+    assert_eq!(network.last_write("default"), "apply");
+}
+
 /// Roots `b` and `d` of one repository on one workspace, `d` wrote last; `git mv d e`: `b`, there
 /// all along, is not where `d` went, so its apply is refused as its plan is, staged and
 /// committed, and `d`'s resource stays. Before, the apply destroyed it. `e` takes over by a

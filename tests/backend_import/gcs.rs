@@ -24,9 +24,18 @@ fn gcs_prefix_layout_and_token() {
             "/storage/v1/b/bkt/o/envs%2Fapp%2Fstage.tfstate?alt=media" => {
                 (200, "application/json", stage.clone())
             }
-            "/storage/v1/b/bkt?fields=name" => {
-                (200, "application/json", r#"{"name":"bkt"}"#.into())
-            }
+            // As GCS answers an object role: no bucket metadata (storage.buckets.get).
+            p if !p.contains("/o") => (403, "application/json", "{}".into()),
+            p if p.starts_with("/storage/v1/b/gone/") => (
+                404,
+                "application/json",
+                r#"{"error":{"code":404,"message":"The specified bucket does not exist.","errors":[{"message":"The specified bucket does not exist.","domain":"global","reason":"notFound"}]}}"#.into(),
+            ),
+            p if p.ends_with("alt=media") => (
+                404,
+                "text/html; charset=UTF-8",
+                "No such object: bkt/none/default.tfstate".into(),
+            ),
             _ => (404, "application/json", "{}".into()),
         }
     });

@@ -85,6 +85,11 @@ pub const NON_WRITING_OPERATIONS: &[&str] = &[
     "encryption disable -lost-key",
 ];
 
+/// The provenance entry of an apply run naming where its plan held a `terraform_remote_state`
+/// sensitive value: `{"whole": <not targeted>, "paths": [{"address", "path"} | {"output"}]}`,
+/// paths only, never values (agent mode, design 0009, 9.1).
+pub const REMOTE_SECRET_PATHS: &str = "remote_secret_paths";
+
 /// SQL (on `runs`, both backends) for a run that wrote the state: it succeeded, or it committed
 /// rows before it failed or stopped (a partly failed `destroy -target`), which its history shows.
 // shortcut: the history lookup uses the workspace index (no index on run_id) and runs only for
@@ -956,6 +961,22 @@ fn tfstate_provider(stored: &str) -> Option<String> {
     })
 }
 
+/// The `namespace/type` (lowercase) of a stored provider in oxid's short form, which names no
+/// registry host (`hashicorp/random[.alias]`); `None` for any other form.
+fn short_source(stored: &str) -> Option<String> {
+    let stored = stored.trim();
+    if stored.contains("provider[\"") {
+        return None;
+    }
+    let instance = provider_instance(stored);
+    let source = crate::provider::manager::split_instance(&instance).0;
+    match source.matches('/').count() {
+        0 if !source.is_empty() => Some(format!("hashicorp/{}", source.to_ascii_lowercase())),
+        1 => Some(source.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// Whether a stored provider (any form) is an instance of a provider `for_each`
 /// configuration: its alias holds a key (`by["x"]`).
 fn is_keyed_provider(stored: &str) -> bool {
@@ -977,25 +998,20 @@ fn provider_configuration(p: &str) -> &str {
 /// resource's): on the resource, or for instances of a provider `for_each` configuration on
 /// every instance, as OpenTofu writes them. A short source names either default registry
 /// (`hashicorp/random` written by oxid next to `registry.opentofu.org/hashicorp/random`
-/// imported from tofu): written as the OpenTofu one, which tofu reads, when this resource or
-/// another one names that provider (`namespace/type`, in `opentofu`, see [`opentofu_named`])
-/// on registry.opentofu.org: the state keeps the address it had. `Err` when instances are of
-/// two configurations (keys left out), a state OpenTofu refuses to read ("Provider instance
-/// field conflict in state").
-fn settle_providers(
-    r: &mut TfStateResource,
-    opentofu: &std::collections::HashSet<String>,
-) -> Result<(), String> {
+/// imported from tofu): written as the OpenTofu one, which tofu reads. `Err` when instances
+/// are of two configurations (keys left out), a state OpenTofu refuses to read ("Provider
+/// instance field conflict in state").
+fn settle_providers(r: &mut TfStateResource) -> Result<(), String> {
     let resource = std::mem::take(&mut r.provider);
     for i in &mut r.instances {
         if i.provider.as_deref().is_none_or(str::is_empty) {
             i.provider = Some(resource.clone());
         }
     }
+    let opentofu = (r.instances.iter()).any(|i| i.provider_of(r).contains(OPENTOFU_PROVIDER_HOST));
     for p in r.instances.iter_mut().filter_map(|i| i.provider.as_mut()) {
-        for name in opentofu {
-            let default = format!("{DEFAULT_PROVIDER_HOST}/{name}\"");
-            *p = p.replace(&default, &format!("{OPENTOFU_PROVIDER_HOST}/{name}\""));
+        if opentofu {
+            *p = p.replace(DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST);
         }
     }
     let keyed = r
@@ -1023,27 +1039,6 @@ fn settle_providers(
         r.instances.iter_mut().for_each(|i| i.provider = None);
     }
     Ok(())
-}
-
-/// The providers (`namespace/type`, lowercase) some instance of `resources` names on
-/// registry.opentofu.org (`provider["registry.opentofu.org/hashicorp/random"]`), for
-/// [`settle_providers`].
-fn opentofu_named<'a>(
-    resources: impl Iterator<Item = &'a TfStateResource>,
-) -> std::collections::HashSet<String> {
-    let prefix = format!("{OPENTOFU_PROVIDER_HOST}/");
-    let mut out = std::collections::HashSet::new();
-    for r in resources {
-        for i in &r.instances {
-            let p = i.provider_of(r).to_ascii_lowercase();
-            if let Some((_, rest)) = p.split_once(&prefix) {
-                if let Some((name, _)) = rest.split_once('"') {
-                    out.insert(name.to_string());
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Where a mark's path points while it is walked: into a block of the resource schema, a
@@ -1539,8 +1534,7 @@ impl TfState {
                 skip_destroy: false,
                 identity: None,
             });
-            let opentofu = opentofu_named(self.resources.iter());
-            settle_providers(&mut self.resources[at], &opentofu).map_err(|e| {
+            settle_providers(&mut self.resources[at]).map_err(|e| {
                 anyhow::anyhow!("Cannot export this state faithfully; nothing was written:\n  {e}")
             })?;
         }
@@ -1631,6 +1625,17 @@ impl TfState {
         use base64::Engine;
         let mut grouped: std::collections::BTreeMap<_, Vec<TfInstance>> = Default::default();
         let mut problems = Vec::new();
+        // The providers (`namespace/type`, lowercase) an imported row names on
+        // registry.opentofu.org: a row oxid wrote in its short form (no host) is written there
+        // too, so OpenTofu reads one provider. A row with a host keeps it.
+        let opentofu: std::collections::HashSet<String> = (resources.iter())
+            .filter_map(|r| {
+                let instance = provider_instance(&r.provider_source);
+                let source = crate::provider::manager::split_instance(&instance).0;
+                let rest = source.strip_prefix(&format!("{OPENTOFU_PROVIDER_HOST}/"))?;
+                Some(rest.to_ascii_lowercase())
+            })
+            .collect();
         for r in resources {
             let status = match r.status.as_str() {
                 status::CREATED => None,
@@ -1640,10 +1645,13 @@ impl TfState {
                     continue;
                 }
             };
-            let Some(provider) = tfstate_provider(&r.provider_source) else {
+            let Some(mut provider) = tfstate_provider(&r.provider_source) else {
                 problems.push(format!("{}: no provider recorded", r.address));
                 continue;
             };
+            if short_source(&r.provider_source).is_some_and(|s| opentofu.contains(&s)) {
+                provider = provider.replacen(DEFAULT_PROVIDER_HOST, OPENTOFU_PROVIDER_HOST, 1);
+            }
             let Some(schema_version) = r.schema_version else {
                 problems.push(format!(
                     "{}: schema version not recorded (`oxid apply` records it)",
@@ -1702,25 +1710,23 @@ impl TfState {
             );
             grouped.entry(key).or_default().push(instance);
         }
-        let mut resources: Vec<TfStateResource> = grouped
+        let resources: Vec<TfStateResource> = grouped
             .into_iter()
-            .map(
-                |((module, mode, resource_type, name), instances)| TfStateResource {
+            .map(|((module, mode, resource_type, name), instances)| {
+                let mut r = TfStateResource {
                     module: (!module.is_empty()).then_some(module),
                     mode,
                     resource_type,
                     name,
                     provider: String::new(),
                     instances,
-                },
-            )
+                };
+                if let Err(e) = settle_providers(&mut r) {
+                    problems.push(e);
+                }
+                r
+            })
             .collect();
-        let opentofu = opentofu_named(resources.iter());
-        for r in &mut resources {
-            if let Err(e) = settle_providers(r, &opentofu) {
-                problems.push(e);
-            }
-        }
         if !problems.is_empty() {
             anyhow::bail!(
                 "Cannot export this state faithfully; nothing was written:\n  {}",

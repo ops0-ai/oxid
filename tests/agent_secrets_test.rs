@@ -169,21 +169,58 @@ fn an_unmarked_output_that_copies_a_secret_is_refused() {
     assert!(t.contains("shown"), "{t}");
 }
 
+/// A multi-line secret with quotes and backslashes, as a PEM key or a JSON blob is.
+const PEM: &str = "-----BEGIN KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu\nq\"uo\\te\\d\n-----END KEY-----\n";
+
+/// Terraform state whose output `pw` is sensitive and holds `secret`.
+fn producer(secret: &str) -> String {
+    serde_json::json!({
+        "version": 4, "terraform_version": "1.11.5", "serial": 1,
+        "lineage": "5e5e5e5e-0000-4000-8000-00000000005f",
+        "outputs": { "pw": { "value": secret, "type": "string", "sensitive": true } },
+        "resources": []
+    })
+    .to_string()
+}
+
+const REMOTE: &str = "data \"terraform_remote_state\" \"p\" {\n  backend = \"local\"\n  config  = { path = \"producer.tfstate\" }\n}\n";
+
+/// [`refused`] for a secret other than [`SECRET`].
+#[track_caller]
+fn refused_without(r: &Root, args: &[&str], secret: &str) {
+    let o = r.run(args, &AGENT);
+    let t = harness::text(&o);
+    assert!(!o.status.success(), "{args:?} succeeded");
+    assert!(
+        t.contains("a human must read this sensitive output"),
+        "{args:?}"
+    );
+    assert!(
+        !t.contains(secret.lines().nth(1).unwrap_or(secret)),
+        "{args:?} printed it"
+    );
+}
+
 /// A remote state's sensitive output copied into a resource and an unmarked output, in a
 /// workspace not encrypted: `show -json` of the saved plan and of the state, and every
 /// `output` form that shows the copy, are refused in agent mode. Nothing marks the copies:
-/// the plan file lists its secrets, and the runs record which values they read (an apply of a
-/// saved plan too).
+/// the plan and the apply's run record where they are (no values), compared in memory, so a
+/// multi-line secret with quotes and backslashes is found too (an apply of a saved plan too).
 #[test]
 fn a_remote_state_secret_copied_into_state_is_refused() {
-    for (pg, saved) in dbs().into_iter().flat_map(|pg| [(pg, false), (pg, true)]) {
+    let cases = dbs().into_iter().flat_map(|pg| {
+        [
+            (pg, false, SECRET),
+            (pg, true, SECRET),
+            (pg, false, PEM),
+            (pg, true, PEM),
+        ]
+    });
+    for (pg, saved, secret) in cases {
         let base = tempfile::tempdir().unwrap();
-        let producer = format!(
-            r#"{{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"5e5e5e5e-0000-4000-8000-00000000005f","outputs":{{"pw":{{"value":"{SECRET}","type":"string","sensitive":true}}}},"resources":[]}}"#
-        );
-        let tf = "data \"terraform_remote_state\" \"p\" {\n  backend = \"local\"\n  config  = { path = \"producer.tfstate\" }\n}\nresource \"terraform_data\" \"use\" {\n  input = data.terraform_remote_state.p.outputs.pw\n}\noutput \"copy\" {\n  value = data.terraform_remote_state.p.outputs.pw\n}\noutput \"plain\" {\n  value = \"shown\"\n}\n";
-        let r = Root::new(base.path(), "app", tf, pg);
-        r.write("producer.tfstate", &producer);
+        let tf = format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\noutput \"copy\" {{\n  value = data.terraform_remote_state.p.outputs.pw\n}}\noutput \"plain\" {{\n  value = \"shown\"\n}}\n");
+        let r = Root::new(base.path(), "app", &tf, pg);
+        r.write("producer.tfstate", &producer(secret));
         r.ok(&["init"]);
         match saved {
             true => {
@@ -194,8 +231,9 @@ fn a_remote_state_secret_copied_into_state_is_refused() {
         };
         r.ok(&["plan", "-out=p.tfplan"]);
         // A human sees it.
-        assert!(r.stdout(&["show", "-json", "p.tfplan"]).contains(SECRET));
-        assert!(r.stdout(&["show", "-json"]).contains(SECRET));
+        let line = secret.lines().nth(1).unwrap_or(secret);
+        assert!(r.stdout(&["show", "-json", "p.tfplan"]).contains(line));
+        assert!(r.stdout(&["show", "-json"]).contains(line));
         for args in [
             &["show", "-json", "p.tfplan"][..],
             &["show", "-json"],
@@ -204,9 +242,71 @@ fn a_remote_state_secret_copied_into_state_is_refused() {
             &["output", "-json"],
             &["output"],
         ] {
-            refused(&r, args);
+            refused_without(&r, args, secret);
         }
         let t = harness::ok(r.run(&["output", "plain"], &AGENT));
         assert!(t.contains("shown"), "{t}");
+        // The runs hold places, never the value.
+        let rows = r.query("SELECT provenance_json FROM runs");
+        assert!(
+            rows.iter().any(|p| p.contains("remote_secret_paths")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|p| p.contains(line)), "{rows:?}");
+    }
+}
+
+/// Once a whole apply no longer reads the remote state, its record supersedes the older one:
+/// an equal value the configuration now writes itself (a port, 5432) is not refused. Before,
+/// every value equal to a secret any run had read was.
+#[test]
+fn a_value_no_longer_from_a_remote_state_is_not_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let tf = format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\n");
+    let r = Root::new(base.path(), "app", &tf, false);
+    r.write("producer.tfstate", &producer("5432"));
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    refused_without(&r, &["show", "-json"], "\"5432\"");
+    r.write("main.tf", "resource \"terraform_data\" \"use\" {\n  input = \"5432\"\n}\noutput \"port\" {\n  value = 5432\n}\n");
+    r.ok(&["apply", "-auto-approve"]);
+    let t = harness::ok(r.run(&["show", "-json"], &AGENT));
+    assert!(t.contains("5432"), "{t}");
+    let t = harness::ok(r.run(&["output", "port"], &AGENT));
+    assert!(t.contains("5432"), "{t}");
+}
+
+/// An encrypted workspace seals a remote state's multi-line secret with quotes and
+/// backslashes wherever it is stored, applied directly or from a saved plan. Before, the saved
+/// plan listed only the secrets its JSON body held unescaped, so its apply stored this one in
+/// plain text.
+#[test]
+fn an_encrypted_workspace_seals_a_multi_line_remote_secret() {
+    for (pg, saved) in dbs().into_iter().flat_map(|pg| [(pg, false), (pg, true)]) {
+        let base = tempfile::tempdir().unwrap();
+        let tf = format!("{REMOTE}resource \"terraform_data\" \"use\" {{\n  input = data.terraform_remote_state.p.outputs.pw\n}}\n");
+        let mut r = Root::new(base.path(), "app", &tf, pg);
+        r.set("OXID_STATE_PASSPHRASE", "a-long-enough-test-passphrase");
+        r.write("producer.tfstate", &producer(PEM));
+        r.ok(&["init"]);
+        r.ok(&["state", "encryption", "enable", "-auto-approve"]);
+        match saved {
+            true => {
+                r.ok(&["plan", "-out=p.tfplan"]);
+                r.ok(&["apply", "p.tfplan"])
+            }
+            false => r.ok(&["apply", "-auto-approve"]),
+        };
+        let line = PEM.lines().nth(1).unwrap();
+        for table in ["resources", "resource_history"] {
+            let rows = r.query(&format!("SELECT attributes_json FROM {table}"));
+            assert!(!rows.is_empty(), "{table}");
+            assert!(!rows.iter().any(|a| a.contains(line)), "{table}: {rows:?}");
+        }
+        if !pg {
+            let bytes = std::fs::read(r.state.join("oxid.db")).unwrap();
+            let plain = bytes.windows(line.len()).any(|w| w == line.as_bytes());
+            assert!(!plain, "a plain copy in oxid.db");
+        }
     }
 }
