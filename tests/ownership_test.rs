@@ -1036,7 +1036,11 @@ fn reimport_reads_the_recorded_tf_workspace(db: bool) {
     assert!(t.contains("Imported 1"), "{t}");
     l.set("OXID_WORKSPACE", "app-dev");
     let t = l.ok(&["import", "tfstate"]);
-    assert!(t.contains("Importing from ./terraform.tfstate"), "{t}");
+    assert!(
+        t.replace('\\', "/")
+            .contains("Importing from ./terraform.tfstate"),
+        "{t}"
+    );
     assert_eq!(l.addresses("app-dev"), ["terraform_data.a"]);
 }
 
