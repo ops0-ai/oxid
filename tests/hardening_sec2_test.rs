@@ -302,7 +302,8 @@ fn agent_mode_refuses_human_only_commands() {
         &["-adopt-lineage", "plan"][..],
         &["-allow-empty-state", "plan"],
         &["-allow-shared-objects", "plan"],
-        &["sync"],
+        // A sync without a file runs in agent mode (into a mirror); from a file it does not.
+        &["sync", "x.tfstate"],
         &["import", "tfstate", "x.tfstate"],
         &["workspace", "delete", "-force", "other"],
         &["state", "rm", "terraform_data.a"],

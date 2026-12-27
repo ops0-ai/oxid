@@ -5,6 +5,11 @@ use crate::harness::*;
 
 /// A GitLab-style state server holding `state` at `/state/app`, for user `u` password `p`.
 fn server(state: String) -> Stub {
+    server_of(std::sync::Arc::new(std::sync::Mutex::new(state)))
+}
+
+/// [`server`] serving what `state` holds when asked.
+fn server_of(state: std::sync::Arc<std::sync::Mutex<String>>) -> Stub {
     Stub::start(move |r| {
         let expected = "Basic dTpzM2NyM3QtcHc="; // u:s3cr3t-pw
         if r.header("authorization") != Some(expected) {
@@ -12,7 +17,7 @@ fn server(state: String) -> Stub {
         }
         match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/state/app" | "/state/app?token=qs") => {
-                (200, "application/json", state.clone())
+                (200, "application/json", state.lock().unwrap().clone())
             }
             ("GET", _) => (204, "text/plain", String::new()),
             _ => (405, "text/plain", "read only".into()),
@@ -28,7 +33,12 @@ fn http_backend_with_tf_http_env() {
         config(&["a", "b"])
     );
     let (dir, state) = project(root.path(), "app", &tf);
-    let stub = server(tfstate(root.path(), &["a", "b"], "default"));
+    let object = std::sync::Arc::new(std::sync::Mutex::new(tfstate(
+        root.path(),
+        &["a", "b"],
+        "default",
+    )));
+    let stub = server_of(std::sync::Arc::clone(&object));
     let address = format!("{}/state/app", stub.url());
     // A wrong password: refused naming the backend, and nothing created.
     let bad = [
@@ -61,6 +71,10 @@ fn http_backend_with_tf_http_env() {
         runs.contains("state_source") && !runs.contains("s3cr3t-pw"),
         "{runs}"
     );
+    mirror_flow(&dir, &state, &env, || {
+        let mut o = object.lock().unwrap();
+        *o = bumped(&o);
+    });
     no_changes(&dir, &state, &env);
     assert!(
         stub.requests().iter().all(|r| r.method == "GET"),

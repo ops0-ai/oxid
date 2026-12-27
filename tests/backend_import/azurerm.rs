@@ -301,6 +301,18 @@ fn azurerm_azurite_key_sas_workspaces_sync_and_remote_state() {
         "{t}"
     );
     let plain: Vec<(&str, &str)> = key.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    mirror_flow(&dir, &state, &plain, || {
+        // As tofu writes it: the lease broken, the blob written, a lease taken again.
+        let broken = [
+            ("x-ms-lease-action", "break"),
+            ("x-ms-lease-break-period", "0"),
+        ];
+        az.send("PUT", "tfstate/app.tfstate", "?comp=lease", &broken, "")
+            .unwrap();
+        az.put_blob("app.tfstate", &bumped(&default));
+        az.send("PUT", "tfstate/app.tfstate", "?comp=lease", &lease, "")
+            .unwrap();
+    });
     no_changes(&dir, &state, &plain);
     let props = az.send("HEAD", "tfstate/app.tfstate", "", &[], "").unwrap();
     assert_eq!(props.headers()["x-ms-lease-state"], "leased");

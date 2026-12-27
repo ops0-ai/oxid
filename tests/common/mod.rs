@@ -75,3 +75,25 @@ pub fn system_env() -> Vec<(String, String)> {
         false => Vec::new(),
     }
 }
+
+/// The variables oxid detects a CI system by (`provenance`), with `CI`: removed from a command
+/// whose outcome must not depend on whether the tests run under CI (`apply -take-over` on
+/// SQLite is refused there, design 0009, 4.6).
+#[allow(dead_code)]
+pub const CI_VARS: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "JENKINS_URL",
+    "CIRCLECI",
+    "BUILDKITE",
+    "TF_BUILD",
+    "BITBUCKET_BUILD_NUMBER",
+    "CODEBUILD_BUILD_ID",
+    "BASE_REPO_OWNER",
+    "BASE_REPO_NAME",
+    "PULL_NUM",
+    "HEAD_COMMIT",
+    "TF_VAR_spacelift_run_id",
+    "ENV0_ENVIRONMENT_ID",
+];

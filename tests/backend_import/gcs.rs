@@ -11,13 +11,15 @@ fn gcs_prefix_layout_and_token() {
         tfstate(root.path(), &["a"], "default"),
         tfstate(root.path(), &["a"], "stage"),
     );
+    let default = std::sync::Arc::new(std::sync::Mutex::new(default));
+    let served = std::sync::Arc::clone(&default);
     let stub = Stub::start(move |r| {
         if r.header("authorization") != Some("Bearer gtok") {
             return (403, "application/json", "{}".into());
         }
         match r.path.as_str() {
             "/storage/v1/b/bkt/o/envs%2Fapp%2Fdefault.tfstate?alt=media" => {
-                (200, "application/json", default.clone())
+                (200, "application/json", served.lock().unwrap().clone())
             }
             "/storage/v1/b/bkt/o/envs%2Fapp%2Fstage.tfstate?alt=media" => {
                 (200, "application/json", stage.clone())
@@ -35,6 +37,10 @@ fn gcs_prefix_layout_and_token() {
     let (dir, state) = project(root.path(), "app", &backend("gtok"));
     let t = ok(oxid(&dir, &state, &["init"], &[]));
     assert!(t.contains("gs://bkt/envs/app/default.tfstate"), "{t}");
+    mirror_flow(&dir, &state, &[], || {
+        let mut d = default.lock().unwrap();
+        *d = bumped(&d);
+    });
     no_changes(&dir, &state, &[]);
     let stage_env = [("TF_WORKSPACE", "stage")];
     let t = ok(oxid(&dir, &state, &["init"], &stage_env));

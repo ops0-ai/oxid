@@ -55,7 +55,10 @@ pub fn oxid_stdin(
         "MSI_ENDPOINT",
         "ACTIONS_ID_TOKEN_REQUEST_URL",
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-    ] {
+    ]
+    .iter()
+    .chain(crate::common::CI_VARS)
+    {
         cmd.env_remove(var);
     }
     // Every Azure setting the azurerm reader (or Azure's libraries) reads.
@@ -206,4 +209,67 @@ pub fn addresses(dir: &Path, state: &Path, env: &[(&str, &str)]) -> Vec<String> 
 pub fn no_changes(dir: &Path, state: &Path, env: &[(&str, &str)]) {
     let o = oxid(dir, state, &["plan", "-detailed-exitcode"], env);
     assert_eq!(o.status.code(), Some(0), "plan:\n{}", text(&o));
+}
+
+/// `json` with its serial up by one: Terraform wrote the backend.
+pub fn bumped(json: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    v.to_string()
+}
+
+/// The mirror an `init` of a remote backend made (design 0009, 4.2, row 1): its run is a
+/// `sync`; every write is refused (`mirror_workspace`) while plan, query, output and drift
+/// work; a backend write (`write_backend`) refuses the take-over (`backend_changed`); then
+/// `sync` and `apply -take-over` work, and oxid owns the workspace.
+#[track_caller]
+pub fn mirror_flow(dir: &Path, state: &Path, env: &[(&str, &str)], write_backend: impl FnOnce()) {
+    let ws = ["OXID_WORKSPACE", "TF_WORKSPACE"]
+        .iter()
+        .find_map(|k| env.iter().find(|(n, _)| n == k).map(|(_, v)| *v))
+        .unwrap_or("default");
+    let ops = |dir: &Path| {
+        let sql = format!(
+            "SELECT r.operation FROM runs r JOIN workspaces w ON w.id = r.workspace_id WHERE \
+             w.name = '{ws}' AND r.status = 'succeeded' ORDER BY r.started_at"
+        );
+        ok(oxid(dir, state, &["query", &sql, "-f", "csv"], env))
+    };
+    assert!(ops(dir).contains("sync"), "{}", ops(dir));
+    for args in [
+        &["apply", "-auto-approve"][..],
+        &["destroy", "-auto-approve"],
+        &["refresh"],
+        &["taint", "terraform_data.a"],
+        &["untaint", "terraform_data.a"],
+        &["state", "rm", "terraform_data.a"],
+        &["import", "terraform_data.a", "x"],
+    ] {
+        let t = fails(oxid(dir, state, args, env));
+        assert!(t.contains("mirrors"), "{args:?}:\n{t}");
+    }
+    no_changes(dir, state, env);
+    ok(oxid(dir, state, &["output"], env));
+    let o = oxid(dir, state, &["drift"], env);
+    assert!(matches!(o.status.code(), Some(0 | 2)), "{}", text(&o));
+    write_backend();
+    let t = fails(oxid(
+        dir,
+        state,
+        &["apply", "-auto-approve", "-take-over"],
+        env,
+    ));
+    assert!(t.contains("was written after oxid last read it"), "{t}");
+    ok(oxid(dir, state, &["sync"], env));
+    ok(oxid(
+        dir,
+        state,
+        &["apply", "-auto-approve", "-take-over"],
+        env,
+    ));
+    let ops = ops(dir);
+    assert!(
+        ops.contains("sync\napply\n"),
+        "the take-over is the newest write:\n{ops}"
+    );
 }

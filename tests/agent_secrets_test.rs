@@ -1,0 +1,112 @@
+//! Agent mode and secret output (design 0009, 9.1): every form that prints a sensitive value in
+//! plain text (`output NAME`, `-raw`, `-json NAME`, `output -json`, `show -json`, `show -json
+//! PLANFILE`, `plan --json`) is refused with `sensitive_output` under `OXID_AGENT_ID`, printing
+//! no value; a human gets them as before; and the export's refusal over an existing file names
+//! the two moves.
+
+mod common;
+#[path = "backend_import/harness.rs"]
+mod harness;
+#[path = "common/project.rs"]
+mod project;
+#[path = "common/roots.rs"]
+mod roots;
+
+use roots::*;
+
+const SECRET: &str = "hunter2-canary";
+const AGENT: [(&str, &str); 1] = [("OXID_AGENT_ID", "bot-1")];
+
+fn secret_config() -> String {
+    format!(
+        "variable \"pw\" {{\n  default   = \"{SECRET}\"\n  sensitive = true\n}}\nresource \"terraform_data\" \"a\" {{\n  input = var.pw\n}}\noutput \"pw\" {{\n  value     = var.pw\n  sensitive = true\n}}\noutput \"plain\" {{\n  value = \"shown\"\n}}\n"
+    )
+}
+
+#[track_caller]
+fn refused(r: &Root, args: &[&str]) {
+    let o = r.run(args, &AGENT);
+    let t = harness::text(&o);
+    assert!(!o.status.success(), "{args:?} succeeded:\n{t}");
+    assert!(
+        t.contains("a human must read this sensitive output"),
+        "{args:?}:\n{t}"
+    );
+    assert!(!t.contains(SECRET), "{args:?} printed the secret:\n{t}");
+}
+
+#[test]
+fn agent_mode_refuses_every_form_of_secret_output() {
+    for pg in dbs() {
+        let base = tempfile::tempdir().unwrap();
+        let mut r = Root::new(base.path(), "app", &secret_config(), pg);
+        r.set("OXID_STATE_PASSPHRASE", "a-long-enough-test-passphrase");
+        r.ok(&["init"]);
+        r.ok(&["apply", "-auto-approve"]);
+        r.ok(&["plan", "-out=p.tfplan"]);
+        for args in [
+            &["output", "pw"][..],
+            &["output", "-raw", "pw"],
+            &["output", "-json", "pw"],
+            &["output", "-json"],
+            &["show", "-json"],
+            &["show", "-json", "p.tfplan"],
+            &["plan", "--json"],
+        ] {
+            refused(&r, args);
+        }
+        // The code agents read.
+        let o = r.run(&["plan", "--json"], &AGENT);
+        let t = String::from_utf8_lossy(&o.stdout);
+        assert!(t.contains("\"sensitive_output\""), "{t}");
+        // Without a secret in the form: allowed; `output` alone masks.
+        let t = harness::ok(r.run(&["output"], &AGENT));
+        assert!(
+            t.contains("pw = <sensitive>") && t.contains("plain = \"shown\""),
+            "{t}"
+        );
+        harness::ok(r.run(&["output", "plain"], &AGENT));
+        harness::ok(r.run(&["plan"], &AGENT));
+        // A human: as before.
+        assert!(r.ok(&["output", "-raw", "pw"]).contains(SECRET));
+        assert!(r.stdout(&["show", "-json"]).contains(SECRET));
+        r.stdout(&["plan", "--json"]);
+    }
+}
+
+/// A plan whose only secret is a data source's sensitive attribute (a remote state's sensitive
+/// output) is refused for `plan --json` and `show -json PLANFILE`. The plan document does not
+/// mark it, so it is found as one of the run's secrets, which an encrypted workspace's saved
+/// plan lists.
+#[test]
+fn a_sensitive_data_source_alone_refuses_plan_json() {
+    let base = tempfile::tempdir().unwrap();
+    let producer = format!(
+        r#"{{"version":4,"terraform_version":"1.11.5","serial":1,"lineage":"5e5e5e5e-0000-4000-8000-00000000005e","outputs":{{"pw":{{"value":"{SECRET}","type":"string","sensitive":true}}}},"resources":[]}}"#
+    );
+    let tf = "data \"terraform_remote_state\" \"p\" {\n  backend = \"local\"\n  config  = { path = \"producer.tfstate\" }\n}\nresource \"terraform_data\" \"a\" {\n  input = \"x\"\n}\n";
+    let mut r = Root::new(base.path(), "app", tf, false);
+    r.set("OXID_STATE_PASSPHRASE", "a-long-enough-test-passphrase");
+    r.write("producer.tfstate", &producer);
+    r.ok(&["init"]);
+    r.ok(&["plan", "-out=p.tfplan"]);
+    refused(&r, &["plan", "--json"]);
+    refused(&r, &["show", "-json", "p.tfplan"]);
+}
+
+#[test]
+fn export_over_an_existing_file_names_the_two_moves() {
+    let base = tempfile::tempdir().unwrap();
+    let r = Root::new(base.path(), "app", &harness::config(&["a"]), false);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    r.write("terraform.tfstate", "{}");
+    let t = r.fails(&["state", "export", "-out", "terraform.tfstate"]);
+    assert!(
+        t.contains("`oxid state export -out=oxid.tfstate`")
+            && t.contains(
+                "`mv terraform.tfstate terraform.tfstate.pre-oxid && mv oxid.tfstate terraform.tfstate`"
+            ),
+        "{t}"
+    );
+}

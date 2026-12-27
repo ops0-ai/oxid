@@ -57,9 +57,12 @@ impl Drop for Db {
                 .unwrap();
             rt.block_on(async move {
                 if let Ok(pool) = sqlx::PgPool::connect(&url).await {
-                    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-                        .execute(&pool)
-                        .await;
+                    // With the `<schema>_redacted` schema of `oxid query`'s views.
+                    for s in [format!("{schema}_redacted"), schema] {
+                        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {s} CASCADE"))
+                            .execute(&pool)
+                            .await;
+                    }
                 }
             });
         }

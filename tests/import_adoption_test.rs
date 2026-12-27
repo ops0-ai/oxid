@@ -662,6 +662,7 @@ fn test_init_adopt_lineage_for_a_workspace_imported_before() {
     // As 0.10 left it.
     p.exec("UPDATE runs SET provenance_json = '{}'");
     p.exec("UPDATE workspaces SET lineage = '11111111-0000-4000-8000-000000000010', serial = 0");
+    // The file holds exactly what `oxid state export` writes: adopted (design 0009, 4.5).
     let out = p.ok(&["init", "-adopt-lineage"]);
     assert!(
         out.contains(&format!("adopted lineage {LINEAGE_A} (serial 7)")),
@@ -677,7 +678,10 @@ fn test_init_adopt_lineage_for_a_workspace_imported_before() {
         &tfstate_with_id(LINEAGE_B, 2, OTHER_ID),
     );
     p.exec("UPDATE runs SET provenance_json = '{}'");
+    // Not oxid's export: refused, and with -force refused as another state.
     let out = p.fails(&["init", "-adopt-lineage"]);
+    assert!(out.contains("pass -force"), "{out}");
+    let out = p.fails(&["init", "-adopt-lineage", "-force"]);
     assert!(out.contains("mostly not in workspace"), "{out}");
 }
 

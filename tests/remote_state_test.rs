@@ -152,6 +152,9 @@ async fn test_fetch_refuses_non_literal_backend_settings() {
 #[path = "common/stub.rs"]
 mod stub;
 
+#[allow(dead_code)] // only `CI_VARS`
+mod common;
+
 use oxid::executor::builtin_provider::{set_managed_states, set_output_reader, ManagedState};
 use oxid::state::models::OutputValue;
 
@@ -385,7 +388,11 @@ fn oxid_in(
         "CLAUDECODE",
         "AI_AGENT",
         "AWS_PROFILE",
-    ] {
+    ]
+    .iter()
+    // `apply -take-over` of an s3 state on SQLite is refused under CI (design 0009, 4.6).
+    .chain(common::CI_VARS)
+    {
         cmd.env_remove(var);
     }
     cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
