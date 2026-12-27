@@ -2097,6 +2097,37 @@ async fn selected_workspace(
     }
 }
 
+/// [`state_secrets`] and the values of the sensitive outputs in `outputs`.
+async fn workspace_secrets(
+    backend: &dyn StateBackend,
+    workspace_id: &str,
+    outputs: &[state::models::OutputValue],
+) -> Result<executor::engine::Secrets> {
+    let mut hidden = Vec::new();
+    for r in backend
+        .list_resources(workspace_id, &ResourceFilter::default())
+        .await?
+    {
+        if let Ok(state) = serde_json::from_str(&r.attributes_json) {
+            executor::engine::masked_strings(&r.sensitive_attrs, &state, &mut hidden);
+        }
+    }
+    for o in outputs
+        .iter()
+        .filter(|o| o.sensitive && o.decrypt_error.is_none())
+    {
+        let v = serde_json::from_str(&o.output_value)
+            .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()));
+        // The whole value is marked: every leaf of it.
+        executor::engine::masked_strings(
+            &["v".to_string()],
+            &serde_json::json!({ "v": v }),
+            &mut hidden,
+        );
+    }
+    executor::engine::Secrets::new(&hidden)
+}
+
 /// The sensitive values of every resource in the workspace: `history` masks them where they
 /// show in old rows of a resource no longer in state.
 async fn state_secrets(
@@ -3222,9 +3253,8 @@ async fn refuse_other_root(
     if root_identity::compare(&recorded, &now) != root_identity::Compared::Differs {
         return Ok(None);
     }
-    let moved = recorded.repo == now.repo
-        && root_identity::path_tracked(config_dir(config_path), &recorded.path).await
-            == Some(false);
+    let moved =
+        recorded.repo == now.repo && root_moved(config_dir(config_path), &recorded.path).await;
     let pending = Pending {
         recorded,
         now,
@@ -3234,6 +3264,34 @@ async fn refuse_other_root(
         RootCheck::Other => Err(other_root(ws, &pending)),
         _ => Ok(Some(pending)),
     }
+}
+
+/// Whether the root recorded at `path` (below the repository's top level) was moved away: it
+/// was committed once, git tracks nothing there now, and no configuration file is left on
+/// disk. A directory never committed, or one still on disk, is another root.
+async fn root_moved(dir: &Path, path: &str) -> bool {
+    if root_identity::path_tracked(dir, path).await != Some(false) {
+        return false;
+    }
+    let spec = format!(":(top,literal){path}");
+    let committed = revision::git(dir, &["rev-list", "-1", "HEAD", "--", &spec]).await;
+    if !committed.is_some_and(|(code, out)| code == 0 && !out.trim().is_empty()) {
+        return false;
+    }
+    let Some((0, top)) = revision::git(dir, &["rev-parse", "--show-toplevel"]).await else {
+        return false;
+    };
+    let config = |name: &str| {
+        [".tf", ".tf.json", ".tofu", ".tofu.json"]
+            .iter()
+            .any(|x| name.ends_with(x))
+    };
+    let left = std::fs::read_dir(Path::new(top.trim()).join(path)).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| config(&e.file_name().to_string_lossy()))
+    });
+    !left
 }
 
 /// Step 2 of the guard once the plan is known: a plan is refused when it deletes, replaces or
@@ -3808,14 +3866,50 @@ async fn refuse_backend_changed(
     )))
 }
 
-/// Whether two Terraform states hold the same `resources` and `outputs` (compared as JSON
-/// values, so key order and formatting do not count).
+/// Whether two Terraform states hold the same `resources` and `outputs`, as content: compared
+/// as JSON values with resources keyed by module, mode, type and name, instances by index key
+/// and deposed key, and each instance's `sensitive_attributes` and `dependencies` as sets. So
+/// the order a writer lists them in (OpenTofu writes `x[2]` before `x[10]`, oxid 0.11.2 did
+/// not) never makes equal states differ.
 fn same_content(a: &str, b: &str) -> bool {
-    let content = |json: &str| {
-        let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-        (v.get("resources").cloned(), v.get("outputs").cloned())
+    content_of(a).is_some_and(|a| content_of(b).is_some_and(|b| a == b))
+}
+
+/// [`same_content`]'s canonical form of a state: `None` when it is not a state.
+fn content_of(json: &str) -> Option<(serde_json::Value, serde_json::Value)> {
+    use serde_json::Value;
+    let v: Value = serde_json::from_str(json).ok()?;
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let sorted = |v: &mut Value| {
+        if let Some(items) = v.as_array_mut() {
+            items.sort_by_cached_key(|i| i.to_string());
+        }
     };
-    content(a) == content(b)
+    let mut resources = serde_json::Map::new();
+    for r in v["resources"].as_array().into_iter().flatten() {
+        let mut r = r.clone();
+        let mut instances = serde_json::Map::new();
+        for mut i in r["instances"].as_array().cloned().unwrap_or_default() {
+            for field in ["sensitive_attributes", "dependencies"] {
+                if let Some(f) = i.get_mut(field) {
+                    sorted(f);
+                }
+            }
+            let key = format!("{}|{}", i["index_key"], i["deposed"]);
+            instances.insert(key, i);
+        }
+        if let Some(o) = r.as_object_mut() {
+            o.insert("instances".into(), Value::Object(instances));
+        }
+        let key = ["module", "mode", "type", "name"]
+            .map(|k| text(&r[k]))
+            .join("|");
+        resources.insert(key, r);
+    }
+    Some((
+        Value::Object(resources),
+        v.get("outputs").cloned().unwrap_or_default(),
+    ))
 }
 
 /// Whether `configured` (with this run's `-backend-config`) names what `stored` was read with:
@@ -6284,9 +6378,16 @@ async fn cmd_apply(
         engine.shutdown().await?;
         save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions, None).await;
         // A take-over is a run of its own even when nothing changes: oxid owns it from here.
+        // The whole workspace changes hands, so under its lock: a login scoped to part of it
+        // (a PostgreSQL module writer) is refused.
         if cli.take_over && !plan_opts.refresh_only {
-            let run = begin_run(&*backend, &ws.id, "apply", 0, &run_provenance(None)).await?;
-            finish_run(&*backend, &run, "succeeded", 0, 0, None, None).await?;
+            let take_over = async {
+                let run = begin_run(&*backend, &ws.id, "apply", 0, &run_provenance(None)).await?;
+                finish_run(&*backend, &run, "succeeded", 0, 0, None, None).await
+            };
+            if let Err(e) = with_workspace_lock(cli, &*backend, &ws.id, take_over).await {
+                return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+            }
         }
         if !plan_opts.refresh_only {
             clear_dirty_marks(&*backend, &ws.id, &plan, &planned_versions).await;
@@ -6431,7 +6532,8 @@ async fn cmd_apply(
     let mut lock_addresses = changed.clone();
     // The addresses of the deposed objects it destroys too.
     lock_addresses.extend(plan.deposed.iter().map(|d| d.address.clone()));
-    if advancing {
+    // A take-over changes the whole workspace's owner: its lock too (see above).
+    if advancing || (cli.take_over && !plan_opts.refresh_only) {
         lock_addresses.push(state::models::WORKSPACE_LOCK_ADDRESS.to_string());
     }
     test_barrier();
@@ -8689,7 +8791,8 @@ async fn export_tfstate(
         let mut resources = backend
             .list_resources(&ws.id, &ResourceFilter::default())
             .await?;
-        resources.sort_by(|a, b| a.address.cmp(&b.address));
+        // In OpenTofu's order: `x[2]` before `x[10]`, as Terraform writes its state.
+        resources.sort_by_cached_key(|r| output::formatter::tofu_order(&r.address));
         let outputs = backend.list_outputs(&ws.id, Some("")).await?;
         Ok((ws, resources, outputs, deposed))
     })
@@ -13090,8 +13193,25 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
         }
     }
 
-    // Agent mode: no sensitive value in plain text (design 0009, 9.1).
+    // Agent mode: no sensitive value in plain text (design 0009, 9.1), also none an output not
+    // marked sensitive copies from a marked attribute or a sensitive output.
     let shown = |o: &&state::models::OutputValue| name.is_none_or(|n| n == o.output_name);
+    if agent::mode::agent_mode() {
+        let secrets = workspace_secrets(&*backend, &ws.id, &outputs).await?;
+        let value = |o: &state::models::OutputValue| {
+            serde_json::from_str(&o.output_value)
+                .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()))
+        };
+        let copied = (outputs.iter().filter(shown))
+            .filter(|o| !o.sensitive)
+            .find(|o| executor::engine::reveals(&value(o), &secrets));
+        if let Some(o) = copied {
+            refuse_secret_output(&format!(
+                "`oxid output` of \"{}\" (it shows a sensitive value)",
+                o.output_name
+            ))?;
+        }
+    }
     if (name.is_some() || json) && outputs.iter().filter(shown).any(|o| o.sensitive) {
         let what = match (name, json, raw) {
             (Some(n), true, _) => format!("`oxid output -json {n}`"),

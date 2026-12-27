@@ -110,3 +110,61 @@ fn export_over_an_existing_file_names_the_two_moves() {
         "{t}"
     );
 }
+
+/// A refresh-only plan whose only secret is in `resource_drift` (a sensitive file deleted
+/// outside oxid: the refreshed state no longer holds it) is refused for `plan --json`.
+#[test]
+fn a_secret_only_in_resource_drift_refuses_plan_json() {
+    let base = tempfile::tempdir().unwrap();
+    let tf = format!(
+        "resource \"local_sensitive_file\" \"f\" {{\n  filename = \"${{path.module}}/f.txt\"\n  content  = \"{SECRET}\"\n}}\n"
+    );
+    let r = Root::new(base.path(), "app", &tf, false);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    std::fs::remove_file(r.dir.join("f.txt")).unwrap();
+    // As a human sees it: the secret is in the drift, and not in the refreshed prior state.
+    let doc: serde_json::Value =
+        serde_json::from_str(&r.stdout(&["plan", "-refresh-only", "--json"])).unwrap();
+    let drift = doc["resource_drift"].as_array().expect("resource_drift");
+    assert!(
+        drift
+            .iter()
+            .any(|d| d["address"] == "local_sensitive_file.f"),
+        "{doc}"
+    );
+    assert!(
+        !doc["prior_state"]
+            .to_string()
+            .contains("local_sensitive_file"),
+        "{doc}"
+    );
+    refused(&r, &["plan", "-refresh-only", "--json"]);
+}
+
+/// An output not marked sensitive whose value copies a marked attribute's value (or a
+/// sensitive output's) is refused in agent mode in every form that prints it.
+#[test]
+fn an_unmarked_output_that_copies_a_secret_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let tf = format!(
+        "variable \"pw\" {{\n  default   = \"{SECRET}\"\n  sensitive = true\n}}\nresource \"terraform_data\" \"x\" {{\n  input = var.pw\n}}\noutput \"leak2\" {{\n  value = {{ a = terraform_data.x.output }}\n}}\noutput \"fine\" {{\n  value = \"shown\"\n}}\n"
+    );
+    let r = Root::new(base.path(), "app", &tf, false);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    assert!(
+        r.ok(&["output", "-json", "leak2"]).contains(SECRET),
+        "the human sees it"
+    );
+    for args in [
+        &["output", "-json", "leak2"][..],
+        &["output", "leak2"],
+        &["output", "-json"],
+        &["output"],
+    ] {
+        refused(&r, args);
+    }
+    let t = harness::ok(r.run(&["output", "fine"], &AGENT));
+    assert!(t.contains("shown"), "{t}");
+}
