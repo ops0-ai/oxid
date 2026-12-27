@@ -161,9 +161,9 @@ and where it lands:
 
 - `TF_WORKSPACE` names the **Terraform workspace to read**.
 - `OXID_WORKSPACE` names the **oxid workspace it lands in** (and the workspace every later command uses). Without it, `TF_WORKSPACE` names both, as in OpenTofu. Without `TF_WORKSPACE`, the Terraform workspace read is the one named like the oxid workspace in use (`OXID_WORKSPACE`, or the one selected with `oxid workspace select`, `default` at first).
-- Once a workspace holds a Terraform state, `oxid sync` and `oxid apply -take-over` read the
-  Terraform workspace it was imported from, unless `TF_WORKSPACE` names one; a state that is
-  another one is refused (`state_mismatch`).
+- Once a workspace holds a Terraform state, `oxid sync`, `oxid apply -take-over`, a re-run of
+  `oxid init` and `oxid import tfstate` read the Terraform workspace it was imported from,
+  unless `TF_WORKSPACE` names one; a state that is another one is refused (`state_mismatch`).
 
 ```bash
 oxid init                                        # Terraform's default into oxid's default
