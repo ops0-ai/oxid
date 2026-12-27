@@ -128,6 +128,15 @@ fn credentials_in_remote_urls_are_never_kept() {
     assert_eq!(normalise_remote(&raw), Remote::Local, "{raw}");
 }
 
+/// A local remote with a multi-byte character in its first bytes is a path; before, oxid
+/// panicked slicing it by byte.
+#[test]
+fn a_multibyte_local_remote_does_not_panic() {
+    for raw in ["../Jörg-repo", "Bü", "ö"] {
+        assert_eq!(normalise_remote(raw), Remote::Local, "{raw}");
+    }
+}
+
 #[test]
 fn identities_compare() {
     let id = |repo: &str, path: &str| RootIdentity {

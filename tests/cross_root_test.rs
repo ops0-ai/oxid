@@ -281,6 +281,30 @@ fn another_repository_is_another_root() {
     );
 }
 
+/// One repository through an SSH host alias (`git@github-work:`) in the second checkout: still
+/// refused (oxid cannot tell an alias from another host), but the message names the origin URL
+/// as the fix, not OXID_WORKSPACE.
+#[test]
+fn an_ssh_host_alias_names_the_origin_as_the_fix() {
+    let base = tempfile::tempdir().unwrap();
+    let one = repo(base.path(), "one", Some("git@github.com:acme/infra.git"));
+    let two = repo(base.path(), "two", Some("git@github-work:acme/infra.git"));
+    let a = root(base.path(), "one", &config(&["a"]), false);
+    let mut b = root(base.path(), "two", &config(&["a", "b"]), false).sharing(&a);
+    b.set("GIT_CEILING_DIRECTORIES", base.path().to_str().unwrap());
+    commit(&one);
+    commit(&two);
+    a.ok(&["init"]);
+    a.ok(&["apply", "-auto-approve"]);
+    let t = b.fails(&["apply", "-auto-approve"]);
+    assert!(
+        t.contains("same repository through different hosts")
+            && t.contains("git remote set-url origin")
+            && !t.contains("Set OXID_WORKSPACE"),
+        "{t}"
+    );
+}
+
 /// The same root through an `https` and a `git@` remote, its directory typed in another case:
 /// one root, nothing refused.
 #[test]

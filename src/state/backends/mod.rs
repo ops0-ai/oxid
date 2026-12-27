@@ -63,8 +63,17 @@ pub async fn workspaces(backend_type: &str, settings: &Settings) -> Result<Vec<S
 }
 
 /// How long one reader call may take, its retries (the S3 SDK's, a pg connect) included: 60 s,
-/// as the http readers' client timeout; in debug builds `OXID_TEST_READER_TIMEOUT_SECS`.
+/// as the http readers' client timeout, or `OXID_BACKEND_READ_TIMEOUT` (`90s`, `10m`) for a large
+/// state on a slow link; in debug builds `OXID_TEST_READER_TIMEOUT_SECS`.
 pub fn reader_timeout() -> std::time::Duration {
+    if let Ok(v) = std::env::var("OXID_BACKEND_READ_TIMEOUT") {
+        match crate::state::lock::parse_duration(v.trim()) {
+            Ok(d) if !d.is_zero() => return d,
+            _ => tracing::warn!(
+                "OXID_BACKEND_READ_TIMEOUT={v:?} is not a duration (for example 90s, 10m): using 60s"
+            ),
+        }
+    }
     #[cfg(debug_assertions)]
     if let Some(secs) = std::env::var("OXID_TEST_READER_TIMEOUT_SECS")
         .ok()
