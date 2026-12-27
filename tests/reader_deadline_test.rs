@@ -265,9 +265,9 @@ fn assert_no_secrets(p: &Project, out: &str, secrets: &[&str]) {
             .join("\n"),
         false => String::new(),
     };
-    for secret in secrets {
+    for (i, secret) in secrets.iter().enumerate() {
         for (what, text) in [("output", out), ("log file", &log), ("runs", &runs)] {
-            assert!(!text.contains(secret), "{secret:?} in the {what}:\n{text}");
+            assert!(!text.contains(secret), "secret {i} in the {what}");
         }
     }
 }
