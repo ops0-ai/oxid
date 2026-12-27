@@ -1,6 +1,6 @@
 # Using oxid from an agent
 
-The commands, output and exit codes an AI agent or CI job can rely on. Everything here works in oxid 0.8.0 unless it says 0.9.0, 0.10.0 or 0.11.
+The commands, output and exit codes an AI agent or CI job can rely on. Everything here works in oxid 0.8.0 unless it says 0.9.0, 0.10.0 or a 0.11 release.
 
 ```bash
 export OXID_AGENT_ID=my-agent            # on every lock and run row (0.8)
@@ -32,7 +32,8 @@ oxid drift --json                        # 0.10.0: resource_drift, masked; still
 - With `-json` or `--json`, standard output holds only the JSON; progress and errors go to standard error.
 - `-input=false` never waits for input: an apply without `-auto-approve` fails at once.
 - `plan --json`, `show --json` and saved plan files contain secret values, as Terraform's do. Keep
-  them out of chat transcripts and commits.
+  them out of chat transcripts and commits. From 0.11.3 agent mode refuses to print them when
+  they hold one (below).
 - 0.10.0: `init`, `refresh`, `taint`, `untaint`, `import`, `state list|show|rm|mv|unlock|replace-provider|migrate`,
   `workspace *`, `providers` and `drift` take `--json` and print one document whose values are
   always masked. When they fail, the document is `{"format_version": "1", "error": {"code",
@@ -77,17 +78,35 @@ detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
   `-force` on `oxid state export` and `oxid apply` (overriding the `backend_changed` check),
   `oxid workspace pin` and `unpin`: `approval_required`;
 - from 0.11.2, also `approval_required`: `-adopt-lineage`, `-allow-empty-state`,
-  `-allow-shared-objects`, `oxid sync`, `oxid import tfstate`, `oxid workspace delete -force`,
+  `-allow-shared-objects`, `oxid sync` (from 0.11.3 only of a file or standard input, into a copy
+  oxid may write, or with `-adopt-lineage`), `oxid import tfstate`, `oxid workspace delete -force`,
   `oxid state rm`, `mv`, `unlock -run`, `pending clear`, `export`, `recover`,
   `replace-provider`, `setup-roles`, `setup-query-role`, `grant-writer` and `revoke-writer`,
   `OXID_INSECURE_SKIP_PROVIDER_SIGNATURE`, a `dev_overrides` entry of the CLI configuration, and
   installing a provider the lock file does not name from a local directory (`-plugin-dir`, a
   `filesystem_mirror`);
-- `oxid state encryption rotate-key`, `rekey` and `disable`: `human_only_command`.
+- `oxid state encryption rotate-key`, `rekey` and `disable`: `human_only_command`;
+- from 0.11.3, every form that would print a sensitive value in plain text, with
+  `sensitive_output` and no value printed: `oxid output NAME`, `output -raw NAME` and
+  `output -json NAME` of a sensitive output, `output -json` when any output is sensitive,
+  `show -json` of a state with a sensitive output or attribute, and `show -json PLANFILE` and
+  `plan --json` when the plan holds a sensitive value (a marked one, or a value equal to one of
+  the run's secrets, such as a sensitive output read through `terraform_remote_state`). `oxid
+  output` alone still shows `<sensitive>`, and plain `plan` is allowed.
+
+From 0.11.3, `oxid sync` without a file runs in agent mode into a new workspace or a mirror,
+keeping a mirror current from the configured backend; into a workspace oxid owns it is refused
+(`mirror_workspace`), as for anyone.
 
 A `stale_config` refusal tells the agent to rebase onto the commits that wrote the resources, or
-to ask (`next: "ask_human"`): see [safe concurrency](concurrency.md). Agent mode is not a security
-boundary: an agent that controls its environment can unset these variables.
+to ask (`next: "ask_human"`): see [safe concurrency](concurrency.md).
+
+Agent mode is not a security boundary: an agent that controls its environment can unset these
+variables, and one with the backend's credentials can pull the Terraform state into a local file,
+delete the `backend` block and import a copy it may write. `oxid query` masks values by their
+sensitive marks, so a secret stored without a mark (an attribute the provider schema does not mark
+sensitive) shows in a query of unencrypted state. The control that holds is encrypting the state
+([encryption at rest](encryption.md)) and withholding the key from the agent.
 
 ## Who ran it (0.9.0)
 

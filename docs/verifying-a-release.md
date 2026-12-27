@@ -8,7 +8,7 @@ that workflow, at that release's tag, and GitHub's OIDC issuer.
 In the commands below, set the release first:
 
 ```bash
-VERSION=v0.11.2
+VERSION=v0.11.3
 IDENTITY="https://github.com/ops0-ai/oxid/.github/workflows/release.yml@refs/tags/$VERSION"
 ISSUER="https://token.actions.githubusercontent.com"
 ```
@@ -51,17 +51,22 @@ Releases before 0.10.0 have only the `.sha256` files.
 
 ## Rebuilding a release
 
-From 0.11.2 the release builds are set up to be reproducible: the compiler is the one in
+From 0.11.3 the release archives are reproducible: the compiler is the one in
 `rust-toolchain.toml`, dependencies come from `Cargo.lock` (`--locked`), no build cache is
-restored, build paths are mapped to `/oxid` and `/cargo`, and the tarball is written sorted, with
-the tag commit's time and owner 0. To rebuild the `linux-musl-amd64` tarball on a Linux x86_64
-machine with Docker and rustup, and compare it with the published checksum:
+restored, the checkout and `CARGO_HOME` are mapped to `/oxid` and `/cargo` and the Rust library
+sources to `/rustc/<commit>` (the path the standard library was built with), and the tarball is
+written sorted, with the tag commit's time and owner 0. Each release builds the
+`linux-musl-amd64` tarball a second time, on another runner in another directory, and stops when
+the two differ. (The 0.11.2 archives still name build paths, so they cannot be rebuilt byte for
+byte.) To rebuild the `linux-musl-amd64` tarball on a Linux x86_64 machine with Docker and
+rustup, and compare it with the published checksum:
 
 ```bash
 git clone https://github.com/ops0-ai/oxid && cd oxid && git checkout "$VERSION"
-rustup toolchain install
+rustup toolchain install && rustup target add x86_64-unknown-linux-musl
 cargo install cross --locked --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b
 export RUSTFLAGS="--remap-path-prefix=$PWD=/oxid --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
 cross build --locked --release --target x86_64-unknown-linux-musl
 tar --format=gnu --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
   --mode='u=rwx,go=rx' -C target/x86_64-unknown-linux-musl/release -cf - oxid | gzip -9n > oxid-linux-musl-amd64.tar.gz
@@ -69,6 +74,6 @@ sha256sum oxid-linux-musl-amd64.tar.gz
 curl -fsSL "https://github.com/ops0-ai/oxid/releases/download/$VERSION/oxid-linux-musl-amd64.tar.gz.sha256"
 ```
 
-The commands are the release workflow's (`.github/workflows/release.yml`, job `build`). A
-different checksum is worth a report through the private advisory flow in
+The commands are the release workflow's (`.github/workflows/release.yml`, jobs `build` and
+`reproduce-musl`). A different checksum is worth a report through the private advisory flow in
 [SECURITY.md](../SECURITY.md).

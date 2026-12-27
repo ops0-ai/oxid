@@ -11,7 +11,7 @@ Run oxid from [Atlantis](https://www.runatlantis.io) pull request workflows.
 ## Set up
 
 ```bash
-docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.2 integrations/atlantis
+docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.3 integrations/atlantis
 ```
 
 A build stage checks the release archive against its `.sha256` and its keyless signature
@@ -48,6 +48,35 @@ PostgreSQL, every pull request plans against the same state, and each resource h
 The image sets `ATLANTIS_DEFAULT_TF_DISTRIBUTION=opentofu` and `ATLANTIS_DEFAULT_TF_VERSION`:
 Atlantis refuses to start without a Terraform or OpenTofu binary, even though the `oxid`
 workflow never runs one, so it downloads OpenTofu once at startup.
+
+## Moving a project's Terraform state
+
+`oxid init` in the plan step imports the project's Terraform state into PostgreSQL the first
+time. From 0.11.3, state read from a remote backend (s3, gcs, azurerm, http, pg, HCP Terraform)
+is a read-only mirror: plans work, and `atlantis apply` is refused (`mirror_workspace`) until a
+person takes the workspace over once. Do that from a checkout of the same repository, with the
+server's `OXID_DATABASE_URL` and the project's `OXID_WORKSPACE`, after stopping Terraform's
+writers: `oxid sync`, `oxid plan -detailed-exitcode` (exit 0), `oxid apply -take-over`. oxid
+detects Atlantis as CI, so a take-over into a SQLite file there is refused.
+
+A `run` step gets none of the project's `extra_args`: write `-backend-config` flags into the
+`oxid init` step itself.
+
+`repos.yaml` sets `OXID_WORKSPACE=$WORKSPACE`, which is enough for one project per repository.
+With several projects in one repository on one database, give each its own oxid workspace, and
+read the Terraform workspace of the same name with `TF_WORKSPACE`; two projects sharing one
+would be refused by oxid's cross-root guard (`state_mismatch`):
+
+```yaml
+        - env:
+            name: OXID_WORKSPACE
+            command: 'echo "$(printf %s "$REPO_REL_DIR" | tr / -)-$WORKSPACE"'
+        - env:
+            name: TF_WORKSPACE
+            command: 'echo "$WORKSPACE"'
+```
+
+Use the same two steps in the plan and apply workflows.
 
 ## Plan runs code from the pull request
 

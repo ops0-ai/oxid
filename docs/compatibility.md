@@ -26,8 +26,10 @@ The built-in functions are checked against `tofu console` on 1,928 cases. The 9 
 [`tests/fixtures/functions/gaps.txt`](../tests/fixtures/functions/gaps.txt).
 
 `oxid init` imports existing Terraform state (the `default` workspace; others with
-`oxid import tfstate`), from a local file or an S3 backend; `tofu state pull | oxid import
-tfstate -` imports from any other backend. State that OpenTofu encrypted (`aes_gcm` with a
+`TF_WORKSPACE=<name> oxid init`) from a local file or the `s3`, `gcs`, `azurerm`, `http`, `pg`,
+`remote` and `cloud` backends; `tofu state pull | oxid import tfstate -` imports from any other
+backend. State read from a remote backend is a read-only mirror until a person runs `oxid apply
+-take-over` ([migrating](migrating.md)). State that OpenTofu encrypted (`aes_gcm` with a
 `pbkdf2`, `aws_kms`, `gcp_kms`, `openbao` or `external` key provider) is decrypted on import
 ([how](state-and-safety.md#reading-opentofu-encrypted-state)).
 `oxid state export -out=terraform.tfstate` writes oxid's state back out as a Terraform state file.
@@ -44,7 +46,8 @@ registry host), `git::` and `https://` archives, with `count`, `for_each`, `depe
 `providers` and nested modules. `oxid init` installs them into `.terraform/modules` and pins each
 by hash. `dynamic` blocks, template directives, `moved` and `removed` blocks, preconditions and
 postconditions, `replace_triggered_by`, `lifecycle { destroy = false }`, `terraform_data` and
-`terraform_remote_state` (local, s3 and azurerm backends) all run. Since 0.8.0, `count` and `for_each` can
+`terraform_remote_state` (the backends `oxid init` reads; [below](#terraform_remote_state))
+all run. Since 0.8.0, `count` and `for_each` can
 read a managed resource's planned value, as in OpenTofu.
 
 New in 0.10.0, as in OpenTofu 1.11:
@@ -60,8 +63,9 @@ New in 0.10.0, as in OpenTofu 1.11:
   variables and outputs.
 - The built-in `terraform` provider's functions: `provider::terraform::encode_tfvars`,
   `decode_tfvars` and `encode_expr`.
-- `terraform { encryption { ... } }`, accepted with a warning and used to read encrypted state;
-  `enforced = true` refuses the commands that write oxid's state, which oxid does not encrypt.
+- `terraform { encryption { ... } }`, used to read encrypted state and, from 0.11, to encrypt
+  oxid's own state; `enforced = true` refuses a write to a workspace that is not encrypted
+  ([encryption at rest](encryption.md)).
 
 Provider `for_each` (OpenTofu 1.9) works as in OpenTofu: `provider "aws" { alias = "by_region"
 for_each = var.regions; region = each.value }` starts and configures one provider instance per
@@ -88,6 +92,22 @@ Provider-defined functions (`provider::<name>::<function>`, also with an alias) 
 that `required_providers` names in the calling module, as OpenTofu does: `oxid init` installs and
 locks a provider used only for its functions. A provider configuration passed to a child module
 through `providers` is not used for its functions.
+
+### `terraform_remote_state`
+
+The data source reads the backends `oxid init` reads: `local`, `s3`, `gcs`, `azurerm`, `http`,
+`pg`, `remote` and `cloud`, with the same settings. A backend or setting it does not read stops
+the plan naming it, and `oxid validate` lists it beforehand.
+
+When the state it names was imported into an oxid workspace of the same database, and oxid has
+written that workspace since (it was taken over, or imported from a local file and applied), the
+outputs come from oxid's copy, with no read of the old backend, whose state stopped changing at
+the import. oxid notes once per workspace that it read them there. A local state file is matched
+by its lineage, a remote one by its backend settings. Two such workspaces for one state stop the
+plan, naming both; a sensitive output stored with a key this run does not have stops it, naming
+the workspace. A mirror (`oxid sync`) still reads the backend, which Terraform still writes; a
+workspace not written since its import reads it too, with a warning that outputs oxid changes
+from then on will not be in that state.
 
 ## Not supported yet
 
