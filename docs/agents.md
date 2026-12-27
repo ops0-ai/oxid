@@ -100,17 +100,27 @@ detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
   none (a state edit, an import, a sync) the newest writer's value. Plan runs never count. Agent
   mode refuses (`sensitive_output`) `show -json` of the state, `show PLANFILE` in both forms,
   `plan --json` with any flags and every `output` form that prints a value, and masks every
-  value in the outputs `apply` and `refresh` list (and their `-json` forms), when a run that
+  value in the `Outputs:` list `apply` and `refresh` print after applying (and in their `-json`
+  forms), when a run that
   wrote the workspace recorded `true`, whatever the configuration says, or when the
   configuration declares a `data "terraform_remote_state"` (in any module) and this command
   read a sensitive one, a writer recorded nothing (oxid 0.11.2 or older: unknown, so refused)
   or no writer recorded the flag yet. It over-refuses: every value, and for good once a writer
-  recorded `true`. Removing the data source lifts it for a workspace no writer recorded `true`
-  for; a workspace only oxid 0.11.2 wrote is then shown, so apply it once with 0.11.3 first. A plan file whose plan read one is refused from the file alone. No
-  value read, and nothing derived from one, is stored for this.
+  recorded `true`. A `terraform_remote_state` that the plan gives no instances (`count = 0`)
+  counts as read with none. A plan file carries whether the rule refused when it was made, and
+  `show` of it is refused from that alone; from another directory's database it is not
+  checked again. No value read, and nothing derived from one, is stored for this.
 
-  Not covered: plain `oxid plan` (its attribute diffs), `oxid query` and `oxid state show`
-  print what the state holds masked by marks only. A secret oxid holds no mark for, or one
+  What lifts it: for a workspace a writer recorded `true` for, nothing, by design (a human can
+  still read the values); for a mirror or copy of Terraform state (an import or sync records
+  `null`), it stays refused while the configuration reads a remote state, and agents cannot
+  apply a mirror, so a human takes it over and applies, or reads it; for oxid 0.11.2 history, a
+  0.11.3 apply that reads the remote state, by a human if needed. Removing the data source
+  lifts it for a workspace no writer recorded `true` for.
+
+  Not covered: plain `oxid plan` and the plan `oxid apply` and `oxid refresh` show before they
+  apply (attribute diffs, values as usual), `oxid query` and `oxid state show` print what the
+  state holds masked by marks only. A secret oxid holds no mark for, or one
   changed on the way (`base64encode(var.pw)` in an output not marked sensitive), still shows in
   a workspace the rule lets through.
 
