@@ -66,20 +66,27 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
                 .await
                 .context("backend \"gcs\": reading the state")?,
         ),
-        // No object is no state ("No such object: ..."); no bucket is an error, as in OpenTofu
-        // ("bucket doesn't exist"). Told apart by the answer's text: a bucket lookup would need
-        // storage.buckets.get, which object roles lack.
+        // Only a missing object is no state ("No such object: ...", or the XML API's
+        // NoSuchKey); a missing bucket, as in OpenTofu ("bucket doesn't exist"), and any other
+        // 404 are errors, failing closed. Told apart by the answer's text: a bucket lookup
+        // would need storage.buckets.get, which object roles lack.
         404 => {
             let body = crate::provider::registry::read_text_capped(resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
-            if body.to_ascii_lowercase().contains("bucket does not exist") {
+            if body.contains("No such object") || body.contains("NoSuchKey") {
+                None
+            } else if body.to_ascii_lowercase().contains("bucket does not exist") {
                 bail!(
                     "backend \"gcs\": bucket \"{bucket}\" does not exist, so {source} cannot be \
                      read. Nothing was imported."
                 );
+            } else {
+                bail!(
+                    "backend \"gcs\": reading {source} returned {status} without saying the \
+                     object is missing. Nothing was imported."
+                );
             }
-            None
         }
         401 | 403 => bail!(
             "backend \"gcs\": reading {source} was refused ({status}): the credentials cannot \

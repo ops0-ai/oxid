@@ -95,12 +95,15 @@ detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
   `terraform_remote_state` is not marked, so the plan, and each apply's run, record where it
   holds one (the resource attribute or output, never the value): `show -json` of the state and
   of the plan file, `plan --json` and every form of `output` that would print a value there are
-  refused. The runs that count are the newest apply's back to the newest whole (untargeted)
-  apply's. `oxid output` alone otherwise shows `<sensitive>`, and plain `plan` is allowed.
+  refused. The places form one current set, kept in the newest run that wrote state: an apply
+  carries every place forward and replaces only those of the resources it creates, and of the
+  resources it planned unchanged and the outputs it evaluated when its plan read every remote
+  state (so `-refresh=false`, a targeted apply or a failed resource change keeps them). `oxid state mv` moves the places with
+  the rows, `moved` blocks too, and `oxid state rm` drops them. `oxid output` alone otherwise
+  shows `<sensitive>`, and plain `plan` is allowed.
 
   Not covered: `oxid query` and `oxid state show` print what the state holds masked by marks
-  only, and a plan file made before 0.11.3 records no such places.
-  A secret oxid holds no mark for, or one changed on the way (`base64encode(var.pw)` in an
+  only. A secret oxid holds no mark for, or one changed on the way (`base64encode(var.pw)` in an
   output not marked sensitive), still shows, as does a remote state secret in a state imported
   from Terraform before an oxid apply planned it, or in a copy the plan could not yet know
   (an attribute known only after apply, such as `terraform_data`'s `output`, read by another

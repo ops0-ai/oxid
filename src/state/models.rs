@@ -85,9 +85,10 @@ pub const NON_WRITING_OPERATIONS: &[&str] = &[
     "encryption disable -lost-key",
 ];
 
-/// The provenance entry of an apply run naming where its plan held a `terraform_remote_state`
-/// sensitive value: `{"whole": <not targeted>, "paths": [{"address", "path"} | {"output"}]}`,
-/// paths only, never values (agent mode, design 0009, 9.1).
+/// The provenance entry of a run that wrote state, naming where the workspace holds a
+/// `terraform_remote_state` sensitive value after it: `{"paths": [{"address", "path"} |
+/// {"output"}]}`, the whole current set, places only, never values (agent mode, design 0009,
+/// 9.1).
 pub const REMOTE_SECRET_PATHS: &str = "remote_secret_paths";
 
 /// SQL (on `runs`, both backends) for a run that wrote the state: it succeeded, or it committed
