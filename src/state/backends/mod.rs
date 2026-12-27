@@ -69,9 +69,15 @@ pub fn reader_timeout() -> std::time::Duration {
     if let Ok(v) = std::env::var("OXID_BACKEND_READ_TIMEOUT") {
         match crate::state::lock::parse_duration(v.trim()) {
             Ok(d) if !d.is_zero() => return d,
-            _ => tracing::warn!(
-                "OXID_BACKEND_READ_TIMEOUT={v:?} is not a duration (for example 90s, 10m): using 60s"
-            ),
+            // Read for each reader call and client: said once.
+            _ => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "OXID_BACKEND_READ_TIMEOUT={v:?} is not a duration (for example 90s, 10m): using 60s"
+                    )
+                });
+            }
         }
     }
     #[cfg(debug_assertions)]
@@ -282,15 +288,28 @@ pub(crate) fn switch(settings: &Settings, name: &str) -> Result<Option<bool>> {
     }
 }
 
-/// An HTTP client for a reader (each reader requires https where its backend does; a debug
-/// build's `OXID_TEST_CA_FILE` trusts a test CA), never following redirects (so a credential never leaves the configured host), a
-/// timeout, oxid's user agent.
+/// An HTTP client (each reader requires https where its backend does; a debug build's
+/// `OXID_TEST_CA_FILE` trusts a test CA), never following redirects (so a credential never
+/// leaves the configured host), a 60 s timeout, oxid's user agent: for cloud credentials and
+/// key services. Readers use [`reader_client`].
 pub(crate) fn client(insecure: bool) -> Result<reqwest::Client> {
+    client_within(insecure, std::time::Duration::from_secs(60))
+}
+
+/// [`client`] for a backend reader: its timeout is after the reader's deadline, so a stall
+/// ends with the deadline's message (naming the backend, its endpoint and the time), not the
+/// client's "operation timed out".
+pub(crate) fn reader_client(insecure: bool) -> Result<reqwest::Client> {
+    client_within(
+        insecure,
+        reader_timeout() + std::time::Duration::from_secs(5),
+    )
+}
+
+fn client_within(insecure: bool, timeout: std::time::Duration) -> Result<reqwest::Client> {
     let b = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        // After the reader's deadline, so a stall ends with the deadline's message (naming the
-        // backend, its endpoint and the time), not the client's "operation timed out".
-        .timeout(reader_timeout() + std::time::Duration::from_secs(5))
+        .timeout(timeout)
         .user_agent(concat!("oxid/", env!("CARGO_PKG_VERSION")))
         .danger_accept_invalid_certs(insecure);
     #[cfg(debug_assertions)]

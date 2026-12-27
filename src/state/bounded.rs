@@ -4,7 +4,7 @@
 //! backend's override must still run). The reads, each checked against `postgres.rs` (no
 //! INSERT, UPDATE, DELETE or write function), run within [`read_deadline`]:
 //! `functions_update`, `get_workspace`, `list_workspaces`, `deleted_by`, `run_writers`, `workspace_origin`,
-//! `workspace_with_lineage`, `workspace_root_identity`, `workspace_secret_digests`,
+//! `workspace_with_lineage`, `workspace_root_identity`, `remote_secret_records`,
 //! `get_resource`, `list_resources`, `count_resources`, `get_dependencies`, `get_dependents`, `is_locked`, `lock_holders`,
 //! `holder_renewed_since`, `get_resource_versions`, `locked_by_others`, `list_pending_ops`,
 //! `get_output`, `list_outputs`, `workspace_serial`, `get_latest_run`, `list_runs`, `get_runs`,
@@ -158,9 +158,8 @@ impl StateBackend for Bounded {
             .await
     }
 
-    async fn workspace_secret_digests(&self, workspace_id: &str) -> Result<Vec<String>> {
-        self.read(self.0.workspace_secret_digests(workspace_id))
-            .await
+    async fn remote_secret_records(&self, workspace_id: &str) -> Result<Vec<serde_json::Value>> {
+        self.read(self.0.remote_secret_records(workspace_id)).await
     }
 
     // ─── Resources ──────────────────────────────────────────────────────────

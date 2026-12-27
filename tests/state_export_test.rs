@@ -545,3 +545,57 @@ impl<T: oxid::state::backend::StateBackend + ?Sized> TestWrites for T {
         self.acquire_locks(ws, &all, H, 0).await.unwrap();
     }
 }
+
+/// A state OpenTofu wrote names `random_id.x` on registry.opentofu.org and `random_id.z` on
+/// registry.terraform.io; oxid creates `random_id.y` (stored in its short form). The export
+/// keeps each imported address as it was and writes the one oxid created on the host the
+/// imported state used for that provider.
+#[test]
+fn export_keeps_each_resource_s_registry_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = |name: &str, host: &str| {
+        format!(
+            r#"{{"mode":"managed","type":"random_id","name":"{name}","provider":"provider[\"{host}/hashicorp/random\"]","instances":[{{"schema_version":0,"attributes":{{"b64_std":"9ayJ+Q==","b64_url":"9ayJ-Q","byte_length":4,"dec":"4121725433","hex":"f5ac89f9","id":"9ayJ-Q","keepers":null,"prefix":null}},"sensitive_attributes":[]}}]}}"#
+        )
+    };
+    let state = format!(
+        r#"{{"version":4,"terraform_version":"1.11.5","serial":3,"lineage":"7a7a7a7a-0000-4000-8000-00000000007a","outputs":{{}},"resources":[{},{}]}}"#,
+        id("x", "registry.opentofu.org"),
+        id("z", "registry.terraform.io")
+    );
+    std::fs::write(dir.path().join("terraform.tfstate"), state).unwrap();
+    let resource = |n: &str| format!("resource \"random_id\" \"{n}\" {{\n  byte_length = 4\n}}\n");
+    std::fs::write(
+        dir.path().join("main.tf"),
+        format!(
+            "terraform {{\n  required_providers {{\n    random = {{ source = \"hashicorp/random\", version = \"3.7.2\" }}\n  }}\n}}\n{}{}{}",
+            resource("x"),
+            resource("y"),
+            resource("z")
+        ),
+    )
+    .unwrap();
+    ok(oxid_env(dir.path(), &["init"], &[]));
+    ok(oxid_env(dir.path(), &["apply", "-auto-approve"], &[]));
+    let o = oxid_env(dir.path(), &["state", "export"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    let exported = json(&o.stdout);
+    let provider = |name: &str| {
+        (exported["resources"].as_array().unwrap().iter())
+            .find(|r| r["name"] == name)
+            .map(|r| r["provider"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    assert_eq!(
+        provider("x"),
+        "provider[\"registry.opentofu.org/hashicorp/random\"]"
+    );
+    assert_eq!(
+        provider("y"),
+        "provider[\"registry.opentofu.org/hashicorp/random\"]"
+    );
+    assert_eq!(
+        provider("z"),
+        "provider[\"registry.terraform.io/hashicorp/random\"]"
+    );
+}

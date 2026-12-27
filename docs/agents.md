@@ -86,20 +86,25 @@ detection off, and from 0.11.2 the run records that it did, as `agent_mode` in
   installing a provider the lock file does not name from a local directory (`-plugin-dir`, a
   `filesystem_mirror`);
 - `oxid state encryption rotate-key`, `rekey` and `disable`: `human_only_command`;
-- from 0.11.3, every form that would print a sensitive value in plain text, with
-  `sensitive_output` and no value printed: `oxid output NAME`, `output -raw NAME` and
+- from 0.11.3, the `output` and `show` forms that would print a sensitive value in plain text,
+  with `sensitive_output` and no value printed: `oxid output NAME`, `output -raw NAME` and
   `output -json NAME` of a sensitive output, `output -json` when any output is sensitive,
   `show -json` of a state with a sensitive output or attribute, and `show -json PLANFILE` and
-  `plan --json` when the plan holds a sensitive value (a marked one, or a value equal to one of
-  the run's secrets, such as a sensitive output read through `terraform_remote_state`), and any
-  form of `output` whose value contains a marked attribute's or a sensitive output's value. A
-  sensitive output read through `terraform_remote_state` and copied into a resource or an
-  output is not marked, so in a workspace not encrypted each run records a digest of it, and
-  `show -json` and every form of `output` are refused when a value they would print is equal to
-  one. `oxid output` alone otherwise shows `<sensitive>`, and plain `plan` is allowed. A secret
-  oxid holds no mark for, or one changed on the way (`base64encode(var.pw)` in an output not
-  marked sensitive, a remote state secret inside a longer string, or one an encrypted
-  workspace's state holds), still shows.
+  `plan --json` when the plan holds a sensitive value, and any form of `output` whose value
+  contains a marked attribute's or a sensitive output's value. A sensitive output read through
+  `terraform_remote_state` is not marked, so the plan, and each apply's run, record where it
+  holds one (the resource attribute or output, never the value): `show -json` of the state and
+  of the plan file, `plan --json` and every form of `output` that would print a value there are
+  refused. The runs that count are the newest apply's back to the newest whole (untargeted)
+  apply's. `oxid output` alone otherwise shows `<sensitive>`, and plain `plan` is allowed.
+
+  Not covered: `oxid query` and `oxid state show` print what the state holds masked by marks
+  only, and a plan file made before 0.11.3 records no such places.
+  A secret oxid holds no mark for, or one changed on the way (`base64encode(var.pw)` in an
+  output not marked sensitive), still shows, as does a remote state secret in a state imported
+  from Terraform before an oxid apply planned it, or in a copy the plan could not yet know
+  (an attribute known only after apply, such as `terraform_data`'s `output`, read by another
+  output).
 
 From 0.11.3, `oxid sync` without a file runs in agent mode into a new workspace or a mirror,
 keeping a mirror current from the configured backend; into a workspace oxid owns it is refused
@@ -110,9 +115,10 @@ to ask (`next: "ask_human"`): see [safe concurrency](concurrency.md).
 
 Agent mode is not a security boundary: an agent that controls its environment can unset these
 variables, and one with the backend's credentials can pull the Terraform state into a local file,
-delete the `backend` block and import a copy it may write. `oxid query` masks values by their
-sensitive marks, so a secret stored without a mark (an attribute the provider schema does not mark
-sensitive) shows in a query of unencrypted state. The control that holds is encrypting the state
+delete the `backend` block and import a copy it may write. The refusals above cover `output` and
+`show`, not `oxid query`, which masks values by their sensitive marks only, so a secret stored
+without a mark (an attribute the provider schema does not mark sensitive, a remote state's
+sensitive output copied into a resource) shows in a query of unencrypted state. The control that holds is encrypting the state
 ([encryption at rest](encryption.md)) and withholding the key from the agent.
 
 ## Who ran it (0.9.0)

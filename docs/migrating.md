@@ -255,7 +255,10 @@ provider call. Plan and apply decide the second one on the plan, so their data s
 and their changes planned first; nothing is applied or written before the refusal.
 
 A root moved with `git mv` and committed is accepted by a whole apply from its new place, which
-records it there. Outside git, and for workspaces only 0.11.2 or older wrote, nothing is
+records it there, also with no changes once oxid owns the workspace. On a copy imported from
+Terraform and not applied since, an apply with no changes is accepted but records nothing (it
+would make the copy oxid's): the first apply that changes something records the new place, so
+apply a change before moving the root again. Outside git, and for workspaces only 0.11.2 or older wrote, nothing is
 compared: there, and for roots with no backend block, `OXID_WORKSPACE` is what keeps roots apart.
 This guards against accidents; it is not a security control.
 

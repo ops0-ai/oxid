@@ -857,16 +857,21 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
-    async fn workspace_secret_digests(&self, workspace_id: &str) -> Result<Vec<String>> {
+    async fn remote_secret_records(&self, workspace_id: &str) -> Result<Vec<serde_json::Value>> {
         let workspace_id = workspace_id.to_string();
         self.call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT d.value FROM runs, json_each(runs.provenance_json, '$.secret_digests') d
-                 WHERE runs.workspace_id = ?1
-                   AND json_type(runs.provenance_json, '$.secret_digests') = 'array'",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT json_extract(provenance_json, '$.{REMOTE_SECRET_PATHS}') FROM runs
+                 WHERE workspace_id = ?1 AND ({RUN_WROTE})
+                   AND json_type(provenance_json, '$.{REMOTE_SECRET_PATHS}') = 'object'
+                 ORDER BY started_at DESC, rowid DESC LIMIT 500"
+            ))?;
             let rows = stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows
+                .iter()
+                .filter_map(|j| serde_json::from_str(j).ok())
+                .collect())
         })
         .await
     }

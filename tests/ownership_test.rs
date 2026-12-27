@@ -434,7 +434,7 @@ fn partial(db: bool) {
     let t = r.fails(&["apply", "-auto-approve", "-take-over", other]);
     assert!(
         t.contains("this run's -backend-config flags do not name")
-            && !t.contains("Set OXID_WORKSPACE for this root"),
+            && t.contains("set OXID_WORKSPACE for this root"),
         "{t}"
     );
     assert_eq!(r.last_write("default"), "sync");

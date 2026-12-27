@@ -1901,8 +1901,19 @@ async fn cmd_show_state(cli: &Cli) -> Result<()> {
     };
     let doc = cli_json::ShowState::new(Some(values));
     if agent::mode::agent_mode() {
-        let digests = backend.workspace_secret_digests(&ws.id).await?;
-        if shows_recorded_secret(&serde_json::to_value(&doc)?, &digests) {
+        let recorded = recorded_remote_paths(&*backend, &ws.id).await?;
+        let held = recorded.iter().any(|p| match p {
+            RemotePath::Attribute(address, path) => rows.iter().any(|r| {
+                r.address == *address
+                    && serde_json::from_str::<serde_json::Value>(&r.attributes_json)
+                        .ok()
+                        .and_then(|a| a.get(crate::cty::path::path_steps(path).0).cloned())
+                        .is_some_and(|v| !v.is_null())
+            }),
+            RemotePath::Output(name) => (doc.values.as_ref())
+                .is_some_and(|v| v.outputs.get(name).is_some_and(|o| !o["value"].is_null())),
+        });
+        if held {
             refuse_secret_output("`oxid show -json`")?;
         }
     }
@@ -1910,21 +1921,106 @@ async fn cmd_show_state(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// Whether a string leaf of `v` (or a number's text) is a secret whose digest is in `digests`
-/// (`workspace_secret_digests`: remote state secrets the workspace's runs read, which nothing
-/// marks).
-// shortcut: whole leaves only, so a secret inside a longer string still shows; look for it in
-// each leaf's substrings if that is needed.
-fn shows_recorded_secret(v: &serde_json::Value, digests: &[String]) -> bool {
-    use serde_json::Value;
-    match v {
-        _ if digests.is_empty() => false,
-        Value::String(s) => digests.contains(&executor::eval::secret_digest(s)),
-        Value::Number(n) => digests.contains(&executor::eval::secret_digest(&n.to_string())),
-        Value::Array(a) => a.iter().any(|i| shows_recorded_secret(i, digests)),
-        Value::Object(m) => m.values().any(|i| shows_recorded_secret(i, digests)),
-        _ => false,
+/// A place a plan held a `terraform_remote_state` sensitive value (design 0009, 9.1): a
+/// resource attribute (address, path in saved-mark form) or a root output.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RemotePath {
+    Attribute(String, String),
+    Output(String),
+}
+
+impl RemotePath {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            RemotePath::Attribute(a, p) => serde_json::json!({ "address": a, "path": p }),
+            RemotePath::Output(o) => serde_json::json!({ "output": o }),
+        }
     }
+
+    fn from_json(v: &serde_json::Value) -> Option<RemotePath> {
+        let text = |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_string);
+        match (text("address"), text("path"), text("output")) {
+            (Some(a), Some(p), _) => Some(RemotePath::Attribute(a, p)),
+            (_, _, Some(o)) => Some(RemotePath::Output(o)),
+            _ => None,
+        }
+    }
+}
+
+/// Where `plan` holds a sensitive output this run read through `terraform_remote_state`
+/// (`executor::eval::remote_state_secrets`), compared value by value in memory (a string
+/// containing one counts): every resource and data source attribute of its planned and prior
+/// objects, and its root outputs. No value leaves memory: only the places.
+fn remote_secret_paths(plan: &executor::engine::PlanSummary) -> Result<Vec<RemotePath>> {
+    let secrets = executor::eval::remote_state_secrets();
+    if secrets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let secrets = executor::engine::Secrets::new(&secrets)?;
+    let mut out = std::collections::BTreeSet::new();
+    for c in &plan.changes {
+        for state in [&c.planned_state, &c.prior_state].into_iter().flatten() {
+            for (k, v) in state.as_object().into_iter().flatten() {
+                let mut paths = Vec::new();
+                executor::engine::revealing(v, k, &secrets, &mut paths);
+                out.extend(
+                    (paths.into_iter()).map(|p| RemotePath::Attribute(c.address.clone(), p)),
+                );
+            }
+        }
+    }
+    for o in &plan.outputs {
+        if (o.value.as_ref()).is_some_and(|v| executor::engine::reveals(v, &secrets)) {
+            out.insert(RemotePath::Output(o.name.clone()));
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// The places of a saved plan being applied ([`remote_secret_paths`] when it was made): its
+/// data sources are not read again, so this run's own are not known.
+static SAVED_REMOTE_PATHS: std::sync::Mutex<Option<Vec<RemotePath>>> = std::sync::Mutex::new(None);
+
+/// `provenance` of an apply of `plan` with the [`state::models::REMOTE_SECRET_PATHS`] entry:
+/// the places, and whether the apply is whole (it planned every resource, so older entries
+/// no longer count).
+fn with_remote_paths(
+    mut p: state::models::RunProvenance,
+    plan: &executor::engine::PlanSummary,
+    whole: bool,
+) -> Result<state::models::RunProvenance> {
+    let saved = SAVED_REMOTE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let paths = match saved {
+        Some(paths) => paths,
+        None => remote_secret_paths(plan)?,
+    };
+    if let Some(d) = p.details.as_mut().and_then(|d| d.as_object_mut()) {
+        let paths: Vec<_> = paths.iter().map(RemotePath::to_json).collect();
+        d.insert(
+            state::models::REMOTE_SECRET_PATHS.into(),
+            serde_json::json!({ "whole": whole, "paths": paths }),
+        );
+    }
+    Ok(p)
+}
+
+/// The places the workspace's runs recorded ([`with_remote_paths`]): the newest entry and
+/// the older ones back to the newest whole apply's, which planned every resource then (so a
+/// place a later whole apply no longer found stops counting). A targeted apply planned only
+/// part, so the entries before it still count.
+async fn recorded_remote_paths(backend: &dyn StateBackend, ws_id: &str) -> Result<Vec<RemotePath>> {
+    let mut out = Vec::new();
+    for entry in backend.remote_secret_records(ws_id).await? {
+        let paths = entry["paths"].as_array().into_iter().flatten();
+        out.extend(paths.filter_map(RemotePath::from_json));
+        if entry["whole"] == true {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// The instance key of `address` as state JSON writes `index`: a number or a string.
@@ -3272,9 +3368,18 @@ async fn refuse_other_root(
     );
     match (source.await?, &stored) {
         (SourceCheck::Matched, _) => return Ok(None),
-        // Compared only with flags given (`source_check`): they name another state.
+        // Compared only with flags given (`source_check`): they name another state, or this is
+        // another root.
         (SourceCheck::Mismatch(_), Some(stored)) if stored.partial => {
-            return Err(partial_mismatch(ws, stored, &tf_ws))
+            return Err(state_mismatch(
+                &ws.name,
+                Some(stored),
+                &tf_ws,
+                "it was read with -backend-config settings that this run's -backend-config \
+                 flags do not name: pass the same -backend-config flags as `oxid init`, or, when \
+                 this root holds another state, set OXID_WORKSPACE for this root"
+                    .to_string(),
+            ))
         }
         (SourceCheck::Mismatch(why), Some(stored)) => {
             return Err(source_mismatch(ws, stored, &why))
@@ -5086,38 +5191,6 @@ async fn finish_dropped_run(working_dir: &str) {
     }
 }
 
-/// `provenance` with the digests of the remote state secrets this run read
-/// (`executor::eval::remote_state_secrets`), which agent mode looks for in the state and its
-/// outputs (`workspace_secret_digests`). Only in a workspace not encrypted: its copies of them
-/// are in plain text beside the digests, which so add nothing at rest.
-async fn with_secret_digests(
-    backend: &dyn StateBackend,
-    workspace_id: &str,
-    provenance: &state::models::RunProvenance,
-) -> state::models::RunProvenance {
-    let mut p = provenance.clone();
-    let secrets = executor::eval::remote_state_secrets();
-    if secrets.is_empty()
-        || !matches!(
-            state::keys::read_keys(backend, workspace_id).await,
-            Ok(None)
-        )
-    {
-        return p;
-    }
-    let mut digests: Vec<String> = (secrets.iter())
-        .map(|s| executor::eval::secret_digest(s))
-        .collect();
-    digests.sort();
-    if let Some(d) = p.details.as_mut().and_then(|d| d.as_object_mut()) {
-        d.insert(SECRET_DIGESTS.into(), digests.into());
-    }
-    p
-}
-
-/// The provenance entry [`with_secret_digests`] writes.
-const SECRET_DIGESTS: &str = "secret_digests";
-
 /// Start a run: its row, the root span's `oxid.run.id`, and the `run.started` audit event.
 async fn begin_run(
     backend: &dyn StateBackend,
@@ -5128,7 +5201,6 @@ async fn begin_run(
 ) -> Result<Run> {
     stdout::run_started();
     let started = std::time::Instant::now();
-    let provenance = &with_secret_digests(backend, workspace_id, provenance).await;
     // Bounded as the run's end is: a database gone silent must not hang its start either.
     let id = bounded_call(async {
         // Debug builds: a database that never answers the run's first record.
@@ -5652,7 +5724,9 @@ async fn cmd_plan(
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
             revision: revision::current().map(|c| c.revision),
             secrets: Vec::new(),
-            remote_secrets: Vec::new(),
+            remote_secret_paths: (remote_secret_paths(&plan)?.iter())
+                .map(RemotePath::to_json)
+                .collect(),
             allow_stale_for: match cli.allow_stale {
                 // -allow-stale is not carried: it names no address.
                 true => Vec::new(),
@@ -5663,20 +5737,15 @@ async fn cmd_plan(
             sha256: String::new(),
         };
         let mut body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
-        // Only secrets the plan already holds: adds nothing at rest, lets apply seal what it
-        // will not meet again (a remote state's sensitive outputs), and lets agent mode refuse
-        // `show -json` of the file, encrypted or not.
-        let ephemerals = executor::journal::scanned();
-        saved.secrets = (executor::eval::run_secrets().into_iter())
-            .filter(|s| body.contains(s.as_str()))
-            .filter(|s| !ephemerals.iter().any(|e| s.contains(e.as_str())))
-            .collect();
-        let remote = executor::eval::remote_state_secrets();
-        saved.remote_secrets = (saved.secrets.iter())
-            .filter(|s| remote.contains(s))
-            .cloned()
-            .collect();
-        if !saved.secrets.is_empty() {
+        if keys.is_some() {
+            // Only secrets the plan already holds: adds nothing at rest, and lets apply seal
+            // what it will not meet again (a remote state's sensitive outputs). Looked for as
+            // the body writes them too: JSON escapes a newline, a quote or a backslash.
+            let ephemerals = executor::journal::scanned();
+            saved.secrets = (executor::eval::run_secrets().into_iter())
+                .filter(|s| body.contains(s.as_str()) || body.contains(&json_escaped(s)))
+                .filter(|s| !ephemerals.iter().any(|e| s.contains(e.as_str())))
+                .collect();
             body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
         }
         executor::journal::assert_no_ephemeral_bytes(&body)?;
@@ -5714,8 +5783,12 @@ async fn cmd_plan(
     }
 
     drop(progress_to_stderr);
-    let secrets = executor::eval::run_secrets();
-    if json && plan_json_has_sensitive(&output::formatter::plan_json(&plan), &secrets) {
+    if json
+        && plan_json_has_sensitive(
+            &output::formatter::plan_json(&plan),
+            !remote_secret_paths(&plan)?.is_empty(),
+        )
+    {
         refuse_secret_output("`oxid plan --json`")?;
     }
     if json {
@@ -5845,13 +5918,14 @@ struct SavedPlan<P> {
     #[serde(default)]
     revision: Option<state::models::Revision>,
     /// The run's secrets the plan holds, which apply may not meet again (a remote state's
-    /// sensitive outputs): what it must seal at rest, and what agent mode refuses to show.
+    /// sensitive outputs): what it must seal at rest. Only in a file that is itself encrypted.
     #[serde(default)]
     secrets: Vec<String>,
-    /// Those of `secrets` read from a remote state's sensitive outputs: the apply records
-    /// them as a run that read them does (`executor::eval::note_remote_state_secrets`).
+    /// Where the plan holds a remote state's sensitive output ([`remote_secret_paths`]):
+    /// places, no values. Agent mode refuses `show -json` of it, and its apply records them.
+    /// None in a plan file made before 0.11.3.
     #[serde(default)]
-    remote_secrets: Vec<String>,
+    remote_secret_paths: Vec<serde_json::Value>,
     /// What `-allow-stale-for` let through when it was made: (address, the run that last wrote
     /// it). Apply lets each through again, as Terraform carries a plan's options, but only over
     /// that same writer (not `-allow-stale`, which names no address).
@@ -6119,7 +6193,11 @@ fn read_plan_bytes(
         .map_err(|_| anyhow::anyhow!("{path}: the plan in the file could not be read"))?;
     saved.made_by = saved.made_by.map(provenance::sanitize_plan_maker);
     executor::eval::note_run_secrets(&saved.secrets);
-    executor::eval::note_remote_state_secrets(&saved.remote_secrets);
+    *SAVED_REMOTE_PATHS.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+        (saved.remote_secret_paths.iter())
+            .filter_map(RemotePath::from_json)
+            .collect(),
+    );
     saved.sha256 = file.sha256;
     if let Some(origin) = origin {
         origin.made_by = saved.made_by.clone();
@@ -6282,7 +6360,8 @@ fn cmd_show(plan_file: &str, json: bool) -> Result<()> {
     let plan: PlanSummary = saved.plan;
 
     if json {
-        if plan_json_has_sensitive(&output::formatter::plan_json(&plan), &saved.secrets) {
+        let remote = !saved.remote_secret_paths.is_empty();
+        if plan_json_has_sensitive(&output::formatter::plan_json(&plan), remote) {
             refuse_secret_output(&format!("`oxid show -json {plan_file}`"))?;
         }
         output::formatter::print_plan_json(&plan);
@@ -6543,8 +6622,12 @@ async fn cmd_apply(
         // A take-over is a run of its own even when nothing changes: oxid owns it from here.
         // The whole workspace changes hands, so under its lock: a login scoped to part of it
         // (a PostgreSQL module writer) is refused. So is a moved root's whole apply, which
-        // records the root's new place.
-        if (cli.take_over || root_move_unrecorded()) && !plan_opts.refresh_only {
+        // records the root's new place, on a workspace oxid owns already: a run here would make
+        // a copy or a never-written workspace oxid's, so there the first apply that changes
+        // something records it.
+        let record_move = root_move_unrecorded()
+            && ownership(&stored_source(&*backend, &ws).await?.0) == Ownership::Owned;
+        if (cli.take_over || record_move) && !plan_opts.refresh_only {
             let take_over = async {
                 let run = begin_run(&*backend, &ws.id, "apply", 0, &run_provenance(None)).await?;
                 finish_run(&*backend, &run, "succeeded", 0, 0, None, None).await
@@ -6600,7 +6683,9 @@ async fn cmd_apply(
             };
             if let Some(locks) = locks {
                 let stored = hold_run_locks(&*backend, &locks, async {
-                    let provenance = run_provenance(origin.as_ref());
+                    let whole = plan_opts.targets.is_empty() && plan_opts.excludes.is_empty();
+                    let provenance =
+                        with_remote_paths(run_provenance(origin.as_ref()), &plan, whole)?;
                     let run = begin_run(&*backend, &ws.id, operation, 0, &provenance).await?;
                     let stored = store_outputs(
                         &workspace,
@@ -6751,7 +6836,8 @@ async fn cmd_apply(
             return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
         }
         output::json_ui::set_applying(&plan);
-        let mut provenance = run_provenance(origin.as_ref());
+        let whole = plan_opts.targets.is_empty() && plan_opts.excludes.is_empty();
+        let mut provenance = with_remote_paths(run_provenance(origin.as_ref()), &plan, whole)?;
         // The pin this apply advances, if it succeeds (team-trust T5).
         if let (true, Some(pin), Some(to)) = (
             advancing && plan_opts.targets.is_empty() && plan_opts.excludes.is_empty(),
@@ -8279,6 +8365,25 @@ struct Sync<'a> {
     rollback: Option<String>,
 }
 
+/// Whether workspace `ws` was exported (`oxid state export`) after its last write, the run
+/// `last_write`.
+async fn exported_since(
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    last_write: &str,
+) -> Result<bool> {
+    // Newest first: an export met before the last write is after it.
+    for r in backend.list_runs(&ws.id, 100).await? {
+        if r.id == last_write {
+            return Ok(false);
+        }
+        if r.operation == "state export" && r.status == "succeeded" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `sync` may write `source` into `ws`: refused when oxid wrote
 /// the workspace since (unless the rollback matched), when the state is another one, or
 /// older; and, without a file, when this root's backend names another state than the one the
@@ -8298,24 +8403,28 @@ async fn sync_allowed(
     let rolled_back = |id: &String| sync.rollback.as_ref() == Some(id);
     let owned = (origin.last_write.as_ref()).filter(|_| ownership(&origin) == Ownership::Owned);
     if let Some((run, op)) = owned.filter(|(id, _)| !rolled_back(id)) {
-        // oxid's export is written with serial `ws.serial + 1`: a later serial of its lineage
-        // in the backend is a Terraform write after the push.
-        let ours = sync.pathless && source.lineage.as_deref() == Some(ws.lineage.as_str());
-        let after_push = (source.serial.filter(|_| ours)).filter(|s| *s > ws.serial.max(0) as u64);
-        let why = match after_push {
-            Some(serial) => format!(
+        // An export since oxid's last write raised the workspace serial to its own: a later
+        // serial of its lineage in the backend is a Terraform write after it.
+        let exported = sync.pathless && exported_since(backend, ws, run).await?;
+        let ours = exported && source.lineage.as_deref() == Some(ws.lineage.as_str());
+        let why = match source.serial.filter(|_| ours) {
+            Some(serial) if serial > ws.serial.max(0) as u64 => format!(
                 "{} holds serial {serial} of lineage {}, above oxid's export (serial {}): \
                  Terraform wrote it since. If oxid's state was pushed before that write, \
                  Terraform's state holds oxid's changes: import it (`tofu state pull | oxid \
                  import tfstate -force -`), push oxid's state again (`oxid state export | tofu \
                  state push -`), then sync. Otherwise compare the two (`tofu state pull`, `oxid \
                  state list`) first",
-                source.label,
-                ws.lineage,
-                ws.serial + 1,
+                source.label, ws.lineage, ws.serial,
             ),
-            None => "To hand it back to Terraform, push oxid's state first (`oxid state export \
-                     | tofu state push -`), then sync"
+            _ if exported => format!(
+                "{} does not hold exactly oxid's last export: push it (`oxid state export | \
+                 tofu state push -`), or compare the two (`tofu state pull`, `oxid state list`), \
+                 then sync",
+                source.label
+            ),
+            _ => "To hand it back to Terraform, push oxid's state first (`oxid state export \
+                  | tofu state push -`), then sync"
                 .to_string(),
         };
         let e = state::error::Refused::error(
@@ -13314,15 +13423,19 @@ fn refuse_secret_output(what: &str) -> Result<()> {
 
 /// Whether the plan JSON document `v` (`plan_json`) holds a sensitive value: a true leaf under
 /// a `before_sensitive`, `after_sensitive` or `sensitive_values` anywhere (prior state, planned
-/// values, changes, drift, data sources), an output or variable with `sensitive: true`, or one
-/// of `secrets` (the run's secrets, or those a saved plan lists: a remote state's sensitive
-/// output is not marked in the document).
-fn plan_json_has_sensitive(v: &serde_json::Value, secrets: &[String]) -> bool {
-    let text = v.to_string();
-    marked_sensitive(v)
-        || secrets
-            .iter()
-            .any(|s| !s.is_empty() && text.contains(s.as_str()))
+/// values, changes, drift, data sources), an output or variable with `sensitive: true`, or
+/// `remote`: the plan holds a remote state's sensitive output ([`remote_secret_paths`]), which
+/// the document does not mark.
+fn plan_json_has_sensitive(v: &serde_json::Value, remote: bool) -> bool {
+    remote || marked_sensitive(v)
+}
+
+/// `s` as a JSON string writes it, without the quotes.
+fn json_escaped(s: &str) -> String {
+    let j = serde_json::to_string(s).unwrap_or_default();
+    j.get(1..j.len().saturating_sub(1))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// [`plan_json_has_sensitive`]'s marks and flags.
@@ -13412,7 +13525,7 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
     let shown = |o: &&state::models::OutputValue| name.is_none_or(|n| n == o.output_name);
     if agent::mode::agent_mode() {
         let secrets = workspace_secrets(&*backend, &ws.id, &outputs).await?;
-        let digests = backend.workspace_secret_digests(&ws.id).await?;
+        let recorded = recorded_remote_paths(&*backend, &ws.id).await?;
         let value = |o: &state::models::OutputValue| {
             serde_json::from_str(&o.output_value)
                 .unwrap_or_else(|_| serde_json::Value::String(o.output_value.clone()))
@@ -13421,7 +13534,8 @@ async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Res
             .filter(|o| !o.sensitive)
             .find(|o| {
                 executor::engine::reveals(&value(o), &secrets)
-                    || shows_recorded_secret(&value(o), &digests)
+                    || (recorded.contains(&RemotePath::Output(o.output_name.clone()))
+                        && !value(o).is_null())
             });
         if let Some(o) = copied {
             refuse_secret_output(&format!(
