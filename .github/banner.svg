@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="oxid: infrastructure as code for AI agents">
+  <rect width="1280" height="320" rx="16" fill="#131417"/>
+  <text x="80" y="120" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="64" font-weight="700" fill="#ECEDEF">oxid<tspan fill="#F07A3E">.</tspan></text>
+  <text x="80" y="196" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="40" font-weight="700" fill="#ECEDEF">Infrastructure as code for <tspan fill="#F07A3E">AI agents</tspan></text>
+  <text x="80" y="262" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="22" fill="#8B8F98"><tspan fill="#5FC08A">oxid.sh</tspan> · a lock per resource · state in SQL · Apache-2.0 · by ops0</text>
+</svg>
