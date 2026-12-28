@@ -32,8 +32,9 @@ only narrows the window: a Terraform write a second later is not prevented.
    login, so the guard holds on every PostgreSQL database with version 4 functions (not only with
    enforced writes); only a login writing tables directly, without `setup-roles`, bypasses it.
 3. **No numbered schema migration in 0.11.4.** The source of truth is an unnumbered side table
-   (`migration_records`, created `IF NOT EXISTS` by 0.11.4, `ON DELETE CASCADE` on the workspace,
-   hardened by 0.11.4's `setup-roles`), so pruning old runs cannot remove a record. Each event is
+   (`migration_records`, created `IF NOT EXISTS` by 0.11.4, `ON DELETE RESTRICT` on the workspace so
+   a 0.11.3 `workspace delete` cannot remove an active record (0.11.4 deletes inactive records
+   itself first), hardened by 0.11.4's `setup-roles`), so pruning old runs cannot remove a record. Each event is
    also written to a run for history, with the event in its provenance. Those runs record the
    operation `plan`, which 0.11.3 already skips when it derives the class
    (`NON_WRITING_OPERATIONS`), so a migration run never makes 0.11.3 treat a mirror as owned.
