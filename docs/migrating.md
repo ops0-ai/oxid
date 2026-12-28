@@ -26,8 +26,9 @@ push and one `oxid sync`.
    oxid apply -take-over
    ```
 
-Steps 2 to 4 are safe for an agent. Step 5 and the rollback ([going back](#5-going-back)) need a
-person, and oxid refuses them in agent mode. Agent mode is a convenience, not a control: the
+Steps 2 to 4 are safe for an agent, except `oxid state setup-query-role`, which a person runs.
+Step 5 and the rollback ([going back](#5-going-back)) need a person, and oxid refuses them in
+agent mode. Agent mode is a convenience, not a control: the
 control that holds is encrypting the state and withholding the key
 ([encryption at rest](encryption.md), [agents](agents.md)).
 
@@ -292,8 +293,9 @@ tofu state pull | oxid sync -      # from standard input
 A workspace kept current by `sync` is a mirror: Terraform still owns it. oxid refuses to apply
 to it (`mirror_workspace`), so the two never write over each other. `sync` refuses a state that
 is another one (`state_mismatch`), also when the backend block now names another state than the
-one the workspace holds, and one older than the last one it synced (`-adopt-lineage` lets both
-through). In agent mode, `oxid sync` without a file is allowed into a new workspace or a mirror.
+one the workspace holds, and one older than the last one it synced (`-adopt-lineage` lets a new
+lineage and an older serial through; a backend block that names another state stays refused).
+In agent mode, `oxid sync` without a file is allowed into a new workspace or a mirror.
 
 `oxid init` and `tofu init` share `.terraform/`: `oxid init` (also with `-backend=false`) rewrites
 `.terraform/modules/modules.json`, so run `tofu init` (or `terraform init`) again before using
@@ -320,9 +322,14 @@ turn off the CI jobs that run `terraform apply`.
 read just before the take-over, so stop Terraform's writers first: a write after it is not seen.
 
 From then on oxid owns the workspace, and `sync` refuses to overwrite it (`mirror_workspace`), as
-it does after any oxid write to a workspace (an apply, a `state` edit). `oxid state export` is
-not such a write: a mirror stays a mirror after it. `-take-over` is recorded in the run, and
-refused in agent mode (`approval_required`): a person runs it.
+it does after any oxid write to a workspace (an apply, a `state` edit), also when the take-over
+changed nothing. Only the rollback hands it back ([going back](#5-going-back)): an `oxid state
+export` after oxid's last write, and a backend holding a pushed oxid export. Neither a take-over
+that changed nothing nor an export never pushed (a backup) moves the backend, so neither hands
+it back alone. Run the export with a login that can write the state database, since that is
+what records it. `oxid state export` is not a write: a mirror stays a mirror after it.
+`-take-over` is recorded in the run, and refused in agent mode (`approval_required`): a person
+runs it.
 
 ### In CI
 
@@ -418,7 +425,10 @@ oxid sync                                # the workspace is a mirror again
 refused, naming these two moves.
 
 The last `oxid sync` (without a file) makes the workspace a mirror again when the backend holds
-exactly oxid's export and oxid wrote nothing since; the run records `rollback: true`. A Terraform
+exactly oxid's state, pushed from an oxid export (so its serial is above the one oxid last
+read), an `oxid state export` ran after oxid's last write, and oxid wrote nothing since; the run
+records `rollback: true`. After any oxid write, even an apply that changed nothing, export
+again (and push, unless the backend already holds that state). A Terraform
 apply between the push and the sync keeps it refused, naming the serial the backend holds and
 oxid's: since that state holds oxid's changes, `tofu state pull | oxid import tfstate -force -`,
 then the push and the sync again, hand it back. It needs the providers' schemas (`oxid

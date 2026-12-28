@@ -119,8 +119,25 @@ fn remote_import_then_take_over(db: bool) {
     r.ok(&["sync"]);
     r.ok(&["apply", "-auto-approve", "-take-over"]);
     assert_eq!(r.last_write("default"), "apply");
+    // A take-over that changed nothing: the backend holds the same content, but nothing was
+    // exported, so a leftover sync is refused and does not hand the workspace back.
+    let t = r.fails(&["sync"]);
+    assert!(t.contains("push oxid's state first"), "{t}");
+    assert_eq!(r.last_write("default"), "apply");
     // Row 29: the backend holds what oxid read.
     r.stdout(&["state", "export"]);
+    // An export never pushed (a backup) hands nothing back either.
+    let t = r.fails(&["sync"]);
+    assert!(
+        t.contains("does not hold exactly oxid's last export"),
+        "{t}"
+    );
+    assert_eq!(r.last_write("default"), "apply");
+    // Pushed, it does: only the serial tells it from the backup, the content is the same.
+    store.set(&r.stdout(&["state", "export"]));
+    r.ok(&["sync"]);
+    assert_eq!(r.last_write("default"), "sync");
+    r.ok(&["apply", "-auto-approve", "-take-over"]);
     // Row 18: oxid applied since: sync refused.
     r.write("main.tf", &tf(&["a", "b"]));
     r.ok(&["apply", "-auto-approve"]);
@@ -136,7 +153,7 @@ fn remote_import_then_take_over(db: bool) {
          'succeeded'",
     );
     let rolled = |p: &String| serde_json::from_str::<Value>(p).unwrap()["rollback"] == true;
-    assert_eq!(rows.iter().filter(|p| rolled(p)).count(), 1, "{rows:?}");
+    assert_eq!(rows.iter().filter(|p| rolled(p)).count(), 2, "{rows:?}");
     let t = r.fails(&["apply", "-auto-approve"]);
     assert!(t.contains("mirrors"), "{t}");
     // Again, with a Terraform apply between the push and the sync: refused.
