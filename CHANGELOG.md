@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.11.3 (2026-12-XX)
+## v0.11.3 (2026-12-28)
 
 - Behaviour change: every read of a Terraform backend (`init`, `import tfstate`, `sync`, `state export`, `apply -take-over`, the listing of its other workspaces) gives up after 60 seconds (`OXID_BACKEND_READ_TIMEOUT` changes it), the S3 SDK's retries and a pg connect included, naming the backend and its endpoint without credentials. Before, an s3 or pg backend that accepted the connection and never answered held the command forever. The gcs, http, remote and azurerm readers' HTTP timeout follows it, 5 seconds later, so a stalled read ends with that message too (before, at the default 60 seconds, the client's "error sending request" came first); cloud credential and key service requests keep their 60 seconds, and an invalid `OXID_BACKEND_READ_TIMEOUT` is warned of once. (#192)
 - Behaviour change: a gcs backend whose bucket does not exist is an error, as in OpenTofu, creating nothing; a missing object in an existing bucket is still no state yet. The two are told apart by GCS's answer to the read itself ("No such object", or the XML API's `NoSuchKey`, is no state; any other 404, an empty one included, fails), so the object roles (`roles/storage.objectViewer`) are enough. Before, `oxid init` read it as an empty backend and made a new workspace oxid owned, whose plan created everything. The s3 (`NoSuchBucket`), azurerm (a missing container or account) and remote or cloud (a missing organization or workspace) readers already failed so. (#192)
