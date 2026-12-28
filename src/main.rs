@@ -8394,10 +8394,23 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>, backend_config: &[String]
         if let Err(e) = refuse_unready_schemas(cli, &*backend, &ws, message).await {
             return Err(record_refusal(&*backend, &ws.id, "sync", None, e).await);
         }
-        let ours = String::from_utf8(export_tfstate(cli, &*backend, &ws).await?)?;
-        let lineage = stored.and_then(|s| s.lineage);
-        if lineage.is_some() && source.lineage == lineage && same_content(&ours, &state_json) {
-            rollback = origin.last_write.map(|(id, _)| id);
+        // Only after an export since oxid's last write that reached the backend: an export is
+        // one above the serial the backend held, so only a push raises it above the one oxid
+        // last read. A take-over that changed nothing, or an export never pushed (a backup),
+        // leaves the same state there, and a leftover sync job must not hand it back.
+        let read = stored.as_ref().and_then(|s| s.serial);
+        let pushed = matches!((source.serial, read), (Some(new), Some(old)) if new > old);
+        if let Some((id, _)) = origin.last_write.filter(|_| pushed) {
+            if backend.exported_after(&ws.id, &id).await? {
+                let ours = String::from_utf8(export_tfstate(cli, &*backend, &ws).await?)?;
+                let lineage = stored.and_then(|s| s.lineage);
+                if lineage.is_some()
+                    && source.lineage == lineage
+                    && same_content(&ours, &state_json)
+                {
+                    rollback = Some(id);
+                }
+            }
         }
     }
     let sync = Sync {
@@ -9760,7 +9773,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
             if let Err(e) = bumped {
                 eprintln!(
                     "warning: the workspace's serial was not raised ({e:#}): exporting again \
-                     before a change writes the same serial, which `tofu state push` refuses"
+                     before a change writes the same serial, which `tofu state push` refuses; \
+                     and unless an earlier export since oxid's last write was recorded, `oxid \
+                     sync` will not hand the workspace back after this one is pushed: export \
+                     again with a login that can write"
                 );
             }
         }
