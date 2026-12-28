@@ -46,14 +46,17 @@ apart from the data store.
      database newer than itself (today `views_stale` would remake them with its own redaction).
    - Read-only commands on PostgreSQL run no DDL; a `pg_dump` upgrade runbook is published (#52).
    - Only 0.11.5 and later benefit: 0.11.3 still refuses any unknown version, as it always did.
-9. **PostgreSQL write functions version 4 (0.11.4).** Fencing on `lock_id`, the migration-record
-   refusals and the side tables under enforced writes change server-side functions that 0.11.3
-   also calls (functions install when the bundled version is newer). Version 4 adds new `_v4`
-   functions (new argument lists would collide with overloads) and keeps every version 3 function
-   with version 3 behaviour, except the migration-record guard of ADR 0001, which fires only on
-   records 0.11.3 never creates. The released 0.11.3 binary is driven through CLI scenarios on a
-   version 4 database in the upgrade job. 0.11.3's `setup-roles` refuses a version 4 schema, so
-   roles are set up with 0.11.4.
+9. **PostgreSQL write functions version 4 (0.11.4).** The migration-record guard, the record
+   reads and the side tables under enforced writes are server-side, and 0.11.3 calls the same
+   functions (they install when the bundled version is newer). Version 4 adds new functions in a
+   separate file and keeps every version 3 function's name, signature and behaviour, except the
+   record guard, which fires only on records 0.11.3 never creates and only for writes whose lock
+   was taken after the record moved. Version 3 write functions note callers that do not identify
+   as 0.11.4 or later (an older binary), which `oxid migration cutover` and `handback` refuse on.
+   The released 0.11.3 binary is driven through CLI scenarios on a version 4 database in the
+   upgrade job. 0.11.3's `setup-roles` refuses a version 4 schema, so roles are set up with 0.11.4.
+   Fencing on `lock_id` (point 2) is deferred to 0.12.0: no 0.11.4 command runs two runs in one
+   process, and 0.12.0 changes the lock table anyway.
 10. **Shared read locks are a breaking change** (the `resource_locks` key changes, so a 0.11.x
     runner's exclusive lock could sit beside a new shared lock). They ship in 0.12.0, a minor
     release, with write functions version 5.
