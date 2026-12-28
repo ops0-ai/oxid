@@ -72,7 +72,7 @@ my-agent | apply     | succeeded
 ```
 
 On an existing project, `oxid init` imports your Terraform state (local, S3, GCS, Azure Blob
-Storage, HTTP, pg, or HCP Terraform, read only); `oxid plan` works at once, and state from a
+Storage, HTTP, pg, or HCP Terraform; it only reads them); `oxid plan` works at once, and state from a
 remote backend stays a read-only mirror until you run `oxid apply -take-over`. See
 [migrating](docs/migrating.md).
 
@@ -121,21 +121,23 @@ among others. Run `oxid init` and `oxid plan` on a copy of your project first; s
 
 ### What is oxid?
 
-An open-source (Apache-2.0) infrastructure as code engine that runs Terraform and OpenTofu
-configurations. It parses your `.tf` files itself, talks to the same providers over the provider
-protocol, and stores state in SQLite or PostgreSQL instead of a state file.
+An open-source (Apache-2.0) infrastructure as code engine for people and AI agents that runs
+Terraform and OpenTofu configurations. It parses your `.tf` files itself, talks to the same
+providers over the provider protocol, and stores state in SQLite or PostgreSQL, one row and one
+lock per resource, instead of a state file.
 
 ### Is oxid a Terraform or OpenTofu alternative?
 
-It runs your existing configurations and the same providers from one binary, with no `terraform`
-or `tofu` underneath. A few features are not supported yet: check the
+Yes. oxid is an open-source Terraform and OpenTofu alternative that keeps state in a database
+(SQLite or PostgreSQL), one row per resource, instead of a state file. It runs your existing
+configurations and the same providers from one binary, with no `terraform` or `tofu` underneath. A few features are not supported yet: check the
 [compatibility list](docs/compatibility.md) and run `oxid init` and `oxid plan` on a copy first.
 
 ### Can I bring my existing Terraform state?
 
 Yes. `oxid init` imports it from local, S3, GCS, Azure Blob Storage, HTTP, pg or HCP Terraform,
 reading only. Remote state stays a read-only mirror until a person runs `oxid apply -take-over`,
-and you can hand it back to Terraform at any time ([migrating](docs/migrating.md)).
+and you can hand it back to Terraform with `oxid state export` ([migrating](docs/migrating.md)).
 
 ### How do AI agents use oxid safely?
 
@@ -148,7 +150,8 @@ convenience, not a security boundary: encrypt the state and keep the key from th
 ### Where does the state live, and can I query it?
 
 In SQLite by default, or PostgreSQL for teams. `oxid query` runs SQL over resources, outputs and
-run history, for example to see who changed what ([PostgreSQL for teams](docs/postgresql.md)).
+run history, for example to see who changed what (on PostgreSQL, run `oxid state setup-query-role`
+once first; see [PostgreSQL for teams](docs/postgresql.md)).
 
 ### Is oxid free?
 
