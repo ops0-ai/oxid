@@ -17,14 +17,15 @@ policy, read set, principal or expiry, and nothing proves who approved a plan.
 1. **0.11.4 (M7.2), plan format `oxid-plan-v2`:** both digests (per-variable and the values inside
    `config_sha256`) become HMAC-SHA-256 under a per-workspace commitment key. With encryption on,
    the key is derived from the data key (HKDF, its own label) and the plan records the data key's
-   id, so a plan saved before a rekey is checked with the key it was made with. With encryption
+   id, so a plan saved during an unfinished rekey is checked with the key it was made with (a
+   finished rekey deletes the retired key rows; plans made before it are refused, replan). With encryption
    off, the key is a random value in an owner-only file next to the state (`.oxid/`; on
    PostgreSQL, in a side table outside every query view and query role). Never in a SQLite table:
    `oxid query` on SQLite copies every table but `encryption_keys` into its query database, and
    0.11.3's list cannot be changed. The body stays byte-exact as in v1 (no re-canonicalization:
-   cty numbers have arbitrary precision, which RFC 8785 cannot carry). The new label makes 0.11.3
-   refuse a v2 plan as an unknown format instead of a misleading stale-configuration error; v1
-   plans keep applying.
+   cty numbers have arbitrary precision, which RFC 8785 cannot carry). Plans never cross oxid
+   versions (every oxid refuses a plan another version made): 0.11.4 refuses a v1 file and 0.11.3
+   a v2 file as an unsupported format.
 2. **0.12.0, plan format `oxid-plan-v3`:** an envelope adds the read set with versions, the policy bundle digest, the
    principal, an expiry and the target identity. An approval is a signature over the envelope
    digest with approver, role, expiry and reason; requester and approver differ in protected
@@ -33,4 +34,4 @@ policy, read set, principal or expiry, and nothing proves who approved a plan.
 
 ## Consequences
 
-A v2 plan is refused by 0.11.3 as an unknown format; a 0.11.3 plan still applies on 0.11.4.
+Plans made before an upgrade must be made again after it, as today.
