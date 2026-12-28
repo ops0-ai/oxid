@@ -49,7 +49,7 @@ every runner on a database is 0.11.4; a 0.11.3 runner sees the same data but not
 | M5.5 | SQLite `integrity_check` after an unclean shutdown; backup and restore tests (SQLite `VACUUM INTO`, PostgreSQL `pg_dump`) | M0.1 | Corrupted fixture refused with a restore hint; restore round trip passes in CI | Low | 2-3 | todo | |
 | M5.6 | Test that PostgreSQL lock reclaim stays a `DELETE`, and that 0.11.3 fences correctly on version 4 functions (fencing on `lock_id` deferred to G0, 0.12.0) | M8.1d | Reclaim test passes; upgrade-job scenario passes | Low | 1 | todo | |
 | M6.1 | Capability matrix (tested / partial / rejected / untested), generated from test names, against 1.11.5 and 1.12.x | M0.2 | `docs/compatibility.md` table generated; each "tested" cell names its test | Low | 2-3 | todo | |
-| M6.2a | `apply -refresh=false` defers data sources like OpenTofu (#199) | M0.1 | Parity test passes | Medium | 1-2 | todo | |
+| M6.2a | `apply -refresh=false` reads data sources as OpenTofu does (#199) | M0.1 | Parity test passes | Medium | 1-2 | todo | |
 | M6.2b | JSON UI messages for ephemeral resources (#38) | M0.1 | Parity test passes | Low | 1-2 | todo | |
 | M6.2c | Encryption blocks merged from override files (#37) | M0.1 | Parity test passes | Medium | 1-2 | todo | |
 | M6.3 | Classified provider failures (provider, address, stage, retryable, run id) in text and JSON | M0.1 | Errors from each stage carry the class; JSON schema versioned | Low | 2-3 | todo | |
