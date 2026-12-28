@@ -7,6 +7,15 @@
 <a href="https://github.com/ops0-ai/oxid/commits/main/"><img src="https://img.shields.io/github/last-commit/ops0-ai/oxid/main?style=for-the-badge" alt="Last commit"/></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="License: Apache-2.0"/></a>
 </p>
+
+<p align="center">
+<a href="https://oxid.sh/docs"><b>Docs</b></a> ·
+<a href="#quick-start"><b>Quick start</b></a> ·
+<a href="docs/migrating.md"><b>Migrate from Terraform or OpenTofu</b></a> ·
+<a href="docs/agents.md"><b>Use with AI agents</b></a> ·
+<a href="#faq"><b>FAQ</b></a> ·
+<a href="CHANGELOG.md"><b>Changelog</b></a>
+</p>
 <!-- markdownlint-restore -->
 
 **Infrastructure as code for AI agents.** Run your Terraform and OpenTofu configurations with a
@@ -14,6 +23,10 @@ lock per resource, so agents can change infrastructure side by side, and every c
 in SQL.
 
 > **One binary. Your `.tf` files and providers. State in SQLite or PostgreSQL.**
+
+oxid is an open-source infrastructure as code (IaC) engine. It reads your Terraform and OpenTofu
+HCL, talks to the same providers directly, and keeps state as one row per resource in a real
+database, so people, CI and AI agents can plan and apply against one state at the same time.
 
 ![An AI agent and a person share one oxid workspace; oxid query shows who did what](examples/agents/demo.gif)
 
@@ -103,6 +116,43 @@ among others. Run `oxid init` and `oxid plan` on a copy of your project first; s
 - [Migrating from Terraform or OpenTofu, and upgrading](docs/migrating.md)
 - [Claude Code skill, GitHub Action and Atlantis](integrations)
 - [CHANGELOG](CHANGELOG.md)
+
+## FAQ
+
+### What is oxid?
+
+An open-source (Apache-2.0) infrastructure as code engine that runs Terraform and OpenTofu
+configurations. It parses your `.tf` files itself, talks to the same providers over the provider
+protocol, and stores state in SQLite or PostgreSQL instead of a state file.
+
+### Is oxid a Terraform or OpenTofu alternative?
+
+It runs your existing configurations and the same providers from one binary, with no `terraform`
+or `tofu` underneath. A few features are not supported yet: check the
+[compatibility list](docs/compatibility.md) and run `oxid init` and `oxid plan` on a copy first.
+
+### Can I bring my existing Terraform state?
+
+Yes. `oxid init` imports it from local, S3, GCS, Azure Blob Storage, HTTP, pg or HCP Terraform,
+reading only. Remote state stays a read-only mirror until a person runs `oxid apply -take-over`,
+and you can hand it back to Terraform at any time ([migrating](docs/migrating.md)).
+
+### How do AI agents use oxid safely?
+
+Each apply locks only the resources it changes, so agents work side by side; a plan that is out of
+date is refused instead of applied; and in agent mode oxid refuses commands that need a person or
+would print secrets. Every run records who started it ([agents](docs/agents.md)). Agent mode is a
+convenience, not a security boundary: encrypt the state and keep the key from the agent
+([encryption](docs/encryption.md)).
+
+### Where does the state live, and can I query it?
+
+In SQLite by default, or PostgreSQL for teams. `oxid query` runs SQL over resources, outputs and
+run history, for example to see who changed what ([PostgreSQL for teams](docs/postgresql.md)).
+
+### Is oxid free?
+
+Yes. oxid is open source under Apache-2.0, built and maintained by [ops0](https://ops0.com).
 
 ## Built by ops0
 
