@@ -1,12 +1,19 @@
-# oxid
+<!-- markdownlint-disable -->
+<a href="https://oxid.sh"><img src=".github/banner.svg" alt="oxid: infrastructure as code for AI agents" width="100%"/></a>
+
+<p align="right">
+<a href="https://github.com/ops0-ai/oxid/releases/latest"><img src="https://img.shields.io/github/v/release/ops0-ai/oxid?style=for-the-badge&color=F07A3E" alt="Latest release"/></a>
+<a href="https://github.com/ops0-ai/oxid/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ops0-ai/oxid/ci.yml?branch=main&style=for-the-badge&label=tests" alt="Tests"/></a>
+<a href="https://github.com/ops0-ai/oxid/commits/main/"><img src="https://img.shields.io/github/last-commit/ops0-ai/oxid/main?style=for-the-badge" alt="Last commit"/></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=for-the-badge" alt="License: Apache-2.0"/></a>
+</p>
+<!-- markdownlint-restore -->
 
 **Infrastructure as code for AI agents.** Run your Terraform and OpenTofu configurations with a
 lock per resource, so agents can change infrastructure side by side, and every change is on record
 in SQL.
 
-[![CI](https://github.com/ops0-ai/oxid/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ops0-ai/oxid/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/ops0-ai/oxid?style=flat-square&color=blue)](https://github.com/ops0-ai/oxid/releases)
-[![License](https://img.shields.io/badge/license-Apache--2.0-green?style=flat-square)](LICENSE)
+> **One binary. Your `.tf` files and providers. State in SQLite or PostgreSQL.**
 
 ![An AI agent and a person share one oxid workspace; oxid query shows who did what](examples/agents/demo.gif)
 
@@ -54,18 +61,27 @@ my-agent | apply     | succeeded
 On an existing project, `oxid init` imports your Terraform state (local, S3, GCS, Azure Blob
 Storage, HTTP, pg, or HCP Terraform, read only); `oxid plan` works at once, and state from a
 remote backend stays a read-only mirror until you run `oxid apply -take-over`. See
-[migrating](docs/migrating.md). Also: Homebrew (`brew tap ops0-ai/tap && brew trust ops0-ai/tap && brew install oxid`; `brew trust`
-only on Homebrew versions that ask for it), or binaries on the
-[releases page](https://github.com/ops0-ai/oxid/releases) (signed: see
-[verifying a release](docs/verifying-a-release.md)). The script needs `bash` and `curl` (minimal
-images such as Alpine or `debian:slim` lack them); on Linux with a glibc older than 2.28 it installs
-the static musl build. On Windows, in PowerShell:
-`irm https://raw.githubusercontent.com/ops0-ai/oxid/main/install.ps1 | iex` (see
-[Windows](docs/windows.md)).
+[migrating](docs/migrating.md).
+
+<details>
+<summary><b>Other ways to install</b></summary>
+<br/>
+
+- **Homebrew:** `brew tap ops0-ai/tap && brew trust ops0-ai/tap && brew install oxid` (`brew trust`
+  only on Homebrew versions that ask for it).
+- **Windows**, in PowerShell: `irm https://raw.githubusercontent.com/ops0-ai/oxid/main/install.ps1 | iex`
+  (see [Windows](docs/windows.md)).
+- **Binaries** on the [releases page](https://github.com/ops0-ai/oxid/releases), signed: see
+  [verifying a release](docs/verifying-a-release.md).
+
+The script needs `bash` and `curl` (minimal images such as Alpine or `debian:slim` lack them); on
+Linux with a glibc older than 2.28 it installs the static musl build.
+
+</details>
 
 ## Status
 
-Pre-1.0. The stable release is 0.11.0. Every run records who started it (the agent, person or CI
+Pre-1.0; see the [latest release](https://github.com/ops0-ai/oxid/releases/latest). Every run records who started it (the agent, person or CI
 job, the reason, the machine) and the git commit it applied. Agent names are attribution, not
 authentication, except on PostgreSQL with [enforced writes](docs/postgresql.md#enforced-writes-setup-roles-and-writer-logins),
 where the database checks each login's scope.
@@ -88,4 +104,23 @@ among others. Run `oxid init` and `oxid plan` on a copy of your project first; s
 - [Claude Code skill, GitHub Action and Atlantis](integrations)
 - [CHANGELOG](CHANGELOG.md)
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · Apache-2.0
+## Built by ops0
+
+<a href="https://ops0.com"><img src="https://avatars.githubusercontent.com/u/195469402?s=120&v=4" alt="ops0" width="60" align="left"/></a>
+
+oxid is built and maintained by [ops0](https://ops0.com), and released as open source under
+Apache-2.0: the engine, the PostgreSQL backend and everything in this repository.
+<br clear="left"/>
+
+## Contributing
+
+Issues and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md), and report
+security issues as [SECURITY.md](SECURITY.md) says. Thanks to everyone who has contributed:
+
+<a href="https://github.com/ops0-ai/oxid/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ops0-ai/oxid&max=24" alt="Contributors"/>
+</a>
+
+## License
+
+[Apache-2.0](LICENSE). Terraform and OpenTofu are trademarks of their respective owners.
