@@ -46,8 +46,9 @@ only narrows the window: a Terraform write a second later is not prevented.
    `source_written -> hand_back_pending`; `oxid_owned -> hand_back_pending -> source_owned`;
    `hand_back_pending -> oxid_owned` (handback cancelled before the push); `final_sync ->
    final_sync` and `cutover_verified -> final_sync` (a rerun of `cutover` after a failed step);
-   `oxid_owned -> retired` (`oxid migration retire`: a person attests the old backend is
-   decommissioned or archived, which ends the watch; owner decision, 2026-12-28). After `aborted`,
+   `oxid_owned -> retired`, and `source_written -> retired` once the source is gone or
+   unreadable (`oxid migration retire`: a person attests the old backend is decommissioned or
+   archived, which ends the watch; owner decision, 2026-12-28). After `aborted`,
    `source_owned` or `retired` a new migration may start with a new id.
 5. **Freeze is watched, not written (owner decision, 2026-12-28).** Cutover requires a freeze
    attestation (person, time, what was paused). The fingerprint records the backend's own version
