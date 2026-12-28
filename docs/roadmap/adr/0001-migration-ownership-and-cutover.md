@@ -26,8 +26,9 @@ only narrows the window: a Terraform write a second later is not prevented.
    without a record behave exactly as in 0.11.3.
 2. **Every runner on 0.11.4 first.** A 0.11.3 runner on the same database reads only the derived
    class: it does not honour `hand_back_pending`, the take-over refusal or the source watch. So
-   `oxid migration cutover` refuses while the workspace's run history shows a 0.11.3 runner in the
-   last 7 days (`runs.oxid_version`), naming it. On PostgreSQL with enforced writes the refusals
+   `oxid migration freeze`, `cutover` and `handback` refuse while the workspace's run history shows
+   an older runner within a window (7 days, longer for workspaces that run less often, at most 180),
+   or the PostgreSQL write functions noted an older client, naming the date the refusal ends. On PostgreSQL with enforced writes the refusals
    also live in the write functions (version 4, ADR 0002). The functions run for every PostgreSQL
    login, so the guard holds on every PostgreSQL database with version 4 functions (not only with
    enforced writes); only a login writing tables directly, without `setup-roles`, bypasses it.
@@ -47,6 +48,12 @@ only narrows the window: a Terraform write a second later is not prevented.
    `source_written -> hand_back_pending`; `oxid_owned -> hand_back_pending -> source_owned`;
    `hand_back_pending -> oxid_owned` (handback cancelled before the push); `final_sync ->
    final_sync` and `cutover_verified -> final_sync` (a rerun of `cutover` after a failed step);
+   `final_sync -> oxid_owned` and `cutover_verified -> oxid_owned` (a rerun or `abort` that finds
+   this migration's take-over already committed, matched by the run id and holder stored in the
+   record before the take-over); `oxid_owned -> source_owned` and `source_written -> source_owned`
+   (a 0.11.3-style rollback `oxid sync` after a hand-pushed `state export`); `source_written ->
+   oxid_owned` also by `oxid migration reconfirm -adopt-source` (the newer source state is synced in
+   under the lock, both engines verify it, and the take-over is recorded again);
    `oxid_owned -> retired`, and `source_written -> retired` once the source is gone or
    unreadable (`oxid migration retire`: a person attests the old backend is decommissioned or
    archived, which ends the watch; owner decision, 2026-12-28). After `aborted`,
@@ -76,5 +83,6 @@ only narrows the window: a Terraform write a second later is not prevented.
 ## Consequences
 
 The 0.11.3 flow keeps working without a record. Watching costs one backend read per oxid run on a
-migrated workspace (bounded by the 60 s read deadline). A team that keeps a 0.11.3 runner cannot
+migrated workspace (a metadata read with a 10 s deadline where the backend has one). An `assessed`
+record blocks nothing; protections start at `snapshotted`. A team that keeps a 0.11.3 runner cannot
 use `oxid migration cutover` until it upgrades.
