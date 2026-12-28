@@ -1,7 +1,7 @@
 <!-- markdownlint-disable -->
 <a href="https://oxid.sh"><img src=".github/banner.svg" alt="oxid: infrastructure as code for AI agents" width="100%"/></a>
 
-<p align="right">
+<p align="center">
 <a href="https://github.com/ops0-ai/oxid/releases/latest"><img src="https://img.shields.io/github/v/release/ops0-ai/oxid?style=for-the-badge&color=F07A3E" alt="Latest release"/></a>
 <a href="https://github.com/ops0-ai/oxid/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ops0-ai/oxid/ci.yml?branch=main&style=for-the-badge&label=tests" alt="Tests"/></a>
 <a href="https://github.com/ops0-ai/oxid/commits/main/"><img src="https://img.shields.io/github/last-commit/ops0-ai/oxid/main?style=for-the-badge" alt="Last commit"/></a>
