@@ -1464,3 +1464,99 @@ async fn test_a_checkout_between_load_and_detection_is_seen() {
     let current = detect(p, &[], &[], false).await;
     assert_eq!(current.changed_since_load, [p.canonicalize().unwrap()]);
 }
+
+/// 0.11.4 (design 0010, 10.4): an update over a writer a depth-1 clone cannot check is warned
+/// by default, naming the fix, `OXID_STALE_GUARD=strict` and the 0.12.0 default, and the
+/// warning is recorded in the run (`provenance.details.stale_guard_warning`, the run's `provenance_json`); `strict` refuses.
+#[test]
+fn test_a_shallow_update_is_warned_and_recorded() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let oxid = |dir: &Path, args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxid"));
+        cmd.current_dir(dir)
+            .args(["-c", ".", "-w", state.to_str().unwrap()])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("OXID_AGENT_DETECT", "0")
+            .env("GIT_CEILING_DIRECTORIES", root.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null());
+        for k in [
+            "OXID_DATABASE_URL",
+            "OXID_DATABASE_SCHEMA",
+            "OXID_STALE_GUARD",
+            "CI",
+        ] {
+            cmd.env_remove(k);
+        }
+        cmd.envs(env.iter().copied());
+        let o = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.success(), text)
+    };
+    let tf = |old: &str, new: &str| {
+        format!(
+            "resource \"terraform_data\" \"old\" {{\n  input = \"{old}\"\n}}\n\
+             resource \"terraform_data\" \"new\" {{\n  input = \"{new}\"\n}}\n"
+        )
+    };
+    let main = root.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    let commit = |config: &str| {
+        std::fs::write(main.join("main.tf"), config).unwrap();
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "c"]);
+    };
+    commit(&tf("1", "1"));
+    for args in [&["init"][..], &["apply", "-auto-approve"]] {
+        let (ok, t) = oxid(&main, args, &[]);
+        assert!(ok, "{t}");
+    }
+    commit(&tf("1", "2"));
+    let (ok, t) = oxid(&main, &["apply", "-auto-approve"], &[]);
+    assert!(ok, "{t}");
+    // A later commit changing both: `old`'s writer is two commits back.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    commit(&tf("2", "3"));
+    let shallow = root.path().join("shallow");
+    let url = format!("file://{}", main.display());
+    git(
+        root.path(),
+        &["clone", "-q", "--depth=1", &url, shallow.to_str().unwrap()],
+    );
+    let (ok, t) = oxid(&shallow, &["init"], &[]);
+    assert!(ok, "{t}");
+    let (ok, t) = oxid(
+        &shallow,
+        &["apply", "-auto-approve"],
+        &[("OXID_STALE_GUARD", "strict")],
+    );
+    assert!(!ok && t.contains("Refusing to change resources"), "{t}");
+    let (ok, t) = oxid(&shallow, &["apply", "-auto-approve"], &[]);
+    assert!(ok, "{t}");
+    for hint in ["git fetch --unshallow", "OXID_STALE_GUARD=strict", "0.12.0"] {
+        assert!(t.contains(hint), "{hint}: {t}");
+    }
+    let db = rusqlite::Connection::open(state.join("oxid.db")).unwrap();
+    let provenance: String = db
+        .query_row(
+            "SELECT provenance_json FROM runs WHERE operation = 'apply' AND status = 'succeeded' \
+             ORDER BY started_at DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let p: serde_json::Value = serde_json::from_str(&provenance).unwrap();
+    assert_eq!(
+        p["stale_guard_warning"],
+        serde_json::json!([{"address": "terraform_data.old", "reason": "shallow"}]),
+        "{p}"
+    );
+}

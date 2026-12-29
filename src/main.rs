@@ -4804,6 +4804,9 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
             serde_json::to_value(identity).unwrap_or_default(),
         );
     }
+    if let (Some(warned), Some(d)) = (revision::stale_guard_warning(), details.as_object_mut()) {
+        d.insert("stale_guard_warning".into(), warned);
+    }
     if revision::allow_stale() {
         p.allow_stale = Some(true);
         let overridden = revision::overridden();
@@ -5165,6 +5168,7 @@ async fn stale_guard(
         ));
     }
     revision::set_keep(outcome.keep);
+    revision::set_warned(&outcome.warned);
     revision::set_overridden(
         (outcome.refused.iter())
             .map(|f| (f.address.clone(), f.writer.run_id.clone()))
@@ -5186,7 +5190,11 @@ async fn stale_guard(
     if !outcome.warned.is_empty() {
         warn(
             "Changing resources whose last writer cannot be checked (they keep that writer)",
-            revision::describe(&current, &outcome.warned),
+            format!(
+                "{}\n{}",
+                revision::describe(&current, &outcome.warned),
+                revision::UNCHECKED_WRITER_HINT
+            ),
         );
     }
     // Also without a commit when git failed inside a repository: the guard is not on there,
