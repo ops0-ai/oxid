@@ -519,8 +519,12 @@ fn run_case(pg: bool, name: &str, case: &Case, bugs: bool) {
         wait_for_reaping();
         // The state opens; its rows are as before the command, or as after it.
         let listed = p.run(&["state", "list"], &[]);
+        // A PostgreSQL read refuses a pending migration (design 0010, 4.4): run migrate again.
+        let pending = name == "migrate_postgres"
+            && !migrated(&p)
+            && project::text(&listed).contains("needs migration(s) 13 before");
         assert!(
-            listed.status.success() || !opened,
+            listed.status.success() || !opened || pending,
             "{at}: {}",
             project::text(&listed)
         );
