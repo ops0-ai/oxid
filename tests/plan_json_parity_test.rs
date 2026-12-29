@@ -508,3 +508,125 @@ variable "c" {
         serde_json::from_str(&ok(oxid(dir.path(), &["show", "--json", "p2"]))).unwrap();
     assert_eq!(plan["variables"]["c"], json!({"value": "7"}));
 }
+
+#[allow(dead_code)]
+mod common;
+
+/// A local state whose output `v` is `value`.
+fn producer(value: &str) -> String {
+    format!(
+        r#"{{"version": 4, "terraform_version": "1.11.5", "serial": 1, "lineage": "aaaaaaaa-1111-2222-3333-444444444444", "outputs": {{"v": {{"value": "{value}", "type": "string"}}}}, "resources": []}}"#
+    )
+}
+
+const REFRESH_OFF: &str = r#"
+data "terraform_remote_state" "s" {
+  backend = "local"
+  config = {
+    path = "${path.module}/producer.tfstate"
+  }
+}
+resource "terraform_data" "use" {
+  input = data.terraform_remote_state.s.outputs.v
+}
+"#;
+
+/// #199 with `run` (an engine: args to exit code and text): apply, then `plan -refresh=false`
+/// plans nothing while the remote state is unchanged, and the update when it changed (the data
+/// source is read; only managed resources skip refresh).
+fn refresh_off_reads_data(dir: &Path, run: &dyn Fn(&[&str]) -> (i32, String)) -> Vec<i32> {
+    std::fs::write(dir.join("main.tf"), REFRESH_OFF).unwrap();
+    std::fs::write(dir.join("producer.tfstate"), producer("one")).unwrap();
+    assert_eq!(run(&["init"]).0, 0);
+    let (code, t) = run(&["apply", "-auto-approve"]);
+    assert_eq!(code, 0, "{t}");
+    let plan = ["plan", "-refresh=false", "-detailed-exitcode"];
+    let (same, t) = run(&plan);
+    assert_eq!(same, 0, "{t}");
+    std::fs::write(dir.join("producer.tfstate"), producer("two")).unwrap();
+    let (changed, t) = run(&plan);
+    assert!(t.contains(r#""one" -> "two""#), "{t}");
+    vec![same, changed]
+}
+
+#[test]
+fn test_refresh_off_reads_data_sources_as_tofu() {
+    let output = |o: Output| {
+        let t = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.code().unwrap_or(-1), t)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = refresh_off_reads_data(dir.path(), &|args| output(oxid(dir.path(), args)));
+    // What `tofu plan -refresh=false -detailed-exitcode` 1.11.5 exits with on these steps (the
+    // run below, recorded on darwin_arm64): 0 while the remote output is unchanged, 2 after.
+    assert_eq!(ours, [0, 2]);
+    let Some(tofu) = common::require("tofu", "compares #199 with `tofu plan`") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = refresh_off_reads_data(dir.path(), &|args| {
+        let mut cmd = Command::new(&tofu);
+        cmd.current_dir(dir.path())
+            .args(args)
+            .args(["-input=false", "-no-color"])
+            .env("TF_IN_AUTOMATION", "1")
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null());
+        output(cmd.output().unwrap())
+    });
+    assert_eq!(ours, theirs);
+}
+
+/// A destroy plan with `-refresh=false` reads no data source (OpenTofu's SkipRefresh walk):
+/// with the remote state made unreadable (a directory) after the apply, a normal plan fails
+/// reading it (exit 1) and the destroy plan plans the destroy (exit 2).
+fn destroy_refresh_off(dir: &Path, run: &dyn Fn(&[&str]) -> (i32, String)) -> Vec<i32> {
+    std::fs::write(dir.join("main.tf"), REFRESH_OFF).unwrap();
+    std::fs::write(dir.join("producer.tfstate"), producer("one")).unwrap();
+    assert_eq!(run(&["init"]).0, 0);
+    let (code, t) = run(&["apply", "-auto-approve"]);
+    assert_eq!(code, 0, "{t}");
+    std::fs::remove_file(dir.join("producer.tfstate")).unwrap();
+    std::fs::create_dir(dir.join("producer.tfstate")).unwrap();
+    let (read, _) = run(&["plan", "-refresh=false", "-detailed-exitcode"]);
+    let destroy = ["plan", "-destroy", "-refresh=false", "-detailed-exitcode"];
+    let (destroyed, t) = run(&destroy);
+    assert!(t.contains("1 to destroy"), "{t}");
+    vec![read, destroyed]
+}
+
+#[test]
+fn test_destroy_refresh_off_reads_no_data_source() {
+    let output = |o: Output| {
+        let t = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.code().unwrap_or(-1), t)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = destroy_refresh_off(dir.path(), &|args| output(oxid(dir.path(), args)));
+    // What `tofu` 1.11.5 exits with on these steps (the run below, recorded on darwin_arm64).
+    assert_eq!(ours, [1, 2]);
+    let Some(tofu) = common::require("tofu", "compares a refresh-off destroy plan with tofu")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = destroy_refresh_off(dir.path(), &|args| {
+        let mut cmd = Command::new(&tofu);
+        cmd.current_dir(dir.path())
+            .args(args)
+            .args(["-input=false", "-no-color"])
+            .env("TF_IN_AUTOMATION", "1")
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null());
+        output(cmd.output().unwrap())
+    });
+    assert_eq!(ours, theirs);
+}

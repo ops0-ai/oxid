@@ -4,6 +4,8 @@
 //! OpenTofu's refusals. The plan of `tests/fixtures/override/plan` is compared with the values
 //! `tofu plan` 1.11.5 planned for the same directory.
 
+#[allow(dead_code)]
+mod common;
 #[path = "support/plan_modes.rs"]
 mod support;
 
@@ -667,4 +669,97 @@ fn dynamic_meta_argument_in_an_override_names_the_override() {
         "{e}"
     );
     assert!(!e.contains("main.tf"), "{e}");
+}
+
+fn refs(path: &str) -> Option<Expression> {
+    Some(Expression::Reference(
+        path.split('.').map(String::from).collect(),
+    ))
+}
+
+/// An `encryption` block in an override file merges into the module's (#37): a key provider of
+/// the same type and name takes the override's arguments, a new one is added, and the `state`
+/// target takes the override's `method` and `fallback`, staying enforced.
+#[test]
+fn encryption_override_merges() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/override/encryption"
+    );
+    let read = |f: &str| std::fs::read_to_string(format!("{fixture}/{f}")).unwrap();
+    let (main, over) = (read("main.tf"), read("override.tf"));
+    let ws = load(&[("main.tf", &main), ("override.tf", &over)]);
+    let enc = ws.terraform_settings.unwrap().encryption.unwrap();
+    let blocks = |b: &[EncryptionBlock]| -> Vec<(String, String, Option<Expression>)> {
+        b.iter()
+            .map(|b| {
+                let arg = b.config.get("passphrase").or(b.config.get("keys"));
+                (b.kind.clone(), b.name.clone(), arg.cloned())
+            })
+            .collect()
+    };
+    let kp = |n: &str, p: &str| ("pbkdf2".to_string(), n.to_string(), Some(s(p)));
+    assert_eq!(
+        blocks(&enc.key_providers),
+        [
+            kp("k", "override-passphrase-0123456789"),
+            kp("k2", "second-passphrase-0123456789")
+        ]
+    );
+    let m = |n: &str, k: &str| ("aes_gcm".to_string(), n.to_string(), refs(k));
+    assert_eq!(
+        blocks(&enc.methods),
+        [
+            m("m", "key_provider.pbkdf2.k"),
+            m("m2", "key_provider.pbkdf2.k2")
+        ]
+    );
+    let state = enc.state.unwrap();
+    assert_eq!(state.method, refs("method.aes_gcm.m2"));
+    assert!(state.enforced);
+    assert_eq!(state.fallback.unwrap().method, refs("method.aes_gcm.m"));
+}
+
+/// The fixture's state is what `tofu apply` 1.11.5 wrote with its `main.tf` and `override.tf`
+/// (encrypted with `method.aes_gcm.m2`, which only the override defines): oxid imports it with
+/// the merged configuration and plans no changes; so does `tofu plan`, when on PATH. Without the
+/// override oxid cannot decrypt it.
+#[test]
+fn encryption_override_reads_tofu_state() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/override/encryption"
+    );
+    let read = |f: &str| std::fs::read_to_string(format!("{fixture}/{f}")).unwrap();
+    let files = ["main.tf", "override.tf", "terraform.tfstate"].map(|f| (f, read(f)));
+    let files: Vec<(&str, &str)> = files.iter().map(|(f, c)| (*f, c.as_str())).collect();
+    let p = Project::with_files(&Db::Sqlite, &files);
+    let (t, code) = p.plan_code(&[]);
+    assert_eq!(code, 0, "{t}");
+    assert_eq!(p.addresses(), ["terraform_data.r"]);
+
+    let dir = dir_with(&[files[0], files[2]]);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_oxid"))
+        .current_dir(dir.path())
+        .args(["-c", ".", "-w", ".oxid", "init"])
+        .env_remove("OXID_DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+
+    if let Some(tofu) = common::require("tofu", "plans the fixture with `tofu plan`") {
+        let dir = dir_with(&files);
+        let run = |args: &[&str]| {
+            std::process::Command::new(&tofu)
+                .current_dir(dir.path())
+                .args(args)
+                .args(["-input=false", "-no-color"])
+                .env("CHECKPOINT_DISABLE", "1")
+                .output()
+                .unwrap()
+        };
+        assert!(run(&["init"]).status.success());
+        let o = run(&["plan", "-detailed-exitcode"]);
+        assert_eq!(o.status.code(), Some(0), "{}", support::text(&o));
+    }
 }

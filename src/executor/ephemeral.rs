@@ -16,6 +16,7 @@ use dashmap::DashMap;
 use crate::config::types::{ResourceConfig, WorkspaceConfig};
 use crate::cty::{Marks, Type, Value};
 use crate::dag::resource_graph::{self, DagNode};
+use crate::output::json_ui::{self, EphemeralOp as Op};
 use crate::provider::manager::ProviderManager;
 
 use super::eval::EvalContext;
@@ -151,6 +152,7 @@ impl EphemeralHandles {
         .with_context(invalid)?;
 
         println!("{address}: {}", "Opening...".cyan());
+        json_ui::ephemeral_start(address, Op::Open);
         let start = Instant::now();
         let mut opened = (pm.open_ephemeral(source, type_name, &config_json).await)
             .with_context(|| format!("{address}: opening the ephemeral resource failed"))?;
@@ -162,6 +164,7 @@ impl EphemeralHandles {
             "Open complete".green(),
             start.elapsed().as_secs()
         );
+        json_ui::ephemeral_complete(address, Op::Open);
         let marks = super::engine::schema_sensitive_keys(&schema);
         let typed =
             super::eval::typed_state(&opened.result, Some(&ty), marks.iter().map(String::as_str))
@@ -193,10 +196,12 @@ impl EphemeralHandles {
                     // Held for the call: a close waits for a renew in flight.
                     let _renewing = renewing.lock().await;
                     println!("{address}: {}", "Renewing...".cyan());
+                    json_ui::ephemeral_start(&address, Op::Renew);
                     let current = lock(&private).clone();
                     match pm.renew_ephemeral(&source, &type_name, current).await {
                         Ok((next, new_private)) => {
                             println!("{address}: {}", "Renew complete".green());
+                            json_ui::ephemeral_complete(&address, Op::Renew);
                             *lock(&private) = new_private;
                             match next {
                                 Some(next) => at = next,
@@ -298,6 +303,7 @@ impl EphemeralHandles {
                     }
                 }
                 println!("{address}: {}", "Closing...".cyan());
+                json_ui::ephemeral_start(&address, Op::Close);
                 let start = Instant::now();
                 let private = lock(&private).clone();
                 let closed = tokio::time::timeout(
@@ -310,6 +316,7 @@ impl EphemeralHandles {
                     Ok(()) => {
                         let after = start.elapsed().as_secs();
                         println!("{address}: {} after {after}s", "Close complete".green());
+                        json_ui::ephemeral_complete(&address, Op::Close);
                         lock(&failed).take().map(|f| anyhow::anyhow!(f))
                     }
                     Err(e) => {

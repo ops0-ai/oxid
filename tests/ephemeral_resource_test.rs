@@ -614,3 +614,98 @@ both!(
     sensitive_result_inside_ordinary_values_sqlite,
     sensitive_result_inside_ordinary_values_postgres
 );
+
+/// The ephemeral messages of a `-json` stream (#38): those about an `ephemeral.` instance,
+/// without `@timestamp` and `@module` (`tofu.ui` / `oxid.ui`).
+fn ephemeral_messages(stream: &str) -> Vec<serde_json::Value> {
+    (stream.lines())
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| {
+            let addr = m["hook"]["resource"]["addr"].as_str();
+            let addr = addr.or(m["change"]["resource"]["addr"].as_str());
+            addr.is_some_and(|a| a.starts_with("ephemeral."))
+        })
+        .map(|mut m| {
+            let o = m.as_object_mut().unwrap();
+            o.remove("@timestamp");
+            o.remove("@module");
+            m
+        })
+        .collect()
+}
+
+/// `args` with `-json` on `config` gives the ephemeral messages OpenTofu 1.11.5 wrote for it
+/// (`tests/fixtures/ephemeral_json/<fixture>`): open, close, `Plan to open`, and no message
+/// after a failed open (OpenTofu has no errored type).
+#[track_caller]
+fn json_matches_tofu(config: &str, args: &[&str], fixture: &str, succeeds: bool) {
+    let p = Project::new(&Db::Sqlite, &format!("{PROVIDERS}\n{config}"));
+    let o = p.run(args);
+    assert_eq!(o.status.success(), succeeds, "{}", text(&o));
+    let ours = ephemeral_messages(&String::from_utf8_lossy(&o.stdout));
+    let path = format!(
+        "{}/tests/fixtures/ephemeral_json/{fixture}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let theirs = ephemeral_messages(&std::fs::read_to_string(path).unwrap());
+    assert!(!theirs.is_empty());
+    assert_eq!(ours, theirs);
+}
+
+#[test]
+fn json_ephemeral_messages_match_tofu() {
+    let config = r#"
+ephemeral "random_password" "p" {
+  length  = 12
+  special = false
+}
+resource "terraform_data" "w" {
+  provisioner "local-exec" {
+    command     = "true"
+    environment = { P = ephemeral.random_password.p.result }
+  }
+}
+"#;
+    json_matches_tofu(
+        config,
+        &["apply", "-json", "-auto-approve"],
+        "apply-random.jsonl",
+        true,
+    );
+    let config =
+        "ephemeral \"tls_private_key\" \"k\" {\n  algorithm = \"RSA\"\n  rsa_bits  = 16\n}\n";
+    json_matches_tofu(
+        config,
+        &["plan", "-json"],
+        "plan-open-error-tls.jsonl",
+        false,
+    );
+}
+
+/// A renew (forced by the fault point) is `Renewing...` started; random's fails, so no
+/// `Renew complete` follows, as for a failed open.
+#[test]
+fn json_renew_is_reported() {
+    let config =
+        format!("{PROVIDERS}\nephemeral \"random_password\" \"p\" {{\n  length = 16\n}}\n");
+    let p = Project::new(&Db::Sqlite, &config);
+    let o = (p.cmd(&["plan", "-json"]))
+        .env(
+            "OXID_TEST_FAULT",
+            "ephemeral-renew:ephemeral.random_password.p",
+        )
+        .output()
+        .unwrap();
+    let msgs: Vec<String> = ephemeral_messages(&String::from_utf8_lossy(&o.stdout))
+        .iter()
+        .map(|m| format!("{} {}", m["type"].as_str().unwrap(), m["hook"]["Msg"]))
+        .collect();
+    assert!(
+        msgs.contains(&"ephemeral_action_started \"Renewing...\"".to_string()),
+        "{msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|m| m.contains("Renew complete")),
+        "{msgs:?}"
+    );
+}
