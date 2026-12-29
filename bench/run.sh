@@ -311,7 +311,7 @@ writes_of() {
 }
 passed() { cat "$WORK/res/$1.$2".*.status 2>/dev/null | grep -cx ok || true; }
 passed_of() {
-  if cat "$WORK/res/$1.$2".*.status 2>/dev/null | grep -qx 'n/a'; then echo n/a
+  if grep -qx 'n/a' "$WORK/res/$1.$2".*.status 2>/dev/null; then echo n/a
   else echo "$(passed "$1" "$2")/$REPEAT"; fi
 }
 # The sampled total, unless the step ended before a sample saw it (below its largest process).
@@ -322,7 +322,7 @@ total_of() {
 time_of() { # median seconds of the timed runs that passed; "(k/N passed)" when not all did
   local st ok k note=
   st=$(cat "$WORK/res/$1.$2".*.status 2>/dev/null || true)
-  if echo "$st" | grep -qx 'n/a'; then echo "n/a"; return; fi
+  case $'\n'"$st"$'\n' in *$'\n'n/a$'\n'*) echo "n/a"; return ;; esac
   ok=$( (cat "$WORK/res/$1.$2".*.time 2>/dev/null || true) | median)
   k=$(passed "$1" "$2")
   ls "$WORK/res/$1.$2".*.changes >/dev/null 2>&1 && note=" (changes!)"
