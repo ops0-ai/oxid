@@ -221,6 +221,7 @@ fn the_reference_gets_no_secret_and_the_directory_goes() {
     let bin = p.fake_tofu("OpenTofu v1.11.5");
     let log = p.dir.parent().unwrap().join("trace.log");
     let env = [
+        ("OXID_STATE_PASSPHRASE", CANARY),
         ("OXID_STATE_PASSPHRASE_CANARY", CANARY),
         ("OXID_DATABASE_URL_UNUSED", CANARY),
         ("OXID_SOMETHING_PASSWORD", CANARY),
