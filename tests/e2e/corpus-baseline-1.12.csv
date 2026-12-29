@@ -1,0 +1,262 @@
+case,bucket
+vpc-simple,planned with differences
+vpc-complete,planned with differences
+vpc-ipv6-dualstack,planned with differences
+vpc-network-acls,planned with differences
+eks-managed-ng,planned with differences
+eks-auto-mode,planned with differences
+eks-karpenter,failed in both
+rds-complete-postgres,planned with differences
+rds-complete-mysql,planned with differences
+aurora-postgresql,planned with differences
+aurora-serverless,failed in both
+lambda-simple,planned with differences
+lambda-function-url,planned with differences
+lambda-alias,failed in both
+alb-complete-alb,failed in both
+alb-complete-nlb,failed in both
+s3-complete,planned with differences
+s3-object,planned with differences
+s3-notification,planned with differences
+iam-role,planned with differences
+iam-user,planned with differences
+iam-policy,planned with differences
+iam-irsa,planned with differences
+iam-group,planned with differences
+sg-complete,planned with differences
+ec2-complete,planned with differences
+asg-complete,planned with differences
+ecs-complete,failed in both
+ecs-fargate,planned with differences
+cloudfront-complete,failed in both
+dynamodb-basic,planned with differences
+dynamodb-autoscaling,planned with differences
+sqs-complete,planned with differences
+sns-complete,planned with differences
+kms-complete,planned with differences
+acm-dns,failed in both
+route53-complete,failed in both
+apigwv2-http,failed in both
+eventbridge-complete,failed in both
+eventbridge-schedules,planned with differences
+sfn-complete,planned with differences
+atlantis-github,failed in both
+ecr-complete,planned with differences
+cloudwatch-cis,planned with differences
+cloudwatch-logmetric,planned with differences
+secrets-complete,planned with differences
+keypair-complete,planned with differences
+cp-label-complete,same plan
+cp-label-asg,failed in both
+cp-s3-complete,planned with differences
+cp-ecs-containerdef,planned with differences
+cp-ecs-containerdef-multi,planned with differences
+cp-ecs-alb-svc,planned with differences
+cp-ecs-cluster,failed in both
+gnet-basic-custom,planned with differences
+gnet-secondary,planned with differences
+gnet-routes,planned with differences
+gnet-fw-policy,failed in both
+gke-simple-regional,failed in both
+gke-autopilot-public,failed in both
+gke-node-pool,failed in both
+gcs-simple,failed in both
+gcs-multiple,failed in both
+pf-simple,planned with differences
+pf-project-services,failed in both
+sql-postgres-public,failed in both
+sql-mysql-public,planned with differences
+giam-project,same plan
+giam-storage,same plan
+giam-member,planned with differences
+avm-rg-default,planned with differences
+avm-sa-default,planned with differences
+avm-vnet-default,failed in both
+avm-kv-default,failed in both
+vpc-flow-log,planned with differences
+vpc-secondary-cidr,planned with differences
+vpc-separate-rt,planned with differences
+eks-self-managed-ng,planned with differences
+rds-complete-mssql,planned with differences
+rds-replica-postgres,planned with differences
+aurora-mysql,planned with differences
+s3-replication,planned with differences
+s3-directory-bucket,planned with differences
+s3-bucket-policies,planned with differences
+lambda-with-vpc,planned with differences
+lambda-async,planned with differences
+ecs-ec2-autoscaling,failed in both
+dynamodb-global,planned with differences
+iam-oidc-provider,failed in both
+iam-read-only,planned with differences
+iam-account,same plan
+cloudwatch-composite,planned with differences
+cloudwatch-metric-stream,planned with differences
+ec2-session-manager,planned with differences
+elasticache-redis-cluster,planned with differences
+elasticache-serverless,planned with differences
+elasticache-memcached,planned with differences
+msk-basic,planned with differences
+msk-serverless,planned with differences
+opensearch-complete,planned with differences
+opensearch-collection,planned with differences
+efs-complete,planned with differences
+memorydb-redis,planned with differences
+redshift-complete,failed in both
+ssm-parameter-complete,planned with differences
+tgw-complete,planned with differences
+vpngw-complete,planned with differences
+nfw-complete,planned with differences
+batch-fargate,planned with differences
+batch-ec2,planned with differences
+apprunner-complete,planned with differences
+appsync-complete,failed in both
+notify-slack-simple,planned with differences
+ga-complete,planned with differences
+fsx-lustre,planned with differences
+dms-serverless,planned with differences
+eks-pod-identity,planned with differences
+amp-complete,planned with differences
+amg-complete,planned with differences
+rds-proxy-pg-cluster,planned with differences
+emr-serverless,planned with differences
+emr-virtual,planned with differences
+cgw-complete,planned with differences
+datadog-simple,failed in both
+elb-complete,planned with differences
+ecr-repo-template,planned with differences
+acm-email,planned with differences
+apigwv2-websocket,planned with differences
+eventbridge-archive,planned with differences
+eventbridge-pipes,planned with differences
+eventbridge-default-bus,planned with differences
+gnet-auto-mode,planned with differences
+gnet-firewall-rule,failed in both
+gnet-vpc-peering,failed in both
+gnet-submodule-fw,planned with differences
+gnet-regional-fw-policy,failed in both
+gke-standard,failed in both
+gke-safer,failed in both
+gnat-basic,planned with differences
+grouter-simple,planned with differences
+grouter-nat,planned with differences
+gaddr-ip-only,same plan
+gaddr-global-ext,planned with differences
+gvm-instance-template,planned with differences
+gvm-compute-instance,failed in both
+gvm-mig,failed in both
+gpubsub-simple,failed in both
+gpubsub-subs-only,failed in both
+gbq-basic,planned with differences
+gbq-multiple-tables,planned with differences
+gmem-basic,planned with differences
+gmem-minimal,planned with differences
+gdns-private,failed in both
+gdns-public,failed in both
+gsa-simple,planned with differences
+gsa-multiple,failed in both
+gkms-simple,planned with differences
+glog-storage,planned with differences
+glog-pubsub,planned with differences
+glb-https-redirect,failed in both
+glb-cdn-policy,failed in both
+gvpcsc-simple,failed in both
+gorgpol-basic,failed in both
+gcr-simple,planned with differences
+gcr-v2,failed in both
+giam-folder,same plan
+giam-kms-keyring,same plan
+giam-custom-role,failed in both
+giam-pubsub-topic,same plan
+pf-fabric,failed in both
+pf-budget,planned with differences
+sql-mssql-public,planned with differences
+sql-postgres-ha,planned with differences
+aks-named-cluster,failed in both
+aks-startup,failed in both
+avm-vm-linux,failed in both
+avm-aks-default,planned with differences
+avm-kv-create-key,failed in both
+avm-uai-default,failed in both
+avm-nsg-default,planned with differences
+avm-pip-default,planned with differences
+avm-law-default,failed in both
+avm-rg-complete,failed in both
+avm-sa-datalake,failed in both
+avm-vnet-complete,failed in both
+az-naming-root,same plan
+cp-dynsubnets-complete,planned with differences
+cp-dynsubnets-nacls,planned with differences
+cp-vpc-complete,same plan
+cp-vpc-endpoints,same plan
+cp-eks-cluster,planned with differences
+cp-rds-complete,planned with differences
+cp-redis-complete,planned with differences
+cp-iam-role,planned with differences
+cp-sns-topic,planned with differences
+cp-tfstate-backend,planned with differences
+cp-ec2-instance,planned with differences
+cp-sg-complete,planned with differences
+bp-karpenter,failed in both
+bp-fargate,failed in both
+bp-ipv6,planned with differences
+check-conditions,same plan
+check-fail-warns,same plan
+check-pass,same plan
+check-scoped-data,same plan
+check-unknown,same plan
+count-and-splat,same plan
+data-terraform-remote-state,same plan
+dependencies,same plan
+ephemeral-as-null,planned with differences
+ephemeral-count,planned with differences
+ephemeral-module-input,same plan
+ephemeral-module-output,planned with differences
+ephemeral-random-password,planned with differences
+ephemeral-variable,same plan
+for-expressions,same plan
+import-for-each,planned with differences
+import-id-expression,planned with differences
+import-into-module,planned with differences
+import-random-id,planned with differences
+import-random-integer,planned with differences
+import-random-string,planned with differences
+import-random-uuid,planned with differences
+import-time-static,same plan
+import-with-replace,same plan
+local-files,same plan
+module-count,same plan
+module-for-each,same plan
+moved-across-modules,same plan
+moved-chain,same plan
+moved-count-to-for-each,same plan
+moved-in-child,same plan
+moved-into-module,same plan
+moved-module-instance,same plan
+moved-module-rename,same plan
+null-provisioner,same plan
+optional-attributes,same plan
+override-count,same plan
+override-in-module,same plan
+override-locals,same plan
+override-module-source,same plan
+override-output,same plan
+override-provider-version,same plan
+override-resource,same plan
+override-tf-json,same plan
+override-two-files,same plan
+override-variable,same plan
+provider-for-each,same plan
+provider-for-each-default,same plan
+provider-for-each-map,same plan
+provider-for-each-module,same plan
+provider-for-each-time,same plan
+random-resources,same plan
+removed-destroy,same plan
+removed-in-module,same plan
+removed-keep,same plan
+removed-module,same plan
+sensitive-values,same plan
+templatefile-render,same plan
+terraform-data-replace,planned with differences
+time-resources,same plan
