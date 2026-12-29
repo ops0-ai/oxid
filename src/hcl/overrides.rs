@@ -662,7 +662,10 @@ fn merge_encryption(base: &mut Block, o: Block) {
                     .collect();
                 replace(&mut b.body, items);
             }
-            ("state" | "plan", Some(b)) => merge_target(b, o),
+            ("state" | "plan", Some(b)) => {
+                warn_unencrypted(b, &o);
+                merge_target(b, o)
+            }
             ("remote_state_data_sources", Some(b)) => {
                 for inner in o.body.into_inner() {
                     let found = match &inner {
@@ -677,6 +680,23 @@ fn merge_encryption(base: &mut Block, o: Block) {
             }
             _ => base.body.0.push(o.into()),
         }
+    }
+}
+
+/// OpenTofu lets an override switch a target to an `unencrypted` method (how encryption is
+/// migrated away): kept, but said, unless either block enforces encryption (then refused later).
+fn warn_unencrypted(base: &Block, o: &Block) {
+    let attr = |b: &Block, k: &str| b.body.attributes().find(|a| a.key.as_str() == k).cloned();
+    let method = attr(o, "method").map(|a| a.expr.to_string());
+    let enforced = [base, o]
+        .iter()
+        .any(|b| attr(b, "enforced").is_some_and(|a| a.expr != Expression::Bool(false)));
+    if method.is_some_and(|m| m.contains("method.unencrypted.")) && !enforced {
+        tracing::warn!(
+            "an override file sets encryption `{}` to an unencrypted method: OpenTofu then \
+             writes it in plain text",
+            o.identifier()
+        );
     }
 }
 
