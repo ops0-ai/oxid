@@ -580,3 +580,53 @@ fn test_refresh_off_reads_data_sources_as_tofu() {
     });
     assert_eq!(ours, theirs);
 }
+
+/// A destroy plan with `-refresh=false` reads no data source (OpenTofu's SkipRefresh walk):
+/// with the remote state made unreadable (a directory) after the apply, a normal plan fails
+/// reading it (exit 1) and the destroy plan plans the destroy (exit 2).
+fn destroy_refresh_off(dir: &Path, run: &dyn Fn(&[&str]) -> (i32, String)) -> Vec<i32> {
+    std::fs::write(dir.join("main.tf"), REFRESH_OFF).unwrap();
+    std::fs::write(dir.join("producer.tfstate"), producer("one")).unwrap();
+    assert_eq!(run(&["init"]).0, 0);
+    let (code, t) = run(&["apply", "-auto-approve"]);
+    assert_eq!(code, 0, "{t}");
+    std::fs::remove_file(dir.join("producer.tfstate")).unwrap();
+    std::fs::create_dir(dir.join("producer.tfstate")).unwrap();
+    let (read, _) = run(&["plan", "-refresh=false", "-detailed-exitcode"]);
+    let destroy = ["plan", "-destroy", "-refresh=false", "-detailed-exitcode"];
+    let (destroyed, t) = run(&destroy);
+    assert!(t.contains("1 to destroy"), "{t}");
+    vec![read, destroyed]
+}
+
+#[test]
+fn test_destroy_refresh_off_reads_no_data_source() {
+    let output = |o: Output| {
+        let t = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.code().unwrap_or(-1), t)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = destroy_refresh_off(dir.path(), &|args| output(oxid(dir.path(), args)));
+    // What `tofu` 1.11.5 exits with on these steps (the run below, recorded on darwin_arm64).
+    assert_eq!(ours, [1, 2]);
+    let Some(tofu) = common::require("tofu", "compares a refresh-off destroy plan with tofu")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = destroy_refresh_off(dir.path(), &|args| {
+        let mut cmd = Command::new(&tofu);
+        cmd.current_dir(dir.path())
+            .args(args)
+            .args(["-input=false", "-no-color"])
+            .env("TF_IN_AUTOMATION", "1")
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null());
+        output(cmd.output().unwrap())
+    });
+    assert_eq!(ours, theirs);
+}
