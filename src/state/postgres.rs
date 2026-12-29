@@ -1031,6 +1031,7 @@ impl PostgresBackend {
     /// PostgreSQL rejects NUL in TEXT and JSONB, so NULs in the provenance columns are dropped
     /// here too (the sanitizer should have removed them already); `holder` is stored as given,
     /// as before, because locks are matched by it.
+    // The run row's fields.
     #[allow(clippy::too_many_arguments)]
     async fn insert_run(
         &self,

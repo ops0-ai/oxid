@@ -3578,6 +3578,7 @@ fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
 /// The one INSERT of a run row, and the only write of its provenance columns (design 0006,
 /// 3.2). A run that is not `running` is recorded already completed; `refusal` is its error code
 /// and message. The JSON columns hold compact JSON text; `db_user` stays NULL.
+// The run row's fields.
 #[allow(clippy::too_many_arguments)]
 fn insert_run(
     conn: &Connection,

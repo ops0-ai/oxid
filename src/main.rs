@@ -2080,7 +2080,7 @@ async fn open_backend_read(working_dir: &str) -> Result<Box<dyn StateBackend>> {
 async fn open_backend_as(
     working_dir: &str,
     announce: bool,
-    read: bool,
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] read: bool,
 ) -> Result<Box<dyn StateBackend>> {
     let config = resolve_backend_config();
     match config {
@@ -4132,6 +4132,47 @@ async fn refuse_backend_changed(
          \"{}\"",
         ws.name
     )))
+}
+
+/// [`refuse_backend_changed`], also returning the version of the state it read (design 0010,
+/// 9.1 step 6). Filled in by track E once the readers return versions: until then none.
+async fn refuse_backend_changed_version(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    ours: Option<&str>,
+    force: bool,
+    backend_config: &[String],
+) -> Result<(Option<u64>, Option<state::source::SourceVersion>)> {
+    let serial = refuse_backend_changed(cli, backend, ws, ours, force, backend_config).await?;
+    Ok((serial, None))
+}
+
+/// What `state export` writes, and where (design 0010, 9.2 step 5).
+struct ExportOptions {
+    out_file: Option<String>,
+    unencrypted: bool,
+    force: bool,
+    backend_config: Vec<String>,
+}
+
+/// An export written: its path (none: standard output), serial and lineage.
+struct Exported {
+    path: Option<String>,
+    serial: i64,
+    lineage: String,
+}
+
+/// The body of `oxid state export` under workspace locks already held (`locks`), for `oxid
+/// migration handback`. Extracted by track E; until then only `state export` exports.
+async fn export_locked(
+    _cli: &Cli,
+    _backend: &dyn StateBackend,
+    _ws: &state::models::Workspace,
+    _locks: &[state::models::Lock],
+    _options: &ExportOptions,
+) -> Result<Exported> {
+    Err(cmd::not_built("oxid migration handback"))
 }
 
 /// Whether `configured` (with this run's `-backend-config`) names what `stored` was read with:
@@ -6273,11 +6314,11 @@ async fn cmd_apply(
         let record_move = root_move_unrecorded()
             && ownership(&stored_source(&*backend, &ws).await?.0) == Ownership::Owned;
         if (take_over(cli) || record_move) && !plan_opts.refresh_only {
-            let take_over = async {
+            let taken = async {
                 let run = begin_run(&*backend, &ws.id, "apply", 0, &run_provenance(None)).await?;
                 finish_run(&*backend, &run, "succeeded", 0, 0, None, None).await
             };
-            if let Err(e) = with_workspace_lock(cli, &*backend, &ws.id, take_over).await {
+            if let Err(e) = with_workspace_lock(cli, &*backend, &ws.id, taken).await {
                 return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
             }
         }
