@@ -1,6 +1,7 @@
 //! Design 0010 (11, M6.1), owned by track X: the capability matrix: every named test exists, and `docs/capability-matrix.md` matches the CSV.
 //!
-//! `tests/capabilities.csv`: `feature,area,status,reference,tests` (`tests` separated by `;`).
+//! `tests/capabilities.csv`: `feature,area,status,reference,tests` (`tests` separated by `;`,
+//! each `<file under tests/, no .rs>::<fn name>`, so a name is checked in its own file).
 //! `OXID_BLESS=1` writes `docs/capability-matrix.md` from it.
 
 use std::collections::BTreeSet;
@@ -41,22 +42,29 @@ fn rows() -> Vec<Row> {
         .collect()
 }
 
-/// Every `fn <name>` under `tests/`.
+/// Every `<file>::<name>` of a `fn <name>` in `tests/<file>.rs` (`<file>` may hold `/`: a
+/// module directory's file).
 fn test_fns() -> BTreeSet<String> {
-    fn walk(dir: &Path, re: &regex::Regex, out: &mut BTreeSet<String>) {
+    fn walk(root: &Path, dir: &Path, re: &regex::Regex, out: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
-                walk(&path, re, out);
+                walk(root, &path, re, out);
             } else if path.extension().is_some_and(|e| e == "rs") {
+                let file = path.strip_prefix(root).unwrap().with_extension("");
+                let file = file.to_string_lossy().replace('\\', "/");
                 let text = std::fs::read_to_string(&path).unwrap();
-                out.extend(re.captures_iter(&text).map(|c| c[1].to_string()));
+                out.extend(
+                    re.captures_iter(&text)
+                        .map(|c| format!("{file}::{}", &c[1])),
+                );
             }
         }
     }
     let re = regex::Regex::new(r"\bfn ([a-z0-9_]+)\s*[<(]").unwrap();
     let mut out = BTreeSet::new();
-    walk(&Path::new(ROOT).join("tests"), &re, &mut out);
+    let root = Path::new(ROOT).join("tests");
+    walk(&root, &root, &re, &mut out);
     out
 }
 
@@ -107,7 +115,7 @@ fn every_row_is_valid_and_names_existing_tests() {
         for t in &r.tests {
             assert!(
                 fns.contains(t),
-                "{}: no test `fn {t}` under tests/",
+                "{}: no `fn` for {t} (`<file under tests/>::<name>`)",
                 r.feature
             );
         }
