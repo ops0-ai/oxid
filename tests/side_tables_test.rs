@@ -231,7 +231,11 @@ async fn record_restricts_workspace_delete_and_the_rest_cascade() {
         let del = format!("DELETE FROM workspaces WHERE id = '{ws}'");
         let err = db.exec(&del, &del).await.unwrap_err();
         assert!(
-            err.to_lowercase().contains("foreign key"),
+            match db.raw {
+                // The trigger says why before the foreign key refuses.
+                Raw::Sqlite(_) => err.contains("workspace has an oxid migration record"),
+                Raw::Pg(_) => err.contains("migration_records_workspace_fk"),
+            },
             "{}: {err}",
             db.name()
         );
@@ -373,6 +377,26 @@ async fn older_client_sightings() {
     let Some(url) = common::pg_url() else { return };
     let db = Db::pg(&url, "sightings").await;
     let ws = db.b.create_workspace("prod").await.unwrap();
+    // A database whose functions predate version 4 has no sightings read: nothing seen.
+    assert!(db
+        .b
+        .older_client_seen(&ws, 604800)
+        .await
+        .unwrap()
+        .is_empty());
+    // The read's contract (track S2 owns the real one, a definer: the table is private).
+    db.exec(
+        "",
+        "CREATE OR REPLACE FUNCTION oxid_older_client_seen(ws text, since_secs double precision)
+         RETURNS TABLE (db_user text, client text, last_seen timestamptz)
+         LANGUAGE sql AS $$
+            SELECT s.db_user, s.client, s.last_seen FROM client_sightings s
+            WHERE s.workspace_id = ws
+              AND s.last_seen >= clock_timestamp() - make_interval(secs => since_secs)
+         $$",
+    )
+    .await
+    .unwrap();
     for (user, client, age) in [
         ("ci", "", "1 hour"),
         ("dev", "0.11.3", "2 days"),
@@ -395,7 +419,9 @@ async fn older_client_sightings() {
         .collect();
     assert_eq!(got, [("ci", None), ("dev", Some("0.11.3"))]);
     // A database no 0.11.4 writer opened has no table: nothing seen.
-    db.exec("", "DROP TABLE client_sightings").await.unwrap();
+    db.exec("", "DROP TABLE client_sightings CASCADE")
+        .await
+        .unwrap();
     assert!(db
         .b
         .older_client_seen(&ws, 604800)

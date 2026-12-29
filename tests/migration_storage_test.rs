@@ -43,12 +43,17 @@ async fn sqlite() -> (tempfile::TempDir, std::path::PathBuf, SqliteBackend) {
     (dir, path, b)
 }
 
-fn record(id: &str, ws: &str, state: &str, active: bool) -> MigrationRecordRow {
+/// Whether a record in `state` is active (until `aborted`, `source_owned` or `retired`).
+fn active(state: &str) -> bool {
+    !["aborted", "source_owned", "retired"].contains(&state)
+}
+
+fn record(id: &str, ws: &str, state: &str) -> MigrationRecordRow {
     MigrationRecordRow {
         id: id.to_string(),
         workspace_id: ws.to_string(),
         state: state.to_string(),
-        active,
+        active: active(state),
         source_json: r#"{"snapshotted":{"serial":1}}"#.to_string(),
         attestation_json: None,
         verify_json: None,
@@ -59,6 +64,21 @@ fn record(id: &str, ws: &str, state: &str, active: bool) -> MigrationRecordRow {
         state_changed_at: String::new(),
         version: 0,
     }
+}
+
+/// A record at version 1 in any state, written by hand (a put starts at `assessed`, and no edge
+/// is allowed until track M's table lands), its state changed now.
+fn seed(path: &std::path::Path, id: &str, ws: &str, state: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO migration_records (id, workspace_id, state, active, source_json,
+                last_event_at, created_at, updated_at, state_changed_at)
+             VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?5, ?5, ?5)",
+            rusqlite::params![id, ws, state, active(state), now],
+        )
+        .unwrap();
 }
 
 fn code(e: &anyhow::Error) -> Option<&'static str> {
@@ -77,7 +97,7 @@ async fn sqlite_record_compare_and_set() {
     let ws = b.create_workspace("prod").await.unwrap();
     assert_eq!(b.migration_record(&ws).await.unwrap(), None);
 
-    let mut r = record("m1", &ws, "assessed", true);
+    let mut r = record("m1", &ws, "assessed");
     assert_eq!(b.put_migration_record(&r, None).await.unwrap(), 1);
     let stored = b.migration_record(&ws).await.unwrap().unwrap();
     assert_eq!((stored.version, stored.state.as_str()), (1, "assessed"));
@@ -105,7 +125,7 @@ async fn sqlite_record_compare_and_set() {
     assert_eq!(details(&err)["found"], 3);
     // A second record while one is active, or one id twice: the caller reads the stored one.
     let err = b
-        .put_migration_record(&record("m2", &ws, "assessed", true), None)
+        .put_migration_record(&record("m2", &ws, "assessed"), None)
         .await
         .unwrap_err();
     assert_eq!(code(&err), Some("record_changed"));
@@ -113,15 +133,35 @@ async fn sqlite_record_compare_and_set() {
     assert_eq!(code(&err), Some("record_changed"));
     // No such record to update.
     let err = b
-        .put_migration_record(&record("m9", &ws, "assessed", true), Some(1))
+        .put_migration_record(&record("m9", &ws, "assessed"), Some(1))
         .await
         .unwrap_err();
     assert_eq!(code(&err), Some("record_changed"));
     let err = b
-        .put_migration_record(&record("m3", &ws, "not_a_state", false), None)
+        .put_migration_record(&record("m3", &ws, "not_a_state"), None)
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("not_a_state"), "{err:#}");
+    // A record starts `assessed`, the only edge out of none.
+    let other = b.create_workspace("other").await.unwrap();
+    let err = b
+        .put_migration_record(&record("m4", &other, "oxid_owned"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), Some("migration_precondition"));
+    assert_eq!(
+        details(&err),
+        serde_json::json!({"precondition": "transition", "from": "none", "to": "oxid_owned"})
+    );
+    // `active` is the state's, never the caller's.
+    let mut wrong = record("m5", &other, "assessed");
+    wrong.active = false;
+    let err = b.put_migration_record(&wrong, None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("inactive"), "{err:#}");
+    r.active = false;
+    assert!(b.put_migration_record(&r, Some(3)).await.is_err());
+    r.active = true;
+    assert_eq!(b.migration_record(&other).await.unwrap(), None);
 
     // Records are not runs: deleting runs leaves them.
     b.start_run(&ws, "plan", 0, &RunProvenance::default())
@@ -131,11 +171,14 @@ async fn sqlite_record_compare_and_set() {
     c.execute("DELETE FROM runs", []).unwrap();
     assert_eq!(b.migration_record(&ws).await.unwrap().unwrap().version, 3);
 
-    // Ended: no active record, and a new migration may start.
-    r.active = false;
-    assert_eq!(b.put_migration_record(&r, Some(3)).await.unwrap(), 4);
+    // Ended (by hand: no edge to `aborted` is allowed yet): a new migration may start.
+    c.execute(
+        "UPDATE migration_records SET state = 'aborted', active = 0 WHERE id = 'm1'",
+        [],
+    )
+    .unwrap();
     assert_eq!(b.migration_record(&ws).await.unwrap(), None);
-    b.put_migration_record(&record("m2", &ws, "assessed", true), None)
+    b.put_migration_record(&record("m2", &ws, "assessed"), None)
         .await
         .unwrap();
     assert_eq!(b.migration_record(&ws).await.unwrap().unwrap().id, "m2");
@@ -144,7 +187,6 @@ async fn sqlite_record_compare_and_set() {
 #[tokio::test]
 async fn sqlite_state_changes_follow_allowed() {
     let (_dir, path, b) = sqlite().await;
-    let ws = b.create_workspace("prod").await.unwrap();
     let c = rusqlite::Connection::open(&path).unwrap();
     let changed_at = |id: &str| -> String {
         c.query_row(
@@ -158,13 +200,14 @@ async fn sqlite_state_changes_follow_allowed() {
     for from in STATES {
         for to in STATES {
             n += 1;
-            let id = format!("m{n}");
-            // Inactive, so every pair can have its own record in one workspace.
-            let mut r = record(&id, &ws, &name(from), false);
-            b.put_migration_record(&r, None).await.unwrap();
+            let (id, ws) = (format!("m{n}"), format!("w{n}"));
+            // A workspace per pair: each may hold one active record.
+            let ws = b.create_workspace(&ws).await.unwrap();
+            seed(&path, &id, &ws, &name(from));
             let before = changed_at(&id);
-            r.state = name(to);
-            let put = b.put_migration_record(&r, Some(1)).await;
+            let put = b
+                .put_migration_record(&record(&id, &ws, &name(to)), Some(1))
+                .await;
             if from == to || allowed(from, to) {
                 assert_eq!(put.unwrap(), 2, "{from:?} -> {to:?}");
                 // Only a real change moves the guard's cut-off.
@@ -224,12 +267,10 @@ async fn run_with_lock(
 #[tokio::test]
 async fn guard_refuses_runs_that_locked_after_the_move() {
     for state in ["hand_back_pending", "source_written"] {
-        let (_dir, _path, b) = sqlite().await;
+        let (_dir, path, b) = sqlite().await;
         let ws = b.create_workspace("prod").await.unwrap();
         let early = run_with_lock(&b, &ws, "early", "apply", "x.a").await;
-        b.put_migration_record(&record("m1", &ws, state, true), None)
-            .await
-            .unwrap();
+        seed(&path, "m1", &ws, state);
         // Its locks predate the move: the run finishes its commits.
         b.add_pending_op(&op(&ws, Some(&early), "x.a"), "early")
             .await
@@ -247,6 +288,7 @@ async fn guard_refuses_runs_that_locked_after_the_move() {
         );
         assert_eq!(details(&err)["state"], state);
         assert!(err.to_string().contains("m1"), "{err}");
+        assert!(err.to_string().contains("prod"), "{err}");
         // Nothing written.
         assert_eq!(b.all_pending_ops(&ws).await.unwrap().len(), 1);
 
@@ -269,18 +311,45 @@ async fn guard_refuses_runs_that_locked_after_the_move() {
     }
 }
 
+/// Journal clears are always allowed (design 0010, 4.5). Passes once track S3 drops the
+/// guard from `clear_pending_ops` and `remove_pending_op` in `sqlite.rs`.
+#[tokio::test]
+async fn guard_lets_journal_clears_through() {
+    let (_dir, path, b) = sqlite().await;
+    let ws = b.create_workspace("prod").await.unwrap();
+    seed(&path, "m1", &ws, "hand_back_pending");
+    // A run that locked after the move, with journal rows (written by hand: its own
+    // `journal_add` is refused).
+    let run = run_with_lock(&b, &ws, "late", "apply", "x.a").await;
+    b.acquire_locks(&ws, &["x.b".to_string()], "late", 300)
+        .await
+        .unwrap();
+    let c = rusqlite::Connection::open(&path).unwrap();
+    for (id, address) in [("j1", "x.a"), ("j2", "x.b")] {
+        c.execute(
+            "INSERT INTO pending_ops (id, workspace_id, run_id, address, action, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'create', ?5)",
+            rusqlite::params![id, ws, run, address, chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    }
+    b.clear_pending_ops(&ws, "x.a", false, "late")
+        .await
+        .unwrap();
+    b.remove_pending_op("j2", "late").await.unwrap();
+    assert!(b.all_pending_ops(&ws).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn guard_without_a_run_id_takes_the_holders_single_running_run() {
-    let (_dir, _path, b) = sqlite().await;
+    let (_dir, path, b) = sqlite().await;
     let ws = b.create_workspace("prod").await.unwrap();
     // A workspace lock taken before the move, with no run: a pin change has none, so it is
     // refused (as `oxid_set_pin` is on PostgreSQL).
     b.acquire_locks(&ws, &["__workspace__".to_string()], "pinner", 300)
         .await
         .unwrap();
-    b.put_migration_record(&record("m1", &ws, "source_written", true), None)
-        .await
-        .unwrap();
+    seed(&path, "m1", &ws, "source_written");
     let pin = Pin {
         commit: "abc".to_string(),
         tree: None,
@@ -315,33 +384,30 @@ async fn guard_without_a_run_id_takes_the_holders_single_running_run() {
 
 #[tokio::test]
 async fn guard_ignores_other_states_and_workspaces() {
-    let (_dir, _path, b) = sqlite().await;
+    let (_dir, path, b) = sqlite().await;
     let ws = b.create_workspace("prod").await.unwrap();
     let other = b.create_workspace("other").await.unwrap();
-    let mut n = 0;
-    for state in ["assessed", "source_frozen", "oxid_owned", "aborted"] {
-        n += 1;
-        let active = state != "aborted";
-        let mut r = record(&format!("m{n}"), &ws, state, active);
-        b.put_migration_record(&r, None).await.unwrap();
+    let c = rusqlite::Connection::open(&path).unwrap();
+    for (n, state) in ["assessed", "source_frozen", "oxid_owned", "aborted"]
+        .iter()
+        .enumerate()
+    {
+        let id = format!("m{n}");
+        seed(&path, &id, &ws, state);
         let holder = format!("h{n}");
         let address = format!("x.n{n}");
         let run = run_with_lock(&b, &ws, &holder, "apply", &address).await;
         b.add_pending_op(&op(&ws, Some(&run), &address), &holder)
             .await
             .unwrap();
-        if active {
-            r.active = false;
-            b.put_migration_record(&r, Some(1)).await.unwrap();
-        }
+        c.execute(
+            "UPDATE migration_records SET state = 'aborted', active = 0 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
     }
-    // An inactive record in a guarded state, and another workspace's active one, refuse nothing.
-    b.put_migration_record(&record("old", &ws, "source_written", false), None)
-        .await
-        .unwrap();
-    b.put_migration_record(&record("theirs", &other, "hand_back_pending", true), None)
-        .await
-        .unwrap();
+    // An ended record that was guarded, and another workspace's guarded one, refuse nothing.
+    seed(&path, "theirs", &other, "hand_back_pending");
     let run = run_with_lock(&b, &ws, "late", "apply", "x.late").await;
     b.add_pending_op(&op(&ws, Some(&run), "x.late"), "late")
         .await
@@ -419,7 +485,7 @@ async fn pg_without_record_functions_reads_no_record() {
     // A database no 0.11.4 writer opened: every hook passes as in 0.11.3.
     assert_eq!(b.migration_record(&ws).await.unwrap(), None);
     let err = b
-        .put_migration_record(&record("m1", &ws, "assessed", true), None)
+        .put_migration_record(&record("m1", &ws, "assessed"), None)
         .await
         .unwrap_err();
     assert_eq!(code(&err), Some("migration_required"), "{err:#}");
@@ -476,4 +542,51 @@ async fn pg_record_decodes_from_the_functions_json() {
     assert_eq!(r.verify_json, None);
     assert_eq!(r.last_event_run_id.as_deref(), Some("run-9"));
     assert_eq!(r.state_changed_at, "2026-12-27T10:02:00+00:00");
+}
+
+#[tokio::test]
+async fn pg_record_read_errors_are_not_no_record() {
+    let Some(url) = common::pg_url() else { return };
+    let (_schema, b, pool) = pg(&url, "errs").await;
+    let ws = b.create_workspace("prod").await.unwrap();
+    let define = |body: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION oxid_migration_record(ws text) RETURNS jsonb
+             LANGUAGE plpgsql AS $$ BEGIN {body} END $$"
+        )
+    };
+    // The function exists, and something its body calls does not: an error, not "no record".
+    sqlx::query(&define("RETURN oxid__no_such_helper(ws);"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = b.migration_record(&ws).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("oxid__no_such_helper"),
+        "{err:#}"
+    );
+    // Permission denied names the grant.
+    sqlx::query(&define(
+        "RAISE EXCEPTION 'permission denied for table migration_records' USING ERRCODE = '42501';",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = format!("{:#}", b.migration_record(&ws).await.unwrap_err());
+    assert!(
+        err.contains("EXECUTE on") && err.contains("oxid_migration_record(text)"),
+        "{err}"
+    );
+    // The table itself gone (the function left behind): nothing stored.
+    sqlx::query(&define(
+        "RETURN (SELECT to_jsonb(r) FROM migration_records r WHERE workspace_id = ws);",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE migration_records")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(b.migration_record(&ws).await.unwrap(), None);
 }
