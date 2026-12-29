@@ -248,7 +248,7 @@ async fn existing_tables(conn: &mut sqlx::PgConnection, schema: &str) -> Result<
     .bind(schema)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(oxid_tables()
+    let mut tables: Vec<String> = oxid_tables()
         .into_iter()
         .chain(
             postgres_schema::PRIVATE_TABLES
@@ -258,8 +258,17 @@ async fn existing_tables(conn: &mut sqlx::PgConnection, schema: &str) -> Result<
         // Not a query table (the query role never reads wrapped keys), but oxid's: writers read
         // it, to open their workspace's values with their key.
         .chain(["encryption_keys".to_string()])
+        // The side tables (design 0010, 5.1): oxid's, so the owner role owns them too.
+        .chain(
+            super::side_tables::SIDE_TABLES
+                .iter()
+                .map(|t| t.to_string()),
+        )
         .filter(|t| existing.contains(t))
-        .collect())
+        .collect();
+    tables.sort();
+    tables.dedup();
+    Ok(tables)
 }
 
 /// A privilege `setup-roles` revoked.
