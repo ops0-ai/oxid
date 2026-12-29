@@ -3,9 +3,9 @@
 #
 # Usage: bench/run.sh <size> [engine...]      engines: oxid terraform tofu
 # Env:   OXID_BIN       oxid binary (default: <repo>/target/release/oxid)
-#        BENCH_WORK     scratch dir (default: mktemp -d)
+#        BENCH_WORK     scratch dir (default: a new one under $TMPDIR)
 #        BENCH_REPEAT   runs of the whole step sequence per engine, each in a fresh
-#                       directory (default 3); times are the median of the runs that passed
+#                       directory (default 3, at least 2): run 1 measures, runs 2.. are timed
 #        TF_PLUGIN_CACHE_DIR  shared tf/tofu plugin cache
 #        BENCH_GEN_FLAGS extra bench/gen.py flags (e.g. --no-indexed-refs)
 #        BENCH_SRC      use this config dir instead of bench/gen.py; <size> is passed as
@@ -14,40 +14,46 @@
 #        BENCH_SKIP_DESTROY=1  leave out the destroy step (e.g. where policy forbids running it)
 #        BENCH_TARGET   also time a no-op `plan -target=<address>` (e.g. with --dense:
 #                       null_resource.b[0])
-#        OXID_DATABASE_URL  oxid steps use this PostgreSQL database (the import step stays on
-#                       SQLite); its writes are read from pg_stat_database with psql
+#        OXID_DATABASE_URL  oxid's state in this PostgreSQL database, a schema per run
+#                       (bench_<engine>_<run>, dropped after it; needs psql)
 #
 # Each engine gets its own fresh copy of the config. Providers are downloaded
 # once in an untimed warm-up dir per engine (tf/tofu via TF_PLUGIN_CACHE_DIR +
 # copied lock file, oxid via a copied .oxid/providers + lock file), so the timed init and
 # all plan/apply timings exclude provider download time.
 #
-# Per step it records wall time, peak memory (`/usr/bin/time -l` on macOS, `-v` on Linux:
-# the largest single process, engine or provider, not a sum), database writes (oxid only:
-# SQLite WAL bytes written, PostgreSQL commits and rows changed), lock wait (oxid only: the
-# `wait_ms` of its `lock.acquired` debug events, summed) and failures over BENCH_REPEAT runs.
-# The `import` step (oxid only) exports the applied state and times `oxid import tfstate`
-# of it in a fresh directory. Results go to bench/results/<date>-<size>[-tag].md.
+# Run 1 of each engine measures and is not timed: peak memory (the sampled total RSS of the
+# step's process tree, engine and providers, and the largest single process from
+# `/usr/bin/time`), database writes (oxid: SQLite WAL bytes and whether `data_version`
+# changed; PostgreSQL commits and rows changed), lock wait (oxid: the `wait_ms` of its
+# `lock.acquired` debug events, summed). Runs 2.. run every engine plain, as a user would,
+# and are timed. The `import` step (oxid only) exports the applied state and runs
+# `oxid import tfstate` of it in a fresh directory. Results go to
+# bench/results/<date>-<size>[-tag].md; run directories are deleted, logs kept.
 # Commands are words joined into strings and split again on purpose (set -f stops globbing).
 # shellcheck disable=SC2086,SC2091
-set -u
+set -euo pipefail
 set -f # commands are built as words: a -target like x[0] must not glob
 
 [ $# -ge 1 ] || { echo "usage: $0 <size> [oxid] [terraform] [tofu]" >&2; exit 2; }
 SIZE=$1; shift
 ENGINES=${*:-oxid terraform tofu}
 REPEAT=${BENCH_REPEAT:-3}
-case $REPEAT in '' | *[!0-9]* | 0) echo "BENCH_REPEAT must be a positive number" >&2; exit 2 ;; esac
+case $REPEAT in '' | *[!0-9]* | 0 | 1) echo "BENCH_REPEAT must be 2 or more (run 1 measures, the rest are timed)" >&2; exit 2 ;; esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
-WORK=${BENCH_WORK:-$(mktemp -d -t oxid-bench)}
+WORK=${BENCH_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/oxid-bench.XXXXXX")}
 export TF_PLUGIN_CACHE_DIR=${TF_PLUGIN_CACHE_DIR:-$HOME/.cache/oxid-bench/plugin-cache}
 export TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1 NO_COLOR=1
 # Agent mode stays off here, even when an agent runs this script (design 0008, 12.2).
 export OXID_AGENT_DETECT=0
 unset OXID_AGENT_ID
 mkdir -p "$TF_PLUGIN_CACHE_DIR" "$WORK/res" "$REPO/bench/results"
+PG=${OXID_DATABASE_URL:-}
+if [ -n "$PG" ] && ! command -v psql >/dev/null; then
+  echo "OXID_DATABASE_URL needs psql (a schema per run is made and dropped)" >&2; exit 2
+fi
 
 STEPS="init apply plan plan_norefresh import destroy"
 [ "${BENCH_SKIP_DESTROY:-}" = 1 ] && STEPS="init apply plan plan_norefresh import"
@@ -59,12 +65,14 @@ step_label() {
     plan) echo "no-op plan (refresh on)" ;;
     plan_norefresh) echo "no-op plan (refresh off)" ;;
     plan_target) echo "no-op plan -target=$BENCH_TARGET" ;;
-    import) echo "import tfstate (SQLite)" ;;
+    import) echo "import tfstate" ;;
     destroy) echo "destroy" ;;
   esac
 }
 
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+sha256() { if command -v shasum >/dev/null; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -c1-64; }
+rel() { echo "${1#"$REPO"/}"; } # a path as the repository names it
 
 bin_for() { if [ "$1" = oxid ]; then echo "$OXID_BIN"; else echo "$1"; fi; }
 
@@ -88,6 +96,7 @@ cmd_for() {
       plan) echo "$b plan -input=false" ;;
       plan_norefresh) echo "$b plan -input=false -refresh=false" ;;
       plan_target) echo "$b plan -input=false -target=$BENCH_TARGET" ;;
+      import) ;;
       destroy) echo "$b destroy -auto-approve -input=false" ;;
     esac
   fi
@@ -100,113 +109,145 @@ version_of() {
   esac
 }
 
-# Peak memory: BSD time prints bytes, GNU time kilobytes.
+# Largest single process: BSD time prints bytes, GNU time kilobytes.
 case $(uname -s) in
   Darwin) TIME_FLAG=-l ;;
   *) TIME_FLAG=-v ;;
 esac
 TIMER=
 /usr/bin/time $TIME_FLAG true >/dev/null 2>&1 && TIMER="/usr/bin/time $TIME_FLAG"
-peak_mb() {
+single_mb() {
   awk '/maximum resident set size/ { v = $1 / 1048576 }
        /Maximum resident set size/ { v = $NF / 1024 }
-       END { if (v == "") print "n/a"; else printf "%.0f\n", v }' "$1"
+       END { if (v == "") print "-"; else printf "%.0f\n", v }' "$1"
+}
+# The largest total RSS (KB) of process $1 and its descendants, sampled every 50 ms until it
+# exits.
+sample_rss() {
+  local max=0 cur
+  while kill -0 "$1" 2>/dev/null; do
+    cur=$(ps -A -o pid=,ppid=,rss= | awk -v root="$1" '
+      { parent[$1] = $2; rss[$1] = $3 }
+      END { for (p in parent) { q = p; n = 0
+              while (q != root && (q in parent) && n++ < 64) q = parent[q]
+              if (q == root) total += rss[p] }
+            print total + 0 }') || cur=0
+    [ "$cur" -gt "$max" ] && max=$cur
+    sleep 0.05
+  done
+  echo $((max / 1024)) > "$2"
 }
 
+pg() { psql "$PG" -Atqc "$1" 2>/dev/null; }
 pg_writes() { # "<commits> <rows changed>" of the oxid database
-  psql "$OXID_DATABASE_URL" -Atqc "SELECT xact_commit, tup_inserted + tup_updated + tup_deleted
-    FROM pg_stat_database WHERE datname = current_database()" 2>/dev/null | tr '|' ' '
+  pg "SELECT xact_commit, tup_inserted + tup_updated + tup_deleted
+    FROM pg_stat_database WHERE datname = current_database()" | tr '|' ' '
 }
+drop_schema() { pg "DROP SCHEMA IF EXISTS $1 CASCADE; DROP SCHEMA IF EXISTS ${1}_redacted CASCADE" >/dev/null || true; }
 
 # SQLite: a reader holds a snapshot open during the step, so oxid's checkpoints cannot reuse
 # the WAL and its last connection does not delete it; the WAL's size is then what the step
-# wrote (WAL header plus frames).
+# wrote (WAL header plus frames). After the step it notes whether `data_version` changed.
 WAL_HOLD='import sqlite3, sys
 c = sqlite3.connect(sys.argv[1], isolation_level=None)
 c.execute("BEGIN"); c.execute("SELECT count(*) FROM sqlite_master").fetchall()
+before = c.execute("PRAGMA data_version").fetchone()[0]
 open(sys.argv[2], "w").close()
 sys.stdin.read()
-c.execute("ROLLBACK"); c.close()'
+c.execute("ROLLBACK")
+after = c.execute("PRAGMA data_version").fetchone()[0]
+open(sys.argv[3], "w").write("changed" if after != before else "unchanged")
+c.close()'
 HOLD_PID=
-hold_wal() { # $1 database, $2 tag
+hold_wal() { # $1 database, $2 tag; HOLD_PID stays empty when the hold failed
   local fifo="$WORK/hold.$2" ready="$WORK/hold.$2.ready"
   rm -f "$fifo" "$ready"; mkfifo "$fifo"
-  python3 -c "$WAL_HOLD" "$1" "$ready" < "$fifo" &
+  python3 -c "$WAL_HOLD" "$1" "$ready" "$WORK/hold.$2.dv" < "$fifo" &
   HOLD_PID=$!
   exec 3>"$fifo"
   while [ ! -e "$ready" ] && kill -0 "$HOLD_PID" 2>/dev/null; do sleep 0.05; done
+  if [ ! -e "$ready" ]; then
+    echo "warning: no WAL hold on $1: its writes are n/a" >&2
+    exec 3>&-; wait "$HOLD_PID" 2>/dev/null || true; HOLD_PID=
+  fi
 }
 release_wal() {
   exec 3>&-
-  wait "$HOLD_PID" 2>/dev/null
+  wait "$HOLD_PID" 2>/dev/null || true
   HOLD_PID=
 }
 
-# Runs step $3 of engine $1, run $2, in directory $4; leaves its results under $WORK/res.
+# Runs step $3 of engine $1, run $2, in directory $4: run 1 measures, the others are timed.
+# Writes $WORK/res/<engine>.<step>.<run>.{status,time,...}; fails when the step fails.
 run_step() {
-  local e=$1 r=$2 s=$3 dir=$4 cmd log res db before after t0 t1 rc secs note
+  local e=$1 r=$2 s=$3 dir=$4 cmd log res db before after t0 t1 rc=0 secs note pid spid
   cmd=$(cmd_for "$e" "$s")
   res="$WORK/res/$e.$s.$r"
-  if [ -z "$cmd" ]; then echo "n/a" > "$res.time"; return 0; fi
+  if [ -z "$cmd" ]; then echo "n/a" > "$res.status"; return 0; fi
   log="$WORK/$e.$s.$r.log"
   echo "[$e run $r/$REPEAT] $s ..." >&2
-  db="$dir/.oxid/oxid.db" before=
-  if [ "$e" = oxid ]; then
-    # The import step runs with OXID_DATABASE_URL unset.
-    if [ -n "${OXID_DATABASE_URL:-}" ]; then
-      command -v psql >/dev/null && before=$(pg_writes)
-    elif [ -f "$db" ]; then
-      hold_wal "$db" "$e.$s.$r"
+  if [ "$r" = 1 ]; then
+    db="$dir/.oxid/oxid.db" before=
+    if [ "$e" = oxid ]; then
+      if [ -n "$PG" ]; then before=$(pg_writes || true)
+      elif [ -f "$db" ]; then hold_wal "$db" "$e.$s.$r"; [ -n "$HOLD_PID" ] || echo n/a > "$res.writes"
+      fi
     fi
-  fi
-  t0=$(now)
-  if [ "$e" = oxid ]; then
     # TF_LOG_PATH keeps stderr as it is; the file holds the lock.acquired events.
-    (cd "$dir" && TF_LOG=DEBUG TF_LOG_PATH="$WORK/$e.$s.$r.debug.log" $TIMER $cmd) > "$log" 2>&1 3>&-
+    (cd "$dir" && if [ "$e" = oxid ]; then export TF_LOG=DEBUG TF_LOG_PATH="$WORK/$e.$s.$r.debug.log"; fi \
+      && exec $TIMER $cmd) > "$log" 2>&1 3>&- &
+    pid=$!
+    sample_rss "$pid" "$res.rss_total" 3>&- &
+    spid=$!
+    wait "$pid" || rc=$?
+    wait "$spid" || true
+    if [ -n "$HOLD_PID" ]; then
+      if [ -f "$db-wal" ]; then wc -c < "$db-wal" | tr -d ' '; else echo 0; fi > "$res.writes"
+      release_wal
+      cp "$WORK/hold.$e.$s.$r.dv" "$res.dv" 2>/dev/null || true
+    elif [ -n "$before" ]; then
+      after=$(pg_writes || true)
+      # shellcheck disable=SC2086 # two numbers each
+      set -- $before $after
+      [ $# = 4 ] && echo "$(($3 - $1)) commits, $(($4 - $2)) rows" > "$res.writes"
+    fi
+    [ -n "$TIMER" ] && single_mb "$log" > "$res.rss_single"
+    if [ -f "$WORK/$e.$s.$r.debug.log" ] && grep -q 'lock\.acquired' "$WORK/$e.$s.$r.debug.log"; then
+      grep 'lock\.acquired' "$WORK/$e.$s.$r.debug.log" | sed -n 's/.*wait_ms=\([0-9]*\).*/\1/p' \
+        | awk '{ s += $1 } END { print s + 0 }' > "$res.lock"
+    fi
   else
-    (cd "$dir" && $TIMER $cmd) > "$log" 2>&1 3>&-
+    t0=$(now)
+    (cd "$dir" && exec $cmd) > "$log" 2>&1 || rc=$?
+    t1=$(now)
+    secs=$(perl -e "printf '%.2f', $t1 - $t0")
   fi
-  rc=$?
-  t1=$(now)
-  if [ -n "$HOLD_PID" ]; then
-    if [ -f "$db-wal" ]; then wc -c < "$db-wal" | tr -d ' '; else echo 0; fi > "$res.writes"
-    release_wal
-  elif [ -n "$before" ]; then
-    after=$(pg_writes)
-    # shellcheck disable=SC2086 # two numbers each
-    set -- $before $after
-    [ $# = 4 ] && echo "$(($3 - $1)) commits, $(($4 - $2)) rows" > "$res.writes"
-  fi
-  [ -n "$TIMER" ] && peak_mb "$log" > "$res.rss"
-  if [ -f "$WORK/$e.$s.$r.debug.log" ] && grep -q 'lock\.acquired' "$WORK/$e.$s.$r.debug.log"; then
-    grep 'lock\.acquired' "$WORK/$e.$s.$r.debug.log" | sed -n 's/.*wait_ms=\([0-9]*\).*/\1/p' \
-      | awk '{ s += $1 } END { print s + 0 }' > "$res.lock"
-  fi
-  secs=$(perl -e "printf '%.2f', $t1 - $t0")
   if [ $rc -ne 0 ]; then
-    echo "FAIL" > "$res.time"
-    { echo "### $e $s run $r (exit $rc, ${secs}s)"; echo '```'; grep -iE 'error|panic|failed' "$log" | head -8; echo '```'; } >> "$WORK/res/failures"
+    echo "FAIL" > "$res.status"
+    { echo "### $e $s run $r (exit $rc)"; echo '```'; grep -iE 'error|panic|failed' "$log" | head -8 || true; echo '```'; } >> "$WORK/res/failures"
     return 1
   fi
+  echo ok > "$res.status"
   note=
   case $s in plan*) grep -q "No changes" "$log" || note=" (changes!)" ;; esac
-  echo "$secs$note" > "$res.time"
+  [ -n "$note" ] && echo yes > "$res.changes"
+  [ "$r" = 1 ] || echo "$secs" > "$res.time"
 }
 
 if [ -n "${BENCH_SRC:-}" ]; then
-  mkdir -p "$WORK/src" && cp -R "$BENCH_SRC"/. "$WORK/src/" || exit 1
+  mkdir -p "$WORK/src" && cp -R "$BENCH_SRC"/. "$WORK/src/"
   export TF_VAR_n=$SIZE
 else
-  python3 "$REPO/bench/gen.py" ${BENCH_GEN_FLAGS:-} "$SIZE" "$WORK/src" >/dev/null || exit 1
+  python3 "$REPO/bench/gen.py" ${BENCH_GEN_FLAGS:-} "$SIZE" "$WORK/src" >/dev/null
 fi
 
 # A fresh copy of the config with the warm-up's providers and lock file.
 fresh_dir() { # $1 engine, $2 directory
   rm -rf "$2"; cp -R "$WORK/src" "$2"
   # oxid serves cached providers only when the lock file vouches for them
-  cp "$WORK/warm-$1/.terraform.lock.hcl" "$2/" 2>/dev/null
+  cp "$WORK/warm-$1/.terraform.lock.hcl" "$2/" 2>/dev/null || true
   if [ "$1" = oxid ]; then
-    mkdir -p "$2/.oxid" && cp -R "$WORK/warm-$1/.oxid/providers" "$2/.oxid/" 2>/dev/null
+    mkdir -p "$2/.oxid" && { cp -R "$WORK/warm-$1/.oxid/providers" "$2/.oxid/" 2>/dev/null || true; }
   fi
 }
 
@@ -214,7 +255,7 @@ for e in $ENGINES; do
   b=$(bin_for "$e")
   if ! command -v "$b" >/dev/null 2>&1; then
     echo "skip $e: $b not found" >&2
-    for r in $(seq "$REPEAT"); do for s in $STEPS; do echo "n/a" > "$WORK/res/$e.$s.$r.time"; done; done
+    for r in $(seq "$REPEAT"); do for s in $STEPS; do echo "n/a" > "$WORK/res/$e.$s.$r.status"; done; done
     continue
   fi
 
@@ -225,29 +266,34 @@ for e in $ENGINES; do
 
   for r in $(seq "$REPEAT"); do
     dir="$WORK/$e.$r"; fresh_dir "$e" "$dir"
+    schema="bench_${e}_$r"
+    if [ -n "$PG" ]; then drop_schema "$schema"; drop_schema "${schema}_import"; export OXID_DATABASE_SCHEMA=$schema; fi
     failed=0
     for s in $STEPS; do
-      if [ $failed = 1 ]; then echo "skipped" > "$WORK/res/$e.$s.$r.time"; continue; fi
-      step_dir=$dir
+      if [ $failed = 1 ]; then echo "skipped" > "$WORK/res/$e.$s.$r.status"; continue; fi
       if [ "$s" = import ] && [ -n "$(cmd_for "$e" import)" ]; then
-        # Untimed: the applied state, exported, and a fresh initialised directory to import it.
+        # Not timed: the applied state, exported, and a fresh initialised directory (and
+        # schema) to import it into.
         step_dir="$WORK/$e.$r.import"; fresh_dir "$e" "$step_dir"
         rm -f "$WORK/$e.tfstate"
-        if ! (cd "$dir" && "$b" state export --out "$WORK/$e.tfstate") > "$WORK/$e.export.$r.log" 2>&1 \
-          || ! (cd "$step_dir" && env -u OXID_DATABASE_URL "$b" init) > "$WORK/$e.import-init.$r.log" 2>&1; then
-          echo "FAIL" > "$WORK/res/$e.$s.$r.time"
+        if (cd "$dir" && "$b" state export --out "$WORK/$e.tfstate") > "$WORK/$e.export.$r.log" 2>&1 \
+          && (cd "$step_dir" && env ${PG:+OXID_DATABASE_SCHEMA=${schema}_import} "$b" init) > "$WORK/$e.import-init.$r.log" 2>&1; then
+          if [ -n "$PG" ]; then OXID_DATABASE_SCHEMA=${schema}_import run_step "$e" "$r" "$s" "$step_dir" || true
+          else run_step "$e" "$r" "$s" "$step_dir" || true; fi
+        else
+          echo "FAIL" > "$WORK/res/$e.$s.$r.status"
           { echo "### $e $s run $r (export or init failed)"; echo '```'
-            grep -ihE 'error|failed' "$WORK/$e.export.$r.log" "$WORK/$e.import-init.$r.log" | head -8
+            grep -ihE 'error|failed' "$WORK/$e.export.$r.log" "$WORK/$e.import-init.$r.log" | head -8 || true
             echo '```'; } >> "$WORK/res/failures"
-          continue
         fi
-        (unset OXID_DATABASE_URL; run_step "$e" "$r" "$s" "$step_dir")
         continue
       fi
-      run_step "$e" "$r" "$s" "$step_dir" && continue
+      run_step "$e" "$r" "$s" "$dir" && continue
       # Plans can fail independently; a failed init/apply poisons the rest.
       case $s in init|apply) failed=1 ;; esac
     done
+    rm -rf "$dir" "$WORK/$e.$r.import"
+    if [ -n "$PG" ]; then drop_schema "$schema"; drop_schema "${schema}_import"; unset OXID_DATABASE_SCHEMA; fi
   done
 done
 
@@ -258,52 +304,52 @@ median() { # of the numbers on stdin; "-" when there are none
     if (NR == 0) print "-"; else if (NR % 2) print a[(NR + 1) / 2];
     else printf "%.2f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2 }'
 }
-# Metric $3 of engine $1, step $2 over the runs: the median, or for "rss" the maximum.
-metric() {
-  local f vals
-  vals=$(for f in "$WORK/res/$1.$2".*."$3"; do [ -f "$f" ] && sed 's/ .*//' "$f"; done)
-  case $3 in
-    rss) echo "$vals" | sort -n | tail -1 | sed 's/^$/-/' ;;
-    *) echo "$vals" | grep -E '^[0-9.]+$' | median ;;
-  esac
-}
-# PostgreSQL writes keep their two numbers: the first run's.
+first() { cat "$WORK/res/$1.$2.1.$3" 2>/dev/null || echo -; } # run 1's measurement
 writes_of() {
-  local f="$WORK/res/$1.$2.1.writes"
-  if [ ! -f "$f" ]; then echo "-"; elif grep -q commits "$f"; then cat "$f"
-  else echo "$(metric "$1" "$2" writes) B"; fi
+  local w; w=$(first "$1" "$2" writes)
+  case $w in -|n/a|*commits*) echo "$w" ;; *) echo "$w B" ;; esac
 }
-time_of() { # median seconds of the passed runs, a "(changes!)" from any run, failures
-  local t ok note fails n
-  t=$(for f in "$WORK/res/$1.$2".*.time; do cat "$f"; done)
-  n=$(echo "$t" | grep -c .)
-  if echo "$t" | grep -qx 'n/a'; then echo "n/a"; return; fi
-  ok=$(echo "$t" | grep -E '^[0-9.]+' | sed 's/ .*//' | median)
-  echo "$t" | grep -q 'changes!' && note=" (changes!)" || note=
-  fails=$(echo "$t" | grep -c FAIL)
-  if [ "$ok" != - ]; then echo "${ok}s$note"; elif [ "$fails" = 0 ]; then echo "skipped"
-  else echo "FAIL $fails/$n"; fi
+passed() { cat "$WORK/res/$1.$2".*.status 2>/dev/null | grep -cx ok || true; }
+passed_of() {
+  if cat "$WORK/res/$1.$2".*.status 2>/dev/null | grep -qx 'n/a'; then echo n/a
+  else echo "$(passed "$1" "$2")/$REPEAT"; fi
 }
-fail_of() {
-  local t; t=$(for f in "$WORK/res/$1.$2".*.time; do cat "$f"; done)
-  echo "$(echo "$t" | grep -c FAIL)/$(echo "$t" | grep -cvE '^(n/a|skipped)$')"
+# The sampled total, unless the step ended before a sample saw it (below its largest process).
+total_of() {
+  local t s; t=$(first "$1" "$2" rss_total) s=$(first "$1" "$2" rss_single)
+  if [ "$t" = - ] || [ "$s" = - ] || [ "$t" -ge "$s" ]; then echo "$t"; else echo "n/a (too short to sample)"; fi
+}
+time_of() { # median seconds of the timed runs that passed; "(k/N passed)" when not all did
+  local st ok k note=
+  st=$(cat "$WORK/res/$1.$2".*.status 2>/dev/null || true)
+  if echo "$st" | grep -qx 'n/a'; then echo "n/a"; return; fi
+  ok=$( (cat "$WORK/res/$1.$2".*.time 2>/dev/null || true) | median)
+  k=$(passed "$1" "$2")
+  ls "$WORK/res/$1.$2".*.changes >/dev/null 2>&1 && note=" (changes!)"
+  [ "$ok" = - ] && ok=FAIL || ok="${ok}s"
+  [ "$k" -lt "$REPEAT" ] && note="$note ($k/$REPEAT passed)"
+  echo "$ok$note"
 }
 
 DATE=$(date +%Y-%m-%d)
 OUT="$REPO/bench/results/$DATE-$SIZE${BENCH_TAG:+-$BENCH_TAG}.md"
+TIMED=$((REPEAT - 1))
 {
   echo "# Benchmark: $SIZE resources ($DATE)"
   echo
   echo "- Machine: $(sysctl -n hw.model 2>/dev/null || uname -m), $(sysctl -n hw.ncpu 2>/dev/null || nproc) CPUs, $(( $(sysctl -n hw.memsize 2>/dev/null || awk '/MemTotal/ { print $2 * 1024 }' /proc/meminfo) / 1073741824 )) GB RAM, $(uname -sr)"
-  echo "- Repository: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)$(git -C "$REPO" diff --quiet HEAD 2>/dev/null || echo ' (uncommitted changes)'); oxid binary: \`$OXID_BIN\`"
+  echo "- Repository: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)$(git -C "$REPO" diff --quiet HEAD 2>/dev/null || echo ' (uncommitted changes)')"
+  echo "- oxid binary: \`$(rel "$OXID_BIN")\`, sha256 \`$(sha256 "$OXID_BIN" 2>/dev/null || echo unknown)\`"
   for e in $ENGINES; do echo "- $e: $(version_of "$e")"; done
   case " $ENGINES " in *" tofu "*) ;; *) command -v tofu >/dev/null && echo "- OpenTofu on this machine (not run): $(tofu version 2>&1 | head -1)" ;; esac
-  echo "- State: $([ -n "${OXID_DATABASE_URL:-}" ] && echo "PostgreSQL (OXID_DATABASE_URL); the import step on SQLite" || echo SQLite)"
+  echo "- State: $([ -n "$PG" ] && echo "PostgreSQL (OXID_DATABASE_URL), a schema per run" || echo SQLite)"
   echo "- Parallelism: defaults (terraform/tofu 10, oxid \`--parallelism\` 10); default refresh, locking and verification settings"
   if [ -n "${BENCH_SRC:-}" ]; then echo "- Config: \`$BENCH_SRC\` with n=$SIZE"
   else echo "- Config: \`bench/gen.py ${BENCH_GEN_FLAGS:+$BENCH_GEN_FLAGS }$SIZE\` (null/random/time only; chains of depth 10, fan-out, count, for_each)"; fi
-  echo "- Provider downloads happen in an untimed warm-up. Each engine ran the step sequence $REPEAT times, each in a fresh directory; times are the median of the runs that passed."
-  echo "- oxid steps run with \`TF_LOG=DEBUG\` to a file (\`TF_LOG_PATH\`) for the lock wait; with SQLite a reader holds the WAL open during each oxid step to measure its writes."
+  echo "- Provider downloads happen in an untimed warm-up. Each engine ran the step sequence $REPEAT times, each in a fresh directory."
+  echo "- Run 1 measures and is not timed: memory, database writes and lock wait (oxid with \`TF_LOG=DEBUG\` to a file, and on SQLite a reader holding the WAL open). Runs 2 to $REPEAT ($TIMED) run every engine plain and are timed: wall times are the median of those that passed."
+  echo
+  echo "Wall time (median of $TIMED timed runs):"
   echo
   printf "| step |"; for e in $ENGINES; do printf " %s |" "$e"; done; echo
   printf "| --- |"; for e in $ENGINES; do printf " ---: |"; done; echo
@@ -316,19 +362,24 @@ OUT="$REPO/bench/results/$DATE-$SIZE${BENCH_TAG:+-$BENCH_TAG}.md"
     echo
     echo "## $e"
     echo
-    echo "| step | wall (median) | peak memory (MB, max) | database writes (median) | lock wait (ms, median) | failed / runs |"
-    echo "| --- | ---: | ---: | ---: | ---: | ---: |"
+    echo "| step | wall (median, runs 2-$REPEAT) | peak total RSS, sampled (MB) | largest single process (MB) | database writes | data_version | lock wait (ms) | passed |"
+    echo "| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |"
     for s in $STEPS; do
-      echo "| $(step_label "$s") | $(time_of "$e" "$s") | $(metric "$e" "$s" rss) | $(writes_of "$e" "$s") | $(metric "$e" "$s" lock) | $(fail_of "$e" "$s") |"
+      echo "| $(step_label "$s") | $(time_of "$e" "$s") | $(total_of "$e" "$s") | $(first "$e" "$s" rss_single) | $(writes_of "$e" "$s") | $(first "$e" "$s" dv) | $(first "$e" "$s" lock) | $(passed_of "$e" "$s") |"
     done
   done
   echo
-  echo "Database writes: SQLite, the bytes the step wrote to the WAL; PostgreSQL, the change of"
-  echo "\`pg_stat_database\` \`xact_commit\` and \`tup_inserted + tup_updated + tup_deleted\` (the"
-  echo "first run, including psql's own two reads). Peak memory is the largest single process of"
-  echo "the step. \`-\`: not measured (no database before \`init\`, no \`lock.acquired\` event, which"
-  echo "steps that take no locks and binaries before 0.11.4 do not log)."
+  echo "Measured in run 1. Peak total RSS: the step's process tree (engine, providers, and the"
+  echo "shell and \`time\` wrapper around them), sampled every 50 ms (n/a when the step ended"
+  echo "before a sample saw it). Largest single process: \`/usr/bin/time\`'s maximum"
+  echo "resident set size, one process (the engine or one provider), not the total footprint."
+  echo "Database writes: SQLite, the bytes the step wrote to the WAL, and whether"
+  echo "\`PRAGMA data_version\` changed across it; PostgreSQL, the change of \`pg_stat_database\`"
+  echo "\`xact_commit\` and \`tup_inserted + tup_updated + tup_deleted\` (database-wide, psql's own"
+  echo "reads included). \`-\`: not measured (no database before \`init\`; no \`lock.acquired\` event,"
+  echo "which steps that take no locks and binaries before 0.11.4 do not log)."
   if [ -f "$WORK/res/failures" ]; then echo; echo "## Failures"; echo; cat "$WORK/res/failures"; fi
-} > "$OUT"
+} > "$OUT.tmp"
+mv "$OUT.tmp" "$OUT"
 cat "$OUT"
 echo "logs: $WORK" >&2

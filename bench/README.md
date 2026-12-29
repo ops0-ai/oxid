@@ -19,27 +19,31 @@ groups, 10% `for_each` groups, 5% `time_static`, the rest fan-out from a `random
 plus independent pets.
 
 `run.sh` runs init, first apply, no-op plan (refresh on), no-op plan (refresh off), import and
-destroy for each engine, `BENCH_REPEAT` times (default 3), each time in a fresh directory.
-Providers are downloaded in an untimed warm-up (tf/tofu share `TF_PLUGIN_CACHE_DIR`; oxid gets
-a copied `.oxid/providers`), so no timing includes provider downloads. Per step it records:
+destroy for each engine, `BENCH_REPEAT` times (default 3, at least 2), each time in a fresh
+directory that is deleted afterwards (the logs are kept). Providers are downloaded in an untimed
+warm-up (tf/tofu share `TF_PLUGIN_CACHE_DIR`; oxid gets a copied `.oxid/providers`), so no
+timing includes provider downloads.
 
-- wall time, the median of the runs that passed; `(changes!)` marks a "no-op" plan that still
-  proposed changes;
-- peak memory, from `/usr/bin/time -l` (macOS) or `-v` (Linux): the largest single process of
-  the step (the engine or one provider), not a sum;
+Run 1 measures and is not timed; runs 2 and later run every engine plain, as a user would, and
+are timed (wall time is the median of those that passed; `(changes!)` marks a "no-op" plan that
+still proposed changes, `(k/N passed)` a step that did not pass every run). Run 1 records:
+
+- peak memory, twice: the total RSS of the step's process tree (engine and providers), sampled
+  every 50 ms with `ps`, and the largest single process from `/usr/bin/time -l` (macOS) or `-v`
+  (Linux), which is not the total footprint;
 - database writes (oxid): with SQLite, the bytes the step wrote to the WAL (a reader holds a
-  snapshot open during the step so the WAL is neither reused nor deleted); with
-  `OXID_DATABASE_URL`, the change of `pg_stat_database`'s `xact_commit` and
-  `tup_inserted + tup_updated + tup_deleted` (needs `psql`);
-- lock wait (oxid): the `wait_ms` of the `lock.acquired` debug events, summed (oxid steps run
-  with `TF_LOG=DEBUG` and `TF_LOG_PATH` for it; binaries before 0.11.4 log no such event);
-- failures over the runs.
+  snapshot open during the step so the WAL is neither reused nor deleted) and whether
+  `PRAGMA data_version` changed; with `OXID_DATABASE_URL`, the change of `pg_stat_database`'s
+  `xact_commit` and `tup_inserted + tup_updated + tup_deleted` (needs `psql`; each run gets
+  its own schema, `bench_<engine>_<run>`, dropped after it);
+- lock wait (oxid): the `wait_ms` of the `lock.acquired` debug events, summed (`TF_LOG=DEBUG`
+  to a file; binaries before 0.11.4 log no such event).
 
-The import step (oxid only) exports the applied state (`state export`, untimed) and times
-`import tfstate` of it in a fresh initialised directory, on SQLite. The results file names the
-machine, OS, repository commit, the oxid binary and version, and OpenTofu's version. Results
-land in `bench/results/<date>-<size>[-tag].md`. Keep laptop runs at 1,000 resources or fewer;
-the 5,000 and 10,000 runs belong to release QA on a quiet machine.
+The import step (oxid only) exports the applied state (`state export`, not timed) and runs
+`import tfstate` of it in a fresh initialised directory (and schema). The results file names the
+machine, OS, repository commit, the oxid binary with its sha256 and version, and OpenTofu's
+version. Results land in `bench/results/<date>-<size>[-tag].md`. Keep laptop runs small (100 to
+1,000 resources); the 5,000 and 10,000 runs belong to release QA on a quiet machine.
 
 ### Baseline (oxid 0.4.4, 2026-12-12, Mac15,9, 16 CPUs)
 
