@@ -283,8 +283,9 @@ fn text(o: &std::process::Output) -> String {
     project::text(o)
 }
 
-/// 0.11.3 is a patch release: no schema migration number and no new PostgreSQL write
-/// functions, so 0.11.2 and 0.11.3 runners keep sharing one database (design 0009, 14).
+/// Patch releases add no schema migration number, so 0.11.2, 0.11.3 and 0.11.4 runners keep
+/// sharing one database (design 0009, 14). 0.11.4's write functions are version 4: new
+/// functions only, every version 3 signature kept (design 0010, 4.5).
 #[test]
 fn test_schema_numbers_stay_those_of_0_11_2() {
     use oxid::state::migration::{LATEST_VERSION, SQLITE_MIGRATIONS};
@@ -294,6 +295,6 @@ fn test_schema_numbers_stay_those_of_0_11_2() {
     {
         use oxid::state::postgres_schema::{PG_FUNCTIONS_VERSION, PG_MIGRATIONS};
         assert_eq!(PG_MIGRATIONS.last().map(|m| m.0), Some(13));
-        assert_eq!(PG_FUNCTIONS_VERSION, 3);
+        assert_eq!(PG_FUNCTIONS_VERSION, 4);
     }
 }
