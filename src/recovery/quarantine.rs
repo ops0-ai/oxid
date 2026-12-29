@@ -15,19 +15,24 @@ pub struct Quarantine {
     pub run_id: Option<String>,
 }
 
+/// Whether run `r` may still have operations in flight: marked `running`, or crashed because its
+/// locks expired (`lease_expired`: its process may only have been asleep or stopped).
+pub fn may_be_in_flight(r: &RunRecord) -> bool {
+    r.status == run_status::RUNNING
+        || (r.status == run_status::CRASHED && r.error_code.as_deref() == Some("lease_expired"))
+}
+
 /// The addresses of `pending` (the workspace's journal rows) quarantined by their `runs`: each
-/// row that is not a deposed object and whose run is not marked `running` (crashed, failed,
-/// finished without saving it, or gone from `runs`). A `running` run's rows are in flight
-/// (`refuse_in_flight` refuses changes there, naming `oxid state unlock --run`).
+/// row that is not a deposed object and whose run is not alive (crashed, failed, finished
+/// without saving it, or gone from `runs`). Rows of a run that may still be in flight
+/// ([`may_be_in_flight`]) are not: `refuse_in_flight` refuses changes there, naming `oxid state
+/// unlock --run`.
 pub fn quarantined(pending: &[PendingOp], runs: &[RunRecord]) -> Vec<Quarantine> {
-    let running = |id: &str| {
-        runs.iter()
-            .any(|r| r.id == id && r.status == run_status::RUNNING)
-    };
+    let alive = |id: &str| runs.iter().any(|r| r.id == id && may_be_in_flight(r));
     pending
         .iter()
         .filter(|p| p.action != DEPOSED_ACTION)
-        .filter(|p| !p.run_id.as_deref().is_some_and(running))
+        .filter(|p| !p.run_id.as_deref().is_some_and(alive))
         .map(|p| Quarantine {
             address: p.address.clone(),
             action: p.action.clone(),

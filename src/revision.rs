@@ -179,11 +179,21 @@ pub fn set_overridden(overridden: Vec<(String, Option<String>)>) {
     });
 }
 
-/// What the warning over writers a shallow or partial clone cannot check adds (design 0010,
-/// 10.4): the fix, the strict setting, and the 0.12.0 default.
-pub const UNCHECKED_WRITER_HINT: &str = "To check them, fetch the full history (`git fetch \
-     --unshallow`; in CI, `fetch-depth: 0`). Set OXID_STALE_GUARD=strict to refuse such updates \
-     now: from oxid 0.12.0 they are refused by default.";
+/// The warning's describe text, with what a shallow or partial clone's warning adds (design
+/// 0010, 10.4; each line already names the fetch): the strict setting and the 0.12.0 default.
+pub fn warned_text(current: &Current, warned: &[Finding]) -> String {
+    let text = describe(current, warned);
+    match warned
+        .iter()
+        .any(|f| matches!(f.reason, "shallow" | "partial_clone"))
+    {
+        true => format!(
+            "{text}\nSet OXID_STALE_GUARD=strict to refuse such updates now: from oxid 0.12.0 \
+             they are refused by default."
+        ),
+        false => text,
+    }
+}
 
 /// The updates this run warned over a writer it could not check.
 pub fn set_warned(findings: &[Finding]) {

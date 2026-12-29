@@ -8,6 +8,7 @@ use colored::Colorize;
 use serde::Serialize;
 
 use crate::executor::engine::{ResourceEngine, Secrets, StoredInstance};
+use crate::recovery::quarantine::{may_be_in_flight, quarantined};
 use crate::state::backend::StateBackend;
 use crate::state::models::{
     action, ChangeCommit, JournalClear, PendingOp, ResourceState, RowWrite, RunRecord,
@@ -134,15 +135,13 @@ pub async fn inspect(cli: &Cli, args: &InspectArgs) -> Result<()> {
                 started_at: p.created_at.clone(),
                 state,
                 planned_id: planned_id(p),
-                // As apply refuses it: a run that may still be going is not (yet) quarantined,
-                // unless it is a dead process of this host, which the next command marks crashed.
+                // As apply refuses it, and a dead process of this host's, which the next
+                // command marks crashed.
                 quarantined: state == "unknown"
-                    && run.is_none_or(|r| {
-                        !crate::possibly_in_flight(r)
-                            || r.holder
-                                .as_deref()
-                                .is_some_and(state::lock::holder_is_dead_here)
-                    }),
+                    && (!quarantined(std::slice::from_ref(p), &runs).is_empty()
+                        || run
+                            .and_then(|r| r.holder.as_deref())
+                            .is_some_and(state::lock::holder_is_dead_here)),
             }
         })
         .collect();
@@ -272,6 +271,8 @@ struct Reconciled {
     address: String,
     action: String,
     run_id: Option<String>,
+    /// Every unfinished operation at the address (this one first by start).
+    operations: Vec<serde_json::Value>,
     /// The stored row's attributes (sensitive values masked), `null` when there is none.
     stored: Option<serde_json::Value>,
     /// The journaled object (`planned_json`), masked.
@@ -315,7 +316,7 @@ pub async fn reconcile(cli: &Cli, args: &ReconcileArgs) -> Result<()> {
     };
     // Never while its run may still be sending it: the provider call may not have ended.
     let runs = runs_of(&*backend, &ws.id, &ops).await?;
-    if let Some(r) = runs.iter().find(|r| crate::possibly_in_flight(r)) {
+    if let Some(r) = runs.iter().find(|r| may_be_in_flight(r)) {
         let e = state::error::Refused::with_details(
             "pending_operations",
             format!(
@@ -346,16 +347,9 @@ pub async fn reconcile(cli: &Cli, args: &ReconcileArgs) -> Result<()> {
         Ok(locks) => locks,
         Err(e) => return Err(crate::record_refusal(&*backend, &ws.id, OPERATION, None, e).await),
     };
-    let resolve = resolve(cli, &backend, &ws, &workspace, &op, Choice::of(args));
+    let resolve = resolve(cli, &backend, &ws, &workspace, &op.id, Choice::of(args));
     let done = crate::hold_run_locks(&*backend, &locks, resolve).await;
     crate::release_run_locks(&*backend, &locks).await;
-    let more = ops.len() - 1;
-    if more > 0 && done.is_ok() {
-        println!(
-            "{more} more unfinished operation(s) at {address}: run `oxid state pending reconcile \
-             {address}` again for each."
-        );
-    }
     done
 }
 
@@ -372,64 +366,135 @@ async fn open_ops(
     Ok(ops)
 }
 
-/// Under the address's lock: read `op`'s object back, show it, and record `choice`.
+/// Under the address's lock: read the operation `op_id` back, show it, and record `choice`.
 async fn resolve(
     cli: &Cli,
     backend: &Arc<dyn StateBackend>,
     ws: &state::models::Workspace,
     workspace: &crate::config::types::WorkspaceConfig,
-    op: &PendingOp,
+    op_id: &str,
     choice: Option<Choice>,
 ) -> Result<()> {
-    let address = op.address.as_str();
     // Another reconcile or a `pending clear` may have resolved it before this lock.
-    if !(backend.all_pending_ops(&ws.id).await?.iter()).any(|p| p.id == op.id) {
+    let all = backend.all_pending_ops(&ws.id).await?;
+    let Some(op) = all.iter().find(|p| p.id == op_id).cloned() else {
         println!(
-            "The operation at {address} was resolved meanwhile (by another reconcile or `oxid \
-             state pending clear`): nothing to do."
+            "The operation was resolved meanwhile (by another reconcile or `oxid state pending \
+             clear`): nothing to do."
         );
         return Ok(());
-    }
-    let stored = backend.get_resource(&ws.id, address).await?;
-    // The object the operation was about, when it has an id to read: an update's or delete's
-    // stored row, a replace-destroy's old object. A create's id never came back.
-    let target = match op.action.as_str() {
-        "update" | "delete" => stored.clone(),
-        "replace-destroy" => (stored.clone().zip(op.planned_json.clone())).map(|(mut r, old)| {
-            r.attributes_json = old;
-            r.private = Vec::new();
-            r
-        }),
-        _ => None,
-    }
-    .filter(|r| {
-        serde_json::from_str::<serde_json::Value>(&r.attributes_json)
-            .is_ok_and(|v| v.get("id").is_some_and(|id| id.is_string()))
-    });
-    let read = match target {
-        None => Read::Unreadable,
-        Some(row) => {
-            let pm = Arc::new(crate::provider_manager(&cli.working_dir));
-            crate::warn_dev_overrides(&pm, false)?;
-            let engine = ResourceEngine::new(pm, cli.parallelism);
-            let mut read = engine
-                .refresh_for_destroy(
-                    workspace,
-                    std::slice::from_ref(&row),
-                    std::slice::from_ref(&op.address),
-                )
-                .await?;
-            match read.remove(address) {
-                Some(found) if !found.state.is_null() => Read::Found(found),
-                _ => Read::Gone,
-            }
-        }
     };
+    let address = op.address.as_str();
+    let ops: Vec<&PendingOp> = (all.iter())
+        .filter(|p| p.address == address && p.action != DEPOSED_ACTION)
+        .collect();
+    let stored = backend.get_resource(&ws.id, address).await?;
+    let read = read_back(cli, workspace, &op, stored.as_ref()).await?;
+    let mut doc = shown(cli, ws, workspace, &op, &ops, stored.as_ref(), &read).await?;
+    print_side_by_side(&op, &doc, &read);
+    let errored = (errored_files(cli).into_iter())
+        .find(|f| (op.run_id.as_ref()).is_some_and(|r| f.ends_with(&format!("errored-{r}.json"))));
+    let facts = Facts {
+        op: &op,
+        read: &read,
+        has_row: stored.is_some(),
+        rows: ops.len(),
+        errored: errored.as_deref(),
+    };
+    let Some(choice) = choice else {
+        println!("\n{}", facts.next_step());
+        cli_json::emit(doc);
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        return Err(ExitStatus(2).into());
+    };
+    if let Err(e) = facts.allowed(choice) {
+        return Err(crate::record_refusal(&**backend, &ws.id, OPERATION, None, e).await);
+    }
+    if choice == Choice::Absent && matches!(read, Read::Unreadable) {
+        eprintln!(
+            "{} oxid could not check that {address} does not exist (its id never came back): if \
+             the provider made it, it stays as an object no state tracks.",
+            "Warning:".yellow().bold()
+        );
+    }
+    let what = record(backend, ws, &op, stored.as_ref(), &read, choice).await?;
+    doc.resolved = Some(choice.name());
+    let left = (backend.all_pending_ops(&ws.id).await?.iter())
+        .filter(|p| p.address == address && p.action != DEPOSED_ACTION)
+        .count();
+    let lifted = match left {
+        0 => "Its quarantine is lifted; run `oxid plan`.".to_string(),
+        n => format!(
+            "{n} unfinished operation(s) remain there: run `oxid state pending reconcile \
+             {address}` again."
+        ),
+    };
+    crate::output::formatter::print_success(&format!(
+        "Reconciled {address} ({} of run {}): {what}. {lifted}",
+        op.action,
+        op.run_id.as_deref().unwrap_or("unknown")
+    ));
+    cli_json::emit(doc);
+    Ok(())
+}
 
-    // Shown side by side, masked.
+/// Read the operation's object back with the provider (read-only): an update's or delete's
+/// stored row, a replace-destroy's old object (by its id). A create's id never came back, and a
+/// replace-create's row is the old object, which says nothing of the new one.
+async fn read_back(
+    cli: &Cli,
+    workspace: &crate::config::types::WorkspaceConfig,
+    op: &PendingOp,
+    stored: Option<&ResourceState>,
+) -> Result<Read> {
+    let target = match op.action.as_str() {
+        "update" | "delete" => stored.cloned(),
+        "replace-destroy" => (stored.cloned().zip(op.planned_json.clone()))
+            .map(|(mut r, old)| {
+                r.attributes_json = old;
+                r.private = Vec::new();
+                r
+            })
+            .filter(|r| {
+                serde_json::from_str::<serde_json::Value>(&r.attributes_json)
+                    .is_ok_and(|v| v.get("id").is_some_and(|id| id.is_string()))
+            }),
+        _ => None,
+    };
+    let Some(row) = target else {
+        return Ok(Read::Unreadable);
+    };
+    let pm = Arc::new(crate::provider_manager(&cli.working_dir));
+    crate::warn_dev_overrides(&pm, false)?;
+    let engine = ResourceEngine::new(pm, cli.parallelism);
+    let mut read = engine
+        .refresh_for_destroy(
+            workspace,
+            std::slice::from_ref(&row),
+            std::slice::from_ref(&op.address),
+        )
+        .await?;
+    Ok(match read.remove(&op.address) {
+        Some(found) if !found.state.is_null() => Read::Found(found),
+        _ => Read::Gone,
+    })
+}
+
+/// The stored row, journaled object and read, masked, with every operation at the address.
+async fn shown(
+    cli: &Cli,
+    ws: &state::models::Workspace,
+    workspace: &crate::config::types::WorkspaceConfig,
+    op: &PendingOp,
+    ops: &[&PendingOp],
+    stored: Option<&ResourceState>,
+    read: &Read,
+) -> Result<Reconciled> {
+    let address = op.address.as_str();
     // A create has no row: its provider's schema marks, by the type's default provider (an
     // alias shares its schema).
-    let marked = stored.clone().or_else(|| {
+    let marked = stored.cloned().or_else(|| {
         let a = crate::config::address::Address::parse(address).ok()?;
         let prefix = a.type_.split('_').next()?.to_string();
         let mut r = ResourceState::new(&ws.id, &a.type_, &a.name, address);
@@ -442,46 +507,56 @@ async fn resolve(
         Some(r) => crate::shown_marks(cli, r).await,
         None => Vec::new(),
     };
-    let secrets = crate::executor::eval::build_variable_defaults(workspace)
-        .map(|vars| crate::executor::engine::sensitive_values(workspace, &vars))
-        .unwrap_or_default();
+    let secrets = match crate::executor::eval::build_variable_defaults(workspace) {
+        Ok(vars) => crate::executor::engine::sensitive_values(workspace, &vars),
+        Err(e) => {
+            eprintln!(
+                "{} the variables could not be evaluated ({e:#}): values of sensitive variables \
+                 are masked only where the provider schema or state marks them.",
+                "Warning:".yellow().bold()
+            );
+            Vec::new()
+        }
+    };
     let secrets = Secrets::new(&secrets)?;
-    let shown = |v: serde_json::Value| {
+    let show = |v: serde_json::Value| {
         let mut plain = v;
         crate::cty::json::strip_wrappers(&mut plain);
         known_after_apply(&mut plain);
         crate::executor::engine::history_masked(&plain, &marks, &secrets)
     };
     let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).ok();
-    let mut doc = Reconciled {
+    Ok(Reconciled {
         address: address.to_string(),
         action: op.action.clone(),
         run_id: op.run_id.clone(),
-        stored: (stored.as_ref())
-            .and_then(|r| parse(&r.attributes_json))
-            .map(shown),
-        planned: op.planned_json.as_deref().and_then(parse).map(shown),
-        read: match &read {
-            Read::Found(f) => Some(shown(f.state.clone())),
+        operations: (ops.iter())
+            .map(|p| serde_json::json!({"id": p.id, "action": p.action, "run_id": p.run_id, "started_at": p.created_at}))
+            .collect(),
+        stored: stored.and_then(|r| parse(&r.attributes_json)).map(show),
+        planned: op.planned_json.as_deref().and_then(parse).map(show),
+        read: match read {
+            Read::Found(f) => Some(show(f.state.clone())),
             _ => None,
         },
         readable: !matches!(read, Read::Unreadable),
         resolved: None,
-    };
-    print_side_by_side(op, &doc, &read);
+    })
+}
 
-    let Some(choice) = choice else {
-        println!("\n{}", next_step(op, &read, stored.is_some()));
-        cli_json::emit(doc);
-        use std::io::Write;
-        std::io::stdout().flush()?;
-        return Err(ExitStatus(2).into());
-    };
-    if let Err(e) = allowed(op, &read, stored.is_some(), choice) {
-        return Err(crate::record_refusal(&**backend, &ws.id, OPERATION, None, e).await);
-    }
-    let row: Option<ResourceState> = match (&read, &stored) {
-        (Read::Found(f), Some(s)) if choice == Choice::AcceptRead => {
+/// Commit `choice` with the journal row cleared, in one transaction, as a run of its own.
+/// Returns what was recorded, in words.
+async fn record(
+    backend: &Arc<dyn StateBackend>,
+    ws: &state::models::Workspace,
+    op: &PendingOp,
+    stored: Option<&ResourceState>,
+    read: &Read,
+    choice: Choice,
+) -> Result<&'static str> {
+    let replace_destroy = op.action == "replace-destroy";
+    let row: Option<ResourceState> = match (read, stored) {
+        (Read::Found(f), Some(s)) if choice == Choice::AcceptRead && !replace_destroy => {
             let mut row = s.clone();
             row.attributes_json = serde_json::to_string(&f.state)?;
             row.private = f.private.clone();
@@ -491,16 +566,6 @@ async fn resolve(
         }
         _ => None,
     };
-    let (write, history) = match (choice, &stored, &row) {
-        (Choice::AcceptRead, Some(s), Some(row)) => {
-            (RowWrite::Upsert(row, Some(s.version)), action::REFRESH)
-        }
-        // A replace-destroy's row is its replacement, which exists.
-        (Choice::Absent, Some(s), _) if op.action != "replace-destroy" => {
-            (RowWrite::Delete(s.version), action::DELETE)
-        }
-        _ => (RowWrite::Keep, action::NOOP),
-    };
     let run = crate::begin_run(
         &**backend,
         &ws.id,
@@ -509,15 +574,62 @@ async fn resolve(
         &crate::run_provenance(None),
     )
     .await?;
+    // A replace-destroy's old object that still exists becomes a deposed object: the next
+    // apply destroys it, as it destroys any.
+    let deposed = match (read, stored) {
+        (Read::Found(f), Some(s)) if choice == Choice::AcceptRead && replace_destroy => {
+            use base64::Engine;
+            let object = state::models::DeposedObject {
+                key: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+                resource_type: s.resource_type.clone(),
+                provider_source: s.provider_source.clone(),
+                attributes: f.state.clone(),
+                private: (!f.private.is_empty())
+                    .then(|| base64::engine::general_purpose::STANDARD.encode(&f.private)),
+                schema_version: f.schema_version,
+            };
+            Some(PendingOp {
+                id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: ws.id.clone(),
+                run_id: Some(run.id.clone()),
+                address: op.address.clone(),
+                action: DEPOSED_ACTION.to_string(),
+                planned_json: Some(serde_json::to_string(&object)?),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+        }
+        _ => None,
+    };
+    let (write, history, what) = match (choice, stored, &row) {
+        (Choice::AcceptRead, Some(s), Some(row)) => (
+            RowWrite::Upsert(row, Some(s.version)),
+            action::REFRESH,
+            "the provider's read is now its state",
+        ),
+        (Choice::AcceptRead, ..) => (
+            RowWrite::Keep,
+            action::NOOP,
+            "the old object is now deposed: the next apply destroys it",
+        ),
+        (Choice::KeepState, ..) => (RowWrite::Keep, action::NOOP, "its stored state is kept"),
+        // Only an update's or delete's row is the object the operation was about: a
+        // replace-create's or replace-destroy's row is another, live object.
+        (Choice::Absent, Some(s), _) if matches!(op.action.as_str(), "update" | "delete") => (
+            RowWrite::Delete(s.version),
+            action::DELETE,
+            "the object does not exist: its row is removed",
+        ),
+        (Choice::Absent, ..) => (RowWrite::Keep, action::NOOP, "the object does not exist"),
+    };
     let change = ChangeCommit {
         workspace_id: &ws.id,
-        address,
+        address: &op.address,
         run_id: Some(run.id.as_str()),
         write,
         history_action: history,
         history_attributes: None,
         clears: JournalClear::Op(&op.id),
-        journal: None,
+        journal: deposed.as_ref(),
     };
     let committed = backend
         .commit_change(&change, state::lock::process_holder())
@@ -529,22 +641,7 @@ async fn resolve(
     let finished = crate::finish_run(&**backend, &run, status, 1, 0, None, None).await;
     committed?;
     finished?;
-    doc.resolved = Some(choice.name());
-    let what = match choice {
-        Choice::AcceptRead => "the provider's read is now its state",
-        Choice::KeepState => "its stored state is kept",
-        Choice::Absent if matches!(change.write, RowWrite::Delete(_)) => {
-            "the object does not exist: its row is removed"
-        }
-        Choice::Absent => "the object does not exist",
-    };
-    crate::output::formatter::print_success(&format!(
-        "Reconciled {address} ({} of run {}): {what}. Its quarantine is lifted; run `oxid plan`.",
-        op.action,
-        op.run_id.as_deref().unwrap_or("unknown")
-    ));
-    cli_json::emit(doc);
-    Ok(())
+    Ok(what)
 }
 
 /// A planned create's unknown values, as a plan shows them.
@@ -580,65 +677,97 @@ fn print_side_by_side(op: &PendingOp, doc: &Reconciled, read: &Read) {
     println!("\nProvider's read:\n{}", pretty(&doc.read, read_none));
 }
 
-/// What the person can do with what was read.
-fn next_step(op: &PendingOp, read: &Read, has_row: bool) -> String {
-    let a = &op.address;
-    match (read, op.action.as_str()) {
-        (Read::Found(_), "replace-destroy") => format!(
-            "The old object of a create_before_destroy replacement still exists (id {}), and no \
-             row tracks it. Delete it with the provider's tools, then run `oxid state pending \
-             reconcile {a} -absent`.",
-            planned_id(op).unwrap_or_else(|| "?".into())
-        ),
-        (Read::Found(_), _) => format!(
-            "The object exists. Choose: `oxid state pending reconcile {a} -accept-read` (record \
-             what the provider read){}.",
-            match has_row {
-                true => format!(
-                    " or `oxid state pending reconcile {a} -keep-state` (keep the stored row)"
-                ),
-                false => String::new(),
-            }
-        ),
-        (Read::Gone, _) => format!(
-            "The provider found no object: `oxid state pending reconcile {a} -absent` records \
-             that{}.",
-            match has_row && op.action != "replace-destroy" {
-                true => " (and removes its row)",
-                false => "",
-            }
-        ),
-        (Read::Unreadable, _) => format!(
-            "Its id never came back, so it cannot be read. If the object exists, import it with \
-             `oxid import resource {a} <id>` (an `import` block is refused while it is \
-             quarantined){}; if it does not, run `oxid state pending reconcile {a} -absent`.",
-            match has_row {
-                true => format!(
-                    ", or keep the stored row with `oxid state pending reconcile {a} -keep-state`"
-                ),
-                false => String::new(),
-            }
-        ),
-    }
+/// What reconcile knows of an operation, for what the person may choose.
+struct Facts<'a> {
+    op: &'a PendingOp,
+    read: &'a Read,
+    has_row: bool,
+    /// Unfinished operations at the address (with this one).
+    rows: usize,
+    /// The errored file of its run, which may hold the object.
+    errored: Option<&'a str>,
 }
 
-/// Refuse a choice the read does not allow (design 0010, 10.3's table), naming what does.
-fn allowed(op: &PendingOp, read: &Read, has_row: bool, choice: Choice) -> Result<()> {
-    let ok = match choice {
-        Choice::AcceptRead => matches!(read, Read::Found(_)) && op.action != "replace-destroy",
-        Choice::KeepState => has_row && op.action != "replace-destroy",
-        Choice::Absent => !matches!(read, Read::Found(_)),
-    };
-    if ok {
-        return Ok(());
+impl Facts<'_> {
+    /// What the person can do with what was read.
+    fn next_step(&self) -> String {
+        let (op, a, has_row) = (self.op, &self.op.address, self.has_row);
+        if self.rows > 1 {
+            return format!(
+                "{} unfinished operations are at {a}: only reading the object back resolves \
+                 them, `oxid state pending reconcile {a} -accept-read` (once for each), when the \
+                 read finds it; otherwise resolve them by hand.",
+                self.rows
+            );
+        }
+        if let Some(file) = self.errored {
+            return format!(
+                "Its run left {file}, which may hold the object: run `oxid state recover {file}` \
+                 first."
+            );
+        }
+        match (self.read, op.action.as_str()) {
+            (Read::Found(_), "replace-destroy") => format!(
+                "The old object of a create_before_destroy replacement still exists (id {}), and \
+                 no row tracks it: `oxid state pending reconcile {a} -accept-read` keeps it as a \
+                 deposed object, which the next apply destroys.",
+                planned_id(op).unwrap_or_else(|| "?".into())
+            ),
+            (Read::Found(_), _) => format!(
+                "The object exists. Choose: `oxid state pending reconcile {a} -accept-read` \
+                 (record what the provider read){}.",
+                match has_row {
+                    true => format!(
+                        " or `oxid state pending reconcile {a} -keep-state` (keep the stored row)"
+                    ),
+                    false => String::new(),
+                }
+            ),
+            (Read::Gone, _) => format!(
+                "The provider found no object: `oxid state pending reconcile {a} -absent` \
+                 records that{}.",
+                match has_row && matches!(op.action.as_str(), "update" | "delete") {
+                    true => " (and removes its row)",
+                    false => "",
+                }
+            ),
+            (Read::Unreadable, _) => format!(
+                "Its id never came back, so it cannot be read. If the object exists, import it \
+                 with `oxid import resource {a} <id>` (an `import` block is refused while it is \
+                 quarantined){}; if it does not, run `oxid state pending reconcile {a} -absent`.",
+                match has_row && op.action != "replace-create" {
+                    true => format!(
+                        ", or keep the stored row with `oxid state pending reconcile {a} \
+                         -keep-state`"
+                    ),
+                    false => String::new(),
+                }
+            ),
+        }
     }
-    let flag = choice.name().replace('_', "-");
-    Err(state::error::Refused::error(
-        "quarantined",
-        format!(
-            "Refusing -{flag} for {}: {} It stays quarantined; nothing was changed.",
-            op.address,
-            next_step(op, read, has_row)
-        ),
-    ))
+
+    /// Refuse a choice the read does not allow (design 0010, 10.3's table), naming what does.
+    fn allowed(&self, choice: Choice) -> Result<()> {
+        let found = matches!(self.read, Read::Found(_));
+        let ok = match choice {
+            // Several rows: a commit there ends other runs' crashed updates and deletes, which
+            // only a read of the object settles.
+            _ if self.rows > 1 => choice == Choice::AcceptRead && found,
+            Choice::AcceptRead => found,
+            Choice::KeepState => self.has_row && self.op.action != "replace-destroy",
+            Choice::Absent => !found && self.errored.is_none(),
+        };
+        if ok {
+            return Ok(());
+        }
+        let flag = choice.name().replace('_', "-");
+        Err(state::error::Refused::error(
+            "quarantined",
+            format!(
+                "Refusing -{flag} for {}: {} It stays quarantined; nothing was changed.",
+                self.op.address,
+                self.next_step()
+            ),
+        ))
+    }
 }
