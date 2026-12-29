@@ -32,7 +32,8 @@ pub struct ReferenceArgs {
     /// The pinned OpenTofu release to download and compare with: 1.11.5 or 1.12.16
     #[arg(long, value_name = "VERSION")]
     pub reference_version: Option<String>,
-    /// Accepted differences (a JSON list, kept in the repository)
+    /// Accepted differences (a JSON list, kept in the repository). They accept differences at
+    /// resource addresses only, not those of outputs, schema versions or `errored`
     #[arg(long, value_name = "FILE")]
     pub accepted: Option<std::path::PathBuf>,
 }
@@ -151,13 +152,8 @@ pub async fn verify(
             "verify was interrupted; its temporary directory was removed"
         )),
     };
-    let mut report = match result {
-        Ok(r) => r,
-        Err(e) => {
-            // The temporary directory goes with `tmp` (unless -keep, on success only).
-            return Err(e);
-        }
-    };
+    // On an error the temporary directory goes with `tmp` (-keep keeps it on success only).
+    let mut report = result?;
     report.started_at = started_at;
     report.finished_at = chrono::Utc::now().to_rfc3339();
     if options.keep {
@@ -180,6 +176,7 @@ struct Layout {
     logs: PathBuf,
 }
 
+// One call site; a struct of these nine would only be unpacked again.
 #[allow(clippy::too_many_arguments)]
 async fn run_in(
     cli: &Cli,
@@ -229,6 +226,7 @@ async fn run_in(
             .join(dir.strip_prefix(&ancestor).unwrap_or(Path::new("")));
         copy_tree(dir, dir, &into, &mut copied, &mut notes)?;
     }
+    notes.extend(remote_state_notes(&source_root, &dirs));
     let installed = source_root.join(".terraform/modules");
     let manifest = installed.join("modules.json").is_file();
     if installed.is_dir() {
@@ -240,15 +238,16 @@ async fn run_in(
         name => layout.state.join("terraform.tfstate.d").join(name),
     };
     crate::private_fs::create_dir(&state_dir)?;
-    std::fs::write(
-        layout.root.join("oxid_verify_override.tf"),
-        override_tf(&layout.state),
-    )?;
+    std::fs::write(layout.root.join(OVERRIDE_FILE), override_tf(&layout.state))?;
+    // A user override sorting after ours, or a `cloud` block, would make the reference read
+    // the real backend: refused before `init` runs.
+    let ours = layout.state.join("terraform.tfstate");
+    refuse_other_backend(&layout.root, &ours)?;
 
     // The state copy.
     let plain = match state {
         StateCopy::Export => {
-            let backend = crate::open_backend(&cli.working_dir).await?;
+            let backend = crate::open_backend_read(&cli.working_dir).await?;
             backend.initialize_read().await?;
             let json = crate::export_tfstate(cli, &*backend, ws).await?;
             String::from_utf8(json).context("export is not UTF-8")?
@@ -283,6 +282,7 @@ async fn run_in(
         init.push("-get=false".into());
     }
     step(bin, &init, &layout.root, &ref_env, &ref_log, None, "init").await?;
+    refuse_initialized_backend(&layout.root, &ours)?;
     let schemas = layout.out.join("schemas.json");
     let schema_args = ["providers", "schema", "-json"].map(OsString::from);
     step(
@@ -342,10 +342,9 @@ async fn run_in(
     let (used, stale) = diff::apply_accepted(&mut comparison, accepted, &reference.version);
 
     if agent {
-        // Agent mode refuses `state export` as "state with its secrets": the copy goes first.
-        let _ = std::fs::remove_dir_all(&layout.state);
-        let _ = std::fs::remove_dir_all(&layout.oxid);
-        notes.push("agent mode: the state copy was removed before the report was written".into());
+        // Agent mode refuses `state export` as "state with its secrets": the copy, oxid's
+        // database and the plans (they hold state and sensitive values) go first.
+        notes.push(remove_state_copies(&layout));
     }
     let mut report = VerifyReport::new(comparison, used, stale, &secrets);
     report.workspace = ws.name.clone();
@@ -362,6 +361,38 @@ async fn run_in(
     let text = serde_json::to_vec_pretty(&report)?;
     write_private(&layout.out.join("report.json"), &text)?;
     Ok(report)
+}
+
+/// Remove the state copy, oxid's database, the plans and the providers' schemas; the note says
+/// what could not be removed (the directory itself goes at the end).
+fn remove_state_copies(layout: &Layout) -> String {
+    let mut failed = Vec::new();
+    for d in [&layout.state, &layout.oxid] {
+        if let Err(e) = std::fs::remove_dir_all(d) {
+            failed.push(format!("{} ({e})", d.display()));
+        }
+    }
+    for e in std::fs::read_dir(&layout.out)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if e.file_name() != "report.json" {
+            if let Err(err) = std::fs::remove_file(e.path()) {
+                failed.push(format!("{} ({err})", e.path().display()));
+            }
+        }
+    }
+    match failed.is_empty() {
+        true => "agent mode: the state copy, oxid's copy and the plans were removed before the \
+                 report was written"
+            .into(),
+        false => format!(
+            "agent mode: these could not be removed before the report was written (the \
+             directory is removed at the end): {}",
+            failed.join(", ")
+        ),
+    }
 }
 
 /// The two plans of one round: oxid's and the reference's `show -json` documents.
@@ -500,6 +531,67 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
+/// verify's override file: named to sort after any user override file (OpenTofu merges them
+/// in lexical order, the last one winning).
+const OVERRIDE_FILE: &str = "zzzz_oxid_verify_override.tf";
+
+/// The names a user file may not take in the copy: ours, and the forms that would shadow it.
+const OVERRIDE_NAMES: [&str; 4] = [
+    "zzzz_oxid_verify_override.tf",
+    "zzzz_oxid_verify_override.tofu",
+    "zzzz_oxid_verify_override.tf.json",
+    "zzzz_oxid_verify_override.tofu.json",
+];
+
+fn other_backend(what: String) -> anyhow::Error {
+    anyhow::anyhow!(
+        "verify refuses to run the reference: {what}, so OpenTofu would use the real backend, \
+         not verify's copy of the state. Remove the backend or cloud block from the override \
+         file (verify replaces the backend itself). Nothing was run."
+    )
+}
+
+/// The copied root, override files merged, names the local backend on `ours` and no `cloud`.
+fn refuse_other_backend(root: &Path, ours: &Path) -> Result<()> {
+    let parsed = crate::hcl::parse_directory(root)
+        .context("verify reads the copied configuration's backend before running OpenTofu")?;
+    let settings = parsed.terraform_settings;
+    if settings.as_ref().is_some_and(|t| t.cloud.is_some()) {
+        return Err(other_backend(
+            "the configuration has a `cloud` block".into(),
+        ));
+    }
+    match crate::configured_source(root, &[])? {
+        Some(crate::Configured::Local(s))
+            if s.get("path").and_then(|v| v.as_str()) == Some(&*ours.to_string_lossy()) =>
+        {
+            Ok(())
+        }
+        Some(crate::Configured::Backend(kind, _)) => Err(other_backend(format!(
+            "an override file sorting after {OVERRIDE_FILE} sets the backend to \"{kind}\""
+        ))),
+        _ => Err(other_backend(format!(
+            "an override file sorting after {OVERRIDE_FILE} changes the local backend's path"
+        ))),
+    }
+}
+
+/// After `init`: OpenTofu recorded the local backend on `ours` (`.terraform/terraform.tfstate`).
+fn refuse_initialized_backend(root: &Path, ours: &Path) -> Result<()> {
+    let recorded = read_json(&root.join(".terraform/terraform.tfstate"))?;
+    let kind = recorded.pointer("/backend/type").and_then(Value::as_str);
+    let path = recorded
+        .pointer("/backend/config/path")
+        .and_then(Value::as_str);
+    match (kind, path) {
+        (Some("local"), Some(p)) if p == ours.to_string_lossy() => Ok(()),
+        _ => Err(other_backend(format!(
+            "OpenTofu initialized the backend {} instead of verify's",
+            kind.unwrap_or("(none)")
+        ))),
+    }
+}
+
 /// The backend override: the local backend on the state copy, for both engines.
 fn override_tf(state: &Path) -> String {
     let hcl = |p: PathBuf| {
@@ -555,8 +647,8 @@ async fn reference_binary(
             reference::PINNED_VERSIONS.join(" or ")
         )));
     }
-    let bin = match named {
-        Some((p, _)) => p,
+    let (bin, unpacked_sha) = match named {
+        Some((p, _)) => (p, None),
         None => {
             let Some(version) = &args.reference_version else {
                 return Err(refused(format!(
@@ -565,7 +657,8 @@ async fn reference_binary(
                     reference::PINNED_VERSIONS.join(" or ")
                 )));
             };
-            download(cli, version).await?
+            let (bin, sha) = download(cli, version).await?;
+            (bin, Some(sha))
         }
     };
     // Absolute: each step runs in the copied tree. A bare name is looked up on PATH.
@@ -594,7 +687,10 @@ async fn reference_binary(
             )));
         }
     }
-    let sha256 = sha256_file(&bin)?;
+    let sha256 = match unpacked_sha {
+        Some(sha) => sha,
+        None => sha256_file(&bin)?,
+    };
     Ok((
         bin,
         Reference {
@@ -619,8 +715,9 @@ fn sha256_file(path: &Path) -> Result<String> {
 
 /// The pinned release `version`, downloaded once into `<-w>/reference/<version>/` and checked
 /// against its pin before it is unpacked; unpacked again from the checked archive every run.
-async fn download(cli: &Cli, version: &str) -> Result<PathBuf> {
+async fn download(cli: &Cli, version: &str) -> Result<(PathBuf, String)> {
     use sha2::Digest;
+    use std::io::Read as _;
     if !reference::PINNED_VERSIONS.contains(&version) {
         return Err(refused(format!(
             "OpenTofu {version} is not pinned: -reference-version takes {}",
@@ -642,15 +739,7 @@ async fn download(cli: &Cli, version: &str) -> Result<PathBuf> {
         _ => {
             let url = reference::archive_url(version, &target);
             eprintln!("  → Downloading OpenTofu {version} ({url})");
-            let resp = reqwest::get(&url)
-                .await
-                .and_then(|r| r.error_for_status())
-                .with_context(|| format!("Failed to download {url}"))?;
-            let b = resp
-                .bytes()
-                .await
-                .context("Failed to download OpenTofu")?
-                .to_vec();
+            let b = fetch(&url).await?;
             if !checked(&b) {
                 return Err(refused(format!(
                     "the download of OpenTofu {version} ({url}) does not match its pinned \
@@ -667,17 +756,56 @@ async fn download(cli: &Cli, version: &str) -> Result<PathBuf> {
     let mut entry = zip
         .by_name(exe)
         .with_context(|| format!("the OpenTofu archive has no {exe}"))?;
+    let mut unpacked = Vec::new();
+    std::io::Read::read_to_end(&mut (&mut entry).take(DOWNLOAD_CAP), &mut unpacked)
+        .context("Failed to unpack OpenTofu")?;
+    let sha256 = hex::encode(sha2::Sha256::digest(&unpacked));
     let bin = dir.join(exe);
     let _ = std::fs::remove_file(&bin);
-    let mut f = crate::private_fs::create_new(&bin)?;
-    std::io::copy(&mut entry, &mut f).context("Failed to unpack OpenTofu")?;
-    drop(f);
+    write_private(&bin, &unpacked)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
     }
-    Ok(bin)
+    Ok((bin, sha256))
+}
+
+/// The most a reference download, or its unpacked binary, may be.
+const DOWNLOAD_CAP: u64 = 150 * 1024 * 1024;
+
+/// `url`'s body, over https only (redirects too), with connect and overall deadlines and
+/// [`DOWNLOAD_CAP`].
+async fn fetch(url: &str) -> Result<Vec<u8>> {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() >= 10 {
+                a.error("too many redirects")
+            } else if a.url().scheme() != "https" {
+                a.error("redirect to a URL that is not https")
+            } else {
+                a.follow()
+            }
+        }))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .context("creating the HTTP client")?;
+    let mut resp = (http.get(url).send().await)
+        .and_then(|r| r.error_for_status())
+        .with_context(|| format!("Failed to download {url}"))?;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("Failed to download OpenTofu")? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > DOWNLOAD_CAP {
+            bail!(
+                "the download of {url} is over {} MiB",
+                DOWNLOAD_CAP / 1024 / 1024
+            );
+        }
+    }
+    Ok(body)
 }
 
 // ─── environment ────────────────────────────────────────────────────────────
@@ -700,6 +828,8 @@ fn base_env(tf_ws: &str, cache: &Path) -> Env {
             || k.starts_with("TF_STATE")
             || k.starts_with("TF_LOG")
             || k == "TF_DATA_DIR"
+            || k == "TF_REATTACH_PROVIDERS"
+            || k == "RUST_LOG"
             || k == "TF_WORKSPACE"
             || k == "OXID_WORKSPACE"
             || k.starts_with("OXID_DATABASE")
@@ -738,8 +868,9 @@ fn reference_env(tf_ws: &str, cache: &Path) -> Env {
     env
 }
 
-/// oxid's child: the key this process imported the copy with (`OXID_STATE_*`, not the old
-/// keys of a rotation), which only this oxid holds; never a database URL.
+/// oxid's child: the key this process imported the copy with (`OXID_STATE_*`, which
+/// `child_env` strips), since the temporary database is sealed with it; not the old keys of a
+/// rotation (`OXID_STATE_OLD_*`), which the copy was not sealed with. Never a database URL.
 fn oxid_env(tf_ws: &str, cache: &Path) -> Env {
     let mut env = base_env(tf_ws, cache);
     for (k, v) in std::env::vars_os() {
@@ -749,6 +880,11 @@ fn oxid_env(tf_ws: &str, cache: &Path) -> Env {
         }
     }
     env.extend(encryption_env());
+    // Not in agent mode: its `show -json` would refuse a plan with sensitive values, and only
+    // verify reads it (the report redacts them; in agent mode the plans are removed before the
+    // report is written). Verify itself was checked in agent mode before it got here.
+    env.remove(&OsString::from("OXID_AGENT_ID"));
+    env.insert("OXID_AGENT_DETECT".into(), "0".into());
     env
 }
 
@@ -764,7 +900,6 @@ fn plugin_cache(cli: &Cli) -> PathBuf {
 
 /// Run one step of an engine in `dir`, its output appended to `log` (stdout to `stdout` when
 /// given); a failure names the step and shows the log's end.
-#[allow(clippy::too_many_arguments)]
 async fn step(
     bin: &Path,
     args: &[OsString],
@@ -779,18 +914,24 @@ async fn step(
         Some(p) => crate::private_fs::create_new(p)?.into(),
         None => log_file.try_clone()?.into(),
     };
-    let status = tokio::process::Command::new(bin)
-        .args(args)
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
         .current_dir(dir)
         .env_clear()
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(log_file)
-        .kill_on_drop(true)
-        .status()
-        .await
+        .kill_on_drop(true);
+    // Its own process group, killed whole when the step is dropped (Ctrl-C, an error): the
+    // providers the engine started go with it.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("Failed to run {}", bin.display()))?;
+    let _group = Group(child.id());
+    let status = child.wait().await?;
     if status.success() {
         return Ok(());
     }
@@ -804,7 +945,70 @@ async fn step(
     )
 }
 
+/// A child's process group, killed when dropped (a no-op once the group is gone).
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.and_then(|p| i32::try_from(p).ok()) {
+            // SAFETY: kill has no memory preconditions; a negative pid names the group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 // ─── configuration tree ─────────────────────────────────────────────────────
+
+/// Notes on the `terraform_remote_state` data sources of `dirs` (design 0010, 8.1): one that
+/// may read this workspace's own source (both engines then read it), and one whose backend's
+/// credentials verify does not pass on (it fails in both engines).
+fn remote_state_notes(root: &Path, dirs: &[PathBuf]) -> Vec<String> {
+    use crate::config::types::{Expression, Value as Literal};
+    let source = match crate::configured_source(root, &[]) {
+        Ok(Some(crate::Configured::Backend(kind, _))) => kind,
+        _ => "local".to_string(),
+    };
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(config) = crate::hcl::parse_directory(dir) else {
+            continue;
+        };
+        let at = dir.strip_prefix(root).unwrap_or(dir).display().to_string();
+        let at = match at.as_str() {
+            "" => String::new(),
+            d => format!(" (in {d})"),
+        };
+        for d in config
+            .data_sources
+            .iter()
+            .filter(|d| d.resource_type == "terraform_remote_state")
+        {
+            let backend = match d.attributes.get("backend") {
+                Some(Expression::Literal(Literal::String(b))) => b.clone(),
+                _ => continue,
+            };
+            let name = format!("data.terraform_remote_state.{}{at}", d.name);
+            if backend == source {
+                out.push(format!(
+                    "{name} reads a \"{backend}\" backend, as this workspace's source is: if it \
+                     names this workspace's own state, both engines read the source (a read only)"
+                ));
+            }
+            if ["pg", "http", "azurerm", "gcs"].contains(&backend.as_str()) {
+                out.push(format!(
+                    "{name} reads a \"{backend}\" backend: verify passes neither engine that \
+                     backend's own credentials (PG_CONN_STR, TF_HTTP_USERNAME/PASSWORD, \
+                     ARM_ACCESS_KEY, ARM_SAS_TOKEN, GOOGLE_BACKEND_CREDENTIALS), so a read that \
+                     needs them fails in both"
+                ));
+            }
+        }
+    }
+    out
+}
 
 /// The root and every local module directory it calls, transitively (canonical).
 fn module_dirs(root: &Path) -> Vec<PathBuf> {
@@ -868,10 +1072,10 @@ fn copy_tree(
             "terraform.tfstate.backup",
             "terraform.tfstate.d",
             ".terraform.tfstate.lock.info",
-            "oxid_verify_override.tf",
         ];
         let skipped = [".terraform", ".oxid", ".git"].contains(&n.as_ref())
-            || (from == top && own_state.contains(&n.as_ref()));
+            || (from == top
+                && (own_state.contains(&n.as_ref()) || OVERRIDE_NAMES.contains(&n.as_ref())));
         if skipped {
             continue;
         }
@@ -969,6 +1173,11 @@ impl TempDir {
                     dir.path.display()
                 );
             }
+            // Who holds it: the sweep of another verify leaves a live one alone.
+            write_private(
+                &dir.path.join(PID_FILE),
+                std::process::id().to_string().as_bytes(),
+            )?;
             return Ok(dir);
         }
         bail!(
@@ -1014,6 +1223,27 @@ fn private_dir(path: &Path) -> bool {
     true
 }
 
+/// The file naming the pid of the verify that made the directory.
+const PID_FILE: &str = "pid";
+
+/// Whether the verify that made `dir` still runs (its pid file names a live process).
+fn held_by_live_process(dir: &Path) -> bool {
+    let pid = std::fs::read_to_string(dir.join(PID_FILE)).ok();
+    let Some(pid) = pid.and_then(|p| p.trim().parse::<i32>().ok()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// Remove this user's verify directories older than 24 hours (a killed verify's).
 fn sweep_stale(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
@@ -1030,7 +1260,7 @@ fn sweep_stale(parent: &Path) {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > day);
-        if old {
+        if old && !held_by_live_process(&path) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }

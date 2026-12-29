@@ -113,6 +113,9 @@ impl Project {
             &bin,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = version ]; then echo '{version_text}'; exit 0; fi\n\
+                 if [ \"$1\" = init ] && [ -n \"$FAKE_INIT_BACKEND\" ]; then mkdir -p .terraform; \
+                 printf '{{\"backend\":{{\"type\":\"%s\",\"config\":{{}}}}}}' \"$FAKE_INIT_BACKEND\" \
+                 > .terraform/terraform.tfstate; exit 0; fi\n\
                  env > '{d}'\necho \"args: $*\" >> '{d}'\nfind . >> '{d}'\nexit 3\n",
                 d = dump.display()
             ),
@@ -316,7 +319,10 @@ fn a_symlink_out_of_the_tree_is_skipped() {
     assert_eq!(exit, 1);
     let listed = p.dumped_env();
     assert!(listed.contains("./modules/child/inside.tf.txt"), "{listed}");
-    assert!(listed.contains("./oxid_verify_override.tf"), "{listed}");
+    assert!(
+        listed.contains("./zzzz_oxid_verify_override.tf"),
+        "{listed}"
+    );
     assert!(!listed.contains("./modules/child/etc"), "{listed}");
     assert!(
         !listed.contains("terraform.tfstate"),
@@ -490,5 +496,128 @@ fn an_accepted_file_is_read_and_a_stale_entry_warned() {
         std::fs::write(&accepted, "{").unwrap();
         let (exit, _, _) = p.verify(&args, &env);
         assert_eq!(exit, 1, "an unreadable accepted file is an error");
+    }
+}
+
+/// A user override file sorting after verify's, or a `cloud` block, would send the reference to
+/// the real backend: refused before `init` runs. One sorting before verify's loses to it.
+#[test]
+fn an_override_of_the_backend_is_refused_before_init() {
+    let s3 = "terraform {\n  backend \"s3\" {\n    bucket = \"b\"\n    key = \"k\"\n    region = \"eu-central-1\"\n  }\n}\n";
+    let cloud = "terraform {\n  cloud {\n    organization = \"o\"\n    workspaces {\n      name = \"w\"\n    }\n  }\n}\n";
+    let json = r#"{"terraform": {"backend": {"s3": {"bucket": "b", "key": "k", "region": "eu-central-1"}}}}"#;
+    for (file, body, says) in [
+        ("zzzzz_override.tf", s3, "\"s3\""),
+        ("zzzzz_override.tf.json", json, "\"s3\""),
+        ("zzzzz_override.tf", cloud, "`cloud` block"),
+    ] {
+        let p = Project::applied();
+        std::fs::write(p.dir.join(file), body).unwrap();
+        let bin = p.fake_tofu("OpenTofu v1.11.5");
+        let (exit, doc, out) = p.verify(&["-reference", bin.to_str().unwrap()], &[]);
+        assert_eq!(exit, 1, "{file}: {}", text(&out));
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("verify refuses to run the reference"),
+            "{file}: {doc}"
+        );
+        assert!(message.contains(says), "{file}: {doc}");
+        assert!(
+            p.dumped_env().is_empty(),
+            "{file}: the reference never ran init"
+        );
+        assert!(p.left().is_empty());
+    }
+    // Overrides sorting before verify's, and a file taking verify's own name, do not win.
+    let p = Project::applied();
+    std::fs::write(p.dir.join("zz_override.tf"), s3).unwrap();
+    std::fs::write(p.dir.join("oxid_verify_override.tofu"), s3).unwrap();
+    std::fs::write(p.dir.join("zzzz_oxid_verify_override.tofu"), s3).unwrap();
+    let bin = p.fake_tofu("OpenTofu v1.11.5");
+    let (exit, doc, _) = p.verify(&["-reference", bin.to_str().unwrap()], &[]);
+    assert_eq!(exit, 1);
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`init` failed"),
+        "{doc}"
+    );
+    let listed = p.dumped_env();
+    assert!(
+        listed.contains("./zzzz_oxid_verify_override.tf\n"),
+        "{listed}"
+    );
+    assert!(
+        !listed.contains("./zzzz_oxid_verify_override.tofu"),
+        "{listed}"
+    );
+}
+
+/// After `init`, the backend OpenTofu recorded must be verify's local one.
+#[test]
+fn a_backend_init_did_not_record_as_verifys_is_refused() {
+    let p = Project::applied();
+    let bin = p.fake_tofu("OpenTofu v1.11.5");
+    let (exit, doc, _) = p.verify(
+        &["-reference", bin.to_str().unwrap()],
+        &[("FAKE_INIT_BACKEND", "pg")],
+    );
+    assert_eq!(exit, 1, "{doc}");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("initialized the backend pg instead of verify's"),
+        "{doc}"
+    );
+    assert!(p.left().is_empty());
+}
+
+/// A `terraform_remote_state` of the source's backend kind is noted (both engines read it).
+#[test]
+fn a_remote_state_of_the_sources_kind_is_noted() {
+    for reference in references().into_iter().take(1) {
+        let p = Project::copied();
+        std::fs::write(
+            p.dir.join("other.tfstate"),
+            r#"{"version": 4, "terraform_version": "1.11.5", "serial": 1, "lineage": "l", "outputs": {}, "resources": []}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.dir.join("remote.tf"),
+            "data \"terraform_remote_state\" \"other\" {\n  backend = \"local\"\n  config = {\n    path = \"other.tfstate\"\n  }\n}\n",
+        )
+        .unwrap();
+        let p = {
+            let run = |args: &[&str]| {
+                let o = Command::new(&reference)
+                    .current_dir(&p.dir)
+                    .args(args)
+                    .env("TF_CLI_CONFIG_FILE", "/dev/null")
+                    .env("CHECKPOINT_DISABLE", "1")
+                    .env_remove("TF_WORKSPACE")
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{args:?}: {}", text(&o));
+            };
+            run(&["init", "-input=false", "-no-color"]);
+            run(&["apply", "-auto-approve", "-input=false", "-no-color"]);
+            let out = p.oxid(&["init"], &[]);
+            assert!(out.status.success(), "oxid init: {}", text(&out));
+            p
+        };
+        let accepted = fixture().join("accepted.json");
+        let args = [
+            "-reference",
+            &reference,
+            "-accepted",
+            accepted.to_str().unwrap(),
+        ];
+        let (exit, doc, out) = p.verify(&args, &[]);
+        assert_eq!(exit, 0, "{doc}\n{}", text(&out));
+        let notes = doc["notes"].to_string();
+        assert!(
+            notes.contains("data.terraform_remote_state.other reads a \\\"local\\\" backend"),
+            "{notes}"
+        );
     }
 }
