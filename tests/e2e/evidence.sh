@@ -15,23 +15,25 @@
 #                       OXID_TEST_PG_URL, the PostgreSQL cases too)
 #   OXID_BIN            the oxid binary tested (default: target/release/oxid)
 #   EVIDENCE_OUT        where to write (default: docs/evidence/<Cargo.toml version>.md)
-set -u
+set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -1)
 OXID_BIN=${OXID_BIN:-$REPO/target/release/oxid}
 OUT=${EVIDENCE_OUT:-$REPO/docs/evidence/$VERSION.md}
-WORK=$(mktemp -d -t oxid-evidence)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/oxid-evidence.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
+
+sha256() { if command -v shasum >/dev/null; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -c1-64; }
 
 missing() { echo "Not provided to this run (set \`$1\`)."; }
 
-# Embeds a file's Markdown with its headings moved two levels down.
+# Embeds a file's Markdown with its headings moved two levels down (not inside code fences).
 embed() {
   if [ ! -f "$1" ]; then echo "Input \`$1\` does not exist."; return; fi
-  echo "From \`$(basename "$1")\` (sha256 \`$(shasum -a 256 "$1" | cut -c1-16)\`):"
+  echo "From \`$(basename "$1")\` (sha256 \`$(sha256 "$1" | cut -c1-16)\`):"
   echo
-  sed 's/^#/###/' "$1"
+  awk '/^```/ { fence = !fence } !fence && /^#/ { $0 = "##" $0 } { print }' "$1"
 }
 
 corpus_summary() { # $1 reference, $2 results.csv
@@ -65,7 +67,8 @@ test_table() { # cargo test output on stdin
   echo "- Commit: $(git -C "$REPO" rev-parse HEAD)$(git -C "$REPO" diff --quiet HEAD 2>/dev/null || echo ' (with uncommitted changes)')"
   if [ -x "$OXID_BIN" ]; then echo "- oxid: $("$OXID_BIN" version 2>&1 | head -2 | tr '\n' ' ')(\`$OXID_BIN\`)"
   else echo "- oxid: no binary at \`$OXID_BIN\`"; fi
-  echo "- OpenTofu on PATH: $(tofu version 2>/dev/null | head -1 || echo none)"
+  if command -v tofu >/dev/null; then echo "- OpenTofu on PATH: $(tofu version 2>&1 | head -1)"
+  else echo "- OpenTofu on PATH: none"; fi
   echo
   echo "Every number below comes from the input named in its section, made by the command that"
   echo "section names. This report makes no speed claims."
@@ -80,7 +83,7 @@ test_table() { # cargo test output on stdin
     echo "| --- | ---: | --- |"
     for pair in $EVIDENCE_CORPUS; do
       ref=${pair%%=*} file=${pair#*=}
-      if [ -f "$file" ]; then corpus_summary "$ref" "$file"
+      if [ -f "$file" ]; then corpus_summary "$ref" "$file" || echo "| OpenTofu $ref | input \`$file\` is not a corpus results file | |"
       else echo "| OpenTofu $ref | input \`$file\` does not exist | |"; fi
     done
   else missing EVIDENCE_CORPUS; fi
@@ -113,7 +116,7 @@ test_table() { # cargo test output on stdin
     log="$WORK/tests.log"
     echo "[evidence] cargo test safe_concurrency_test crash_points_test ..." >&2
     (cd "$REPO" && cargo test --all-features --test safe_concurrency_test --test crash_points_test \
-      -- --test-threads=2) > "$log" 2>&1
+      -- --test-threads=2) > "$log" 2>&1 || true
     echo "\`cargo test --all-features --test safe_concurrency_test --test crash_points_test -- --test-threads=2\`,"
     echo "run by this script$([ -n "${OXID_TEST_PG_URL:-}" ] && echo ' with OXID_TEST_PG_URL set')."
   else
@@ -125,7 +128,7 @@ test_table() { # cargo test output on stdin
     echo "| --- | --- |"
     test_table < "$log"
     echo
-    grep '^test result:' "$log" | sed 's/^/    /'
+    { grep '^test result:' "$log" || true; } | sed 's/^/    /'
   else
     echo "No test results in the log (the build or the run failed):"
     echo
@@ -138,7 +141,12 @@ test_table() { # cargo test output on stdin
   echo "\`bench/run.sh\` (local providers only, no cloud); each file names its machine and commit."
   echo
   if [ -n "${EVIDENCE_BENCH:-}" ]; then
-    for f in $EVIDENCE_BENCH; do embed "$f"; echo; done
+    for f in $EVIDENCE_BENCH; do
+      echo "Not a speed claim: wall times of one machine, one configuration and one commit, shown"
+      echo "next to OpenTofu's on the same machine only to record what was measured."
+      echo
+      embed "$f"; echo
+    done
   else missing EVIDENCE_BENCH; fi
 
   echo
@@ -152,5 +160,5 @@ test_table() { # cargo test output on stdin
 } > "$WORK/report.md"
 
 mkdir -p "$(dirname "$OUT")"
-mv "$WORK/report.md" "$OUT"
+mv "$WORK/report.md" "$OUT" || { echo "cannot write $OUT" >&2; exit 1; }
 echo "wrote $OUT" >&2
