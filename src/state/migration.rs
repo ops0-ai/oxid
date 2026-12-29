@@ -258,6 +258,18 @@ fn sqlite_v6_marks(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+/// What this oxid may do with the database it opened (design 0010, 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaAccess {
+    ReadWrite,
+    /// A newer oxid's migrations (`versions`) allow this one to read only: writing needs oxid
+    /// `min_write` or later.
+    ReadOnly {
+        versions: Vec<i64>,
+        min_write: String,
+    },
+}
+
 /// Fail if the database holds a version this binary does not know (written by a newer oxid,
 /// or by a build with a migration this one lacks).
 pub fn ensure_known(applied: &[i64]) -> Result<()> {

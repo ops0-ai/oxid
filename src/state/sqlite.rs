@@ -13,11 +13,12 @@ use super::keys;
 use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
 use super::migration;
 use super::models::*;
+use super::side_tables;
 
 /// SQLite-backed state store for local development and single-user workflows (on a local
 /// disk: a network file system can stall every call).
 pub struct SqliteBackend {
-    conn: Arc<Mutex<Connection>>,
+    pub(super) conn: Arc<Mutex<Connection>>,
     keys: KeyCache,
     /// The database file (none in memory): lock renewals open their own connection to it.
     path: Option<String>,
@@ -93,7 +94,7 @@ impl SqliteBackend {
     /// fires). A call that panicked leaves the connection usable (its transaction rolled back
     /// as it unwound): the poisoned lock is taken over. A caller that stops waiting (a
     /// timeout) does not stop the call.
-    async fn call<T: Send + 'static>(
+    pub(super) async fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -293,6 +294,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             let n = tx.execute(
                 "UPDATE workspaces SET pin_commit = ?1, pin_tree = ?2, pin_advance = ?3, updated_at = ?4
                  WHERE id = ?5 AND (?6 IS NULL OR (pin_commit = ?6 AND pin_advance))",
@@ -326,6 +328,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             tx.execute(
                 "UPDATE workspaces SET lineage = COALESCE(NULLIF(?1, ''), lineage), serial = MAX(serial, ?2), updated_at = ?3
                  WHERE id = ?4",
@@ -573,6 +576,7 @@ impl StateBackend for SqliteBackend {
                 .optional()?
                 .with_context(|| format!("No resource {resource_id} in state"))?;
             check_fence(&tx, &fence, [(target.0.as_str(), target.1.as_str())])?;
+            side_tables::sqlite_guard(&tx, target.0.as_str(), None, &fence)?;
             tx.execute(
                 "DELETE FROM resource_dependencies WHERE resource_id = ?1",
                 params![resource_id],
@@ -1043,6 +1047,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(r.workspace_id.as_str(), r.address.as_str())])?;
+            side_tables::sqlite_guard(&tx, r.workspace_id.as_str(), None, &fence)?;
             let version = upsert_checked(&tx, &r, expected_version)?;
             tx.commit()?;
             Ok(version)
@@ -1065,6 +1070,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             delete_checked(&tx, &ws, &address, expected_version)?;
             tx.commit()?;
             Ok(())
@@ -1086,6 +1092,7 @@ impl StateBackend for SqliteBackend {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let targets = moves.iter().flat_map(|m| [m.from.as_str(), m.to.as_str()]);
             check_fence(&tx, &fence, targets.map(|a| (workspace_id, a)))?;
+            side_tables::sqlite_guard(&tx, workspace_id, None, &fence)?;
             let mut versions = Vec::with_capacity(moves.len());
             for m in &moves {
                 let (module_path, resource_name, index_key) = move_target(&m.to)?;
@@ -1185,6 +1192,7 @@ impl StateBackend for SqliteBackend {
                 &fence,
                 [(op.workspace_id.as_str(), op.address.as_str())],
             )?;
+            side_tables::sqlite_guard(&tx, op.workspace_id.as_str(), op.run_id.as_deref(), &fence)?;
             insert_pending_op(&tx, &op)?;
             tx.commit()?;
             Ok(())
@@ -1232,6 +1240,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             let n = tx.execute(
                 "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2
                    AND (?3 OR action NOT IN ('deposed', 'replace-destroy'))",
@@ -1257,6 +1266,7 @@ impl StateBackend for SqliteBackend {
             // Gone: nothing to remove.
             if let Some((ws, address)) = target {
                 check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+                side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
                 tx.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
             }
             tx.commit()?;
@@ -1275,6 +1285,7 @@ impl StateBackend for SqliteBackend {
             };
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(c.workspace_id, c.address)])?;
+            side_tables::sqlite_guard(&tx, c.workspace_id, c.run_id, &fence)?;
             let version = write_change(&tx, &c)?;
             tx.commit()?;
             Ok(version)
@@ -1294,6 +1305,9 @@ impl StateBackend for SqliteBackend {
             let writes: Vec<BatchWrite<'_>> = writes.iter().map(OwnedWrite::borrow).collect();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, writes.iter().map(BatchWrite::target))?;
+            if let Some((ws, _)) = writes.first().map(BatchWrite::target) {
+                side_tables::sqlite_guard(&tx, ws, None, &fence)?;
+            }
             let mut out = Vec::with_capacity(writes.len());
             for w in &writes {
                 out.push(match w {
@@ -1344,6 +1358,7 @@ impl StateBackend for SqliteBackend {
                 &fence,
                 changes.iter().map(|(a, ..)| (workspace_id, a.as_str())),
             )?;
+            side_tables::sqlite_guard(&tx, workspace_id, run_id.as_deref(), &fence)?;
             if changes.is_empty() {
                 return Ok(vec![]);
             }
@@ -1386,6 +1401,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             let n = tx.execute(
                 "UPDATE resources SET provider_source = ?1, version = version + 1, updated_at = ?2
                  WHERE workspace_id = ?3 AND address = ?4 AND provider_source = ?5",
@@ -1446,6 +1462,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             conn.execute(
                 "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive, output_type)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1542,6 +1559,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             let n = conn.execute(
                 "DELETE FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2
                    AND output_name NOT IN (SELECT value FROM json_each(?3))",
@@ -1590,6 +1608,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             let now: i64 = conn.query_row(
                 "SELECT serial FROM workspaces WHERE id = ?1",
                 params![ws],
@@ -1636,6 +1655,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             conn.execute(
                 "DELETE FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2",
                 params![ws, module_path],
@@ -1649,21 +1669,24 @@ impl StateBackend for SqliteBackend {
 
     // ─── Runs ───────────────────────────────────────────────────────────────
 
-    async fn start_run(
+    async fn start_run_with_id(
         &self,
         workspace_id: &str,
+        run_id: &str,
         operation: &str,
         resources_planned: i32,
         provenance: &RunProvenance,
     ) -> Result<String> {
-        let (ws, operation, provenance) = (
+        let (ws, run_id, operation, provenance) = (
             workspace_id.to_string(),
+            run_id.to_string(),
             operation.to_string(),
             provenance.clone(),
         );
         self.call(move |conn| {
             Ok(insert_run(
                 conn,
+                Some(&run_id),
                 &ws,
                 &operation,
                 run_status::RUNNING,
@@ -1739,6 +1762,7 @@ impl StateBackend for SqliteBackend {
             }
             let inserted = insert_run(
                 conn,
+                None,
                 &ws,
                 &operation,
                 run_status::REFUSED,
@@ -1768,6 +1792,7 @@ impl StateBackend for SqliteBackend {
             conn.busy_timeout(std::time::Duration::ZERO)?;
             let inserted = insert_run(
                 conn,
+                None,
                 &ws,
                 PLAN_OPERATION,
                 run_status::SUCCEEDED,
@@ -1880,6 +1905,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), run_id.as_deref(), &fence)?;
             insert_history(
                 &tx,
                 &ws,
@@ -2051,6 +2077,7 @@ impl StateBackend for SqliteBackend {
         // One transaction: a row that fails fails the import, which then writes nothing.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_fence(&tx, &fence, [(workspace_id, WORKSPACE_LOCK_ADDRESS)])?;
+        side_tables::sqlite_guard(&tx, workspace_id, run_id.as_deref(), &fence)?;
         refuse_lineage_taken(&tx, workspace_id, &state)?;
         let rows: Vec<(String, String, String, String, String)> = tx
             .prepare(
@@ -2211,6 +2238,7 @@ impl StateBackend for SqliteBackend {
         // One transaction: a row that fails fails the sync, which then writes nothing.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_fence(&tx, &fence, [(workspace_id, WORKSPACE_LOCK_ADDRESS)])?;
+        side_tables::sqlite_guard(&tx, workspace_id, run_id, &fence)?;
         refuse_lineage_taken(&tx, workspace_id, &state)?;
         let adopt = resource_count(&tx, workspace_id)? == 0;
         for (address, r, instance) in state.instances() {
@@ -2409,6 +2437,57 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
+    // ─── Workspace migrations and recovery (side_tables.rs) ─────────────────
+
+    async fn migration_record(&self, workspace_id: &str) -> Result<Option<MigrationRecordRow>> {
+        self.side_migration_record(workspace_id).await
+    }
+
+    async fn put_migration_record(
+        &self,
+        row: &MigrationRecordRow,
+        expected_version: Option<i64>,
+    ) -> Result<i64> {
+        self.side_put_migration_record(row, expected_version).await
+    }
+
+    async fn recent_runners(&self, workspace_id: &str, since_secs: u64) -> Result<Vec<RunnerSeen>> {
+        self.side_recent_runners(workspace_id, since_secs).await
+    }
+
+    async fn older_client_seen(
+        &self,
+        workspace_id: &str,
+        since_secs: u64,
+    ) -> Result<Vec<ClientSighting>> {
+        self.side_older_client_seen(workspace_id, since_secs).await
+    }
+
+    async fn provenance_runs(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<(RunRecord, serde_json::Value)>> {
+        self.side_provenance_runs(workspace_id, key, limit).await
+    }
+
+    async fn plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>> {
+        self.side_plan_key(workspace_id).await
+    }
+
+    async fn all_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {
+        self.side_all_pending_ops(workspace_id).await
+    }
+
+    async fn locks_of(&self, workspace_id: &str) -> Result<Vec<Lock>> {
+        self.side_locks_of(workspace_id).await
+    }
+
+    async fn latest_encryption_event(&self, workspace_id: &str) -> Result<Option<EncryptionEvent>> {
+        self.side_latest_encryption_event(workspace_id).await
+    }
+
     // ─── Encryption at rest ─────────────────────────────────────────────────
 
     fn key_cache(&self) -> &KeyCache {
@@ -2583,6 +2662,7 @@ impl StateBackend for SqliteBackend {
                             // `oxid_reseal`: a lease lost between batches writes nothing more.
                             let holder = super::lock::process_holder();
                             check_fence(&tx, holder, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
+                            side_tables::sqlite_guard(&tx, ws.as_str(), None, holder)?;
                             tx.commit()?;
                         }
                         Ok((last, done))
@@ -3498,8 +3578,11 @@ fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
 /// The one INSERT of a run row, and the only write of its provenance columns (design 0006,
 /// 3.2). A run that is not `running` is recorded already completed; `refusal` is its error code
 /// and message. The JSON columns hold compact JSON text; `db_user` stays NULL.
+#[allow(clippy::too_many_arguments)]
 fn insert_run(
     conn: &Connection,
+    // None: a new UUID
+    id: Option<&str>,
     workspace_id: &str,
     operation: &str,
     status: &str,
@@ -3507,7 +3590,7 @@ fn insert_run(
     refusal: Option<(&str, &str)>,
     p: &RunProvenance,
 ) -> rusqlite::Result<String> {
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
     let now = SqliteBackend::now();
     let json = |v: &Option<serde_json::Value>| v.as_ref().map(|v| v.to_string());
     conn.execute(

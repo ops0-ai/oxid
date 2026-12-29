@@ -2,6 +2,7 @@ pub mod backend;
 pub mod backends;
 #[cfg(feature = "postgres")]
 pub mod bounded;
+pub mod commit_key;
 pub mod crypto;
 pub mod error;
 pub mod keys;
@@ -15,7 +16,9 @@ pub mod postgres_schema;
 pub mod query;
 pub mod remote;
 pub mod schema;
+pub mod side_tables;
 pub mod source;
 pub mod sqlite;
+pub mod sqlite_integrity;
 pub mod store;
 pub mod tofu_encryption;

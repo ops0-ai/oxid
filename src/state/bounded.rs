@@ -10,10 +10,13 @@
 //! `get_output`, `list_outputs`, `workspace_serial`, `get_latest_run`, `list_runs`, `get_runs`,
 //! `get_resource_history`, `query_raw`, `query_schema`, `list_providers`, `encryption_keys`,
 //! `workspace_has_state`, `holds_sealed_values`, `check_plain_sensitive_outputs`,
-//! `pgcrypto_outputs`; and `query_with_columns` (`oxid query`) within its own bound, since it
-//! sets its own `statement_timeout`. Everything else delegates unchanged: writes are bounded by
-//! `journal::bounded` and `bounded_call` (an unknown outcome stays `CommitUnknown`), and
-//! `initialize` and `migrate` set their own timeouts.
+//! `pgcrypto_outputs`, `integrity_check`, `migration_record`, `recent_runners`,
+//! `older_client_seen`, `provenance_runs`, `all_pending_ops`, `locks_of`,
+//! `latest_encryption_event`; and `query_with_columns` (`oxid query`) within its own bound,
+//! since it sets its own `statement_timeout`. Everything else delegates unchanged: writes are
+//! bounded by `journal::bounded` and `bounded_call` (an unknown outcome stays `CommitUnknown`),
+//! `initialize`, `initialize_read` and `migrate` set their own timeouts, and `plan_key` may
+//! write (a first key).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -24,10 +27,12 @@ use async_trait::async_trait;
 
 use super::backend::StateBackend;
 use super::crypto::{KeyCache, KeyRow, Reseal, ResealReport};
+use super::migration::SchemaAccess;
 use super::models::{
-    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, Origin, OutputValue, PendingOp,
-    Pin, RemoteReads, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision,
-    RunProvenance, RunRecord, RunWriter, SyncResult, Workspace,
+    BatchWrite, ChangeCommit, ClientSighting, EncryptionEvent, ImportResult, Lock, LockInfo,
+    MigrationRecordRow, Move, Origin, OutputValue, PendingOp, Pin, RemoteReads, ResourceFilter,
+    ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance, RunRecord, RunWriter,
+    RunnerSeen, SyncResult, Workspace,
 };
 
 /// Wrap a PostgreSQL backend so its reads are bounded.
@@ -81,6 +86,18 @@ impl StateBackend for Bounded {
 
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>> {
         self.0.migrate(dry_run).await
+    }
+
+    async fn initialize_read(&self) -> Result<()> {
+        self.0.initialize_read().await
+    }
+
+    fn schema_access(&self) -> SchemaAccess {
+        self.0.schema_access()
+    }
+
+    async fn integrity_check(&self) -> Result<Vec<String>> {
+        self.read(self.0.integrity_check()).await
     }
 
     async fn functions_update(&self) -> Result<Option<(i64, i64)>> {
@@ -522,6 +539,25 @@ impl StateBackend for Bounded {
             .await
     }
 
+    async fn start_run_with_id(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        operation: &str,
+        resources_planned: i32,
+        provenance: &RunProvenance,
+    ) -> Result<String> {
+        self.0
+            .start_run_with_id(
+                workspace_id,
+                run_id,
+                operation,
+                resources_planned,
+                provenance,
+            )
+            .await
+    }
+
     async fn complete_run(
         &self,
         run_id: &str,
@@ -684,6 +720,61 @@ impl StateBackend for Bounded {
 
     async fn list_providers(&self, workspace_id: &str) -> Result<Vec<(String, String, String)>> {
         self.read(self.0.list_providers(workspace_id)).await
+    }
+
+    // ─── Workspace migrations and recovery ──────────────────────────────────
+
+    async fn migration_record(&self, workspace_id: &str) -> Result<Option<MigrationRecordRow>> {
+        self.read(self.0.migration_record(workspace_id)).await
+    }
+
+    async fn put_migration_record(
+        &self,
+        row: &MigrationRecordRow,
+        expected_version: Option<i64>,
+    ) -> Result<i64> {
+        self.0.put_migration_record(row, expected_version).await
+    }
+
+    async fn recent_runners(&self, workspace_id: &str, since_secs: u64) -> Result<Vec<RunnerSeen>> {
+        self.read(self.0.recent_runners(workspace_id, since_secs))
+            .await
+    }
+
+    async fn older_client_seen(
+        &self,
+        workspace_id: &str,
+        since_secs: u64,
+    ) -> Result<Vec<ClientSighting>> {
+        self.read(self.0.older_client_seen(workspace_id, since_secs))
+            .await
+    }
+
+    async fn provenance_runs(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<(RunRecord, serde_json::Value)>> {
+        self.read(self.0.provenance_runs(workspace_id, key, limit))
+            .await
+    }
+
+    async fn plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>> {
+        self.0.plan_key(workspace_id).await
+    }
+
+    async fn all_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {
+        self.read(self.0.all_pending_ops(workspace_id)).await
+    }
+
+    async fn locks_of(&self, workspace_id: &str) -> Result<Vec<Lock>> {
+        self.read(self.0.locks_of(workspace_id)).await
+    }
+
+    async fn latest_encryption_event(&self, workspace_id: &str) -> Result<Option<EncryptionEvent>> {
+        self.read(self.0.latest_encryption_event(workspace_id))
+            .await
     }
 
     // ─── Encryption at rest ─────────────────────────────────────────────────

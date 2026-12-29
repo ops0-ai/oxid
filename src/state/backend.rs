@@ -3,10 +3,12 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use super::crypto::{KeyCache, KeyRow, Reseal, ResealReport};
+use super::migration::SchemaAccess;
 use super::models::{
-    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, Origin, OutputValue, PendingOp,
-    Pin, RemoteReads, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision,
-    RunProvenance, RunRecord, RunWriter, SyncResult, Workspace,
+    BatchWrite, ChangeCommit, ClientSighting, EncryptionEvent, ImportResult, Lock, LockInfo,
+    MigrationRecordRow, Move, Origin, OutputValue, PendingOp, Pin, RemoteReads, ResourceFilter,
+    ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance, RunRecord, RunWriter,
+    RunnerSeen, SyncResult, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -34,6 +36,24 @@ pub trait StateBackend: Send + Sync {
     /// create an empty SQLite file or PostgreSQL schema). Refuses a database written by a newer
     /// oxid (`StateError::SchemaTooNew`).
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>>;
+
+    /// Open for a command that changes no state: never migrates, never makes views or a schema
+    /// (design 0010, 4.4).
+    async fn initialize_read(&self) -> Result<()> {
+        self.initialize().await
+    }
+
+    /// Whether this oxid may write the database it opened: read-only when a newer oxid's
+    /// migration allows older ones to read only (design 0010, 4.2).
+    fn schema_access(&self) -> SchemaAccess {
+        SchemaAccess::ReadWrite
+    }
+
+    /// The SQLite file's integrity problems, as `PRAGMA integrity_check` lists them (none: it is
+    /// sound; design 0010, 10.6).
+    async fn integrity_check(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 
     /// PostgreSQL: the installed and this oxid's version of the write functions when `migrate`
     /// would install them again (no migration number: see `postgres_schema`), else `None`.
@@ -444,6 +464,27 @@ pub trait StateBackend: Send + Sync {
         operation: &str,
         resources_planned: i32,
         provenance: &RunProvenance,
+    ) -> Result<String> {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.start_run_with_id(
+            workspace_id,
+            &run_id,
+            operation,
+            resources_planned,
+            provenance,
+        )
+        .await
+    }
+
+    /// [`start_run`](Self::start_run) with the run's id given (a migration's stored run ids,
+    /// design 0010, 9.1). Returns it.
+    async fn start_run_with_id(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        operation: &str,
+        resources_planned: i32,
+        provenance: &RunProvenance,
     ) -> Result<String>;
 
     /// Complete an execution run; `error_code` says why a failed (or refused) run stopped, and
@@ -568,6 +609,58 @@ pub trait StateBackend: Send + Sync {
 
     /// List providers for a workspace.
     async fn list_providers(&self, workspace_id: &str) -> Result<Vec<(String, String, String)>>; // (id, source, version)
+
+    // ─── Workspace migrations and recovery (design 0010) ────────────────────
+    //
+    // Implemented in `side_tables.rs` for both backends. Records, like locks and runs, are not
+    // state and take no fence: they are compare and set.
+
+    /// The workspace's active migration record (none: no migration, or none stored yet).
+    async fn migration_record(&self, workspace_id: &str) -> Result<Option<MigrationRecordRow>>;
+
+    /// Insert or update `row` only if the stored record's version is `expected_version` (`None`:
+    /// none may exist); returns the new version. Fails `record_changed` on a mismatch and
+    /// `migration_precondition` on a state change `migration::record::allowed` refuses.
+    async fn put_migration_record(
+        &self,
+        row: &MigrationRecordRow,
+        expected_version: Option<i64>,
+    ) -> Result<i64>;
+
+    /// The oxid versions and hosts that started runs in the workspace in the last `since_secs`
+    /// (design 0010, 5.5).
+    async fn recent_runners(&self, workspace_id: &str, since_secs: u64) -> Result<Vec<RunnerSeen>>;
+
+    /// PostgreSQL: writes by an older oxid the write functions noted in the last `since_secs`
+    /// (SQLite: none).
+    async fn older_client_seen(
+        &self,
+        workspace_id: &str,
+        since_secs: u64,
+    ) -> Result<Vec<ClientSighting>>;
+
+    /// The workspace's runs whose `provenance_json` has `key`, newest first, of every operation,
+    /// with that entry.
+    async fn provenance_runs(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<(RunRecord, serde_json::Value)>>;
+
+    /// The workspace's plan commitment key when encryption is off (PostgreSQL, made on first
+    /// use; SQLite: none, it keeps a key file; design 0010, 12.4).
+    async fn plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>>;
+
+    /// Every journal row of the workspace, whoever holds a lock there (unlike
+    /// [`list_pending_ops`](Self::list_pending_ops)).
+    async fn all_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>>;
+
+    /// The workspace's unexpired locks.
+    async fn locks_of(&self, workspace_id: &str) -> Result<Vec<Lock>>;
+
+    /// The workspace's newest succeeded encryption event (design 0010, 12.1).
+    async fn latest_encryption_event(&self, workspace_id: &str) -> Result<Option<EncryptionEvent>>;
 
     // ─── Encryption at rest (design 0008, section 8) ────────────────────────
 

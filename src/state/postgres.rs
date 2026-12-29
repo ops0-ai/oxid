@@ -24,9 +24,9 @@ pub mod roles;
 /// Uses connection pooling via sqlx for concurrent access.
 /// Uses native Postgres types: JSONB, TIMESTAMPTZ, BOOLEAN.
 pub struct PostgresBackend {
-    pool: PgPool,
+    pub(super) pool: PgPool,
     /// The schema oxid's tables live in.
-    schema: String,
+    pub(super) schema: String,
     /// Role `oxid query` runs as when it exists (see [`Self::setup_query_role`]).
     query_role: String,
     /// `OXID_QUERY_DATABASE_URL`: `oxid query` logs in as the query role itself.
@@ -489,6 +489,16 @@ fn is_identifier(name: &str) -> bool {
 impl PostgresBackend {
     /// Connect to a PostgreSQL database and return a backend instance.
     pub async fn connect(connection_string: &str, schema: &str) -> Result<Self> {
+        Self::connect_with(connection_string, schema, true).await
+    }
+
+    /// [`Self::connect`]; `create_schema` is false for an open that changes no state (design
+    /// 0010, 4.4), which still creates a missing schema until `initialize_read` stops migrating.
+    pub async fn connect_with(
+        connection_string: &str,
+        schema: &str,
+        _create_schema: bool,
+    ) -> Result<Self> {
         // The schema name is interpolated into SQL and the URL, so allow identifiers only.
         if !schema.is_empty() && !is_identifier(schema) {
             anyhow::bail!(
@@ -1021,8 +1031,11 @@ impl PostgresBackend {
     /// PostgreSQL rejects NUL in TEXT and JSONB, so NULs in the provenance columns are dropped
     /// here too (the sanitizer should have removed them already); `holder` is stored as given,
     /// as before, because locks are matched by it.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_run(
         &self,
+        // None: a new UUID
+        id: Option<&str>,
         workspace_id: &str,
         operation: &str,
         status: &str,
@@ -1030,7 +1043,7 @@ impl PostgresBackend {
         refusal: Option<(&str, &str)>,
         p: &RunProvenance,
     ) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
         let text = |v: Option<&String>| v.map(|s| s.replace('\0', ""));
         // `oxid_begin_run` stamps `db_user` (the login) itself, never from here.
         let run = serde_json::json!({
@@ -3038,14 +3051,16 @@ impl StateBackend for PostgresBackend {
 
     // ─── Runs ───────────────────────────────────────────────────────────────
 
-    async fn start_run(
+    async fn start_run_with_id(
         &self,
         workspace_id: &str,
+        run_id: &str,
         operation: &str,
         resources_planned: i32,
         provenance: &RunProvenance,
     ) -> Result<String> {
         self.insert_run(
+            Some(run_id),
             workspace_id,
             operation,
             run_status::RUNNING,
@@ -3085,6 +3100,7 @@ impl StateBackend for PostgresBackend {
         message: &str,
     ) -> Result<String> {
         self.insert_run(
+            None,
             workspace_id,
             operation,
             run_status::REFUSED,
@@ -3102,6 +3118,7 @@ impl StateBackend for PostgresBackend {
         resources_planned: i32,
     ) -> Result<String> {
         self.insert_run(
+            None,
             workspace_id,
             PLAN_OPERATION,
             run_status::SUCCEEDED,
@@ -3794,6 +3811,57 @@ impl StateBackend for PostgresBackend {
         .await
         .map_err(write_error)?;
         Ok(())
+    }
+
+    // ─── Workspace migrations and recovery (side_tables.rs) ─────────────────
+
+    async fn migration_record(&self, workspace_id: &str) -> Result<Option<MigrationRecordRow>> {
+        self.side_migration_record(workspace_id).await
+    }
+
+    async fn put_migration_record(
+        &self,
+        row: &MigrationRecordRow,
+        expected_version: Option<i64>,
+    ) -> Result<i64> {
+        self.side_put_migration_record(row, expected_version).await
+    }
+
+    async fn recent_runners(&self, workspace_id: &str, since_secs: u64) -> Result<Vec<RunnerSeen>> {
+        self.side_recent_runners(workspace_id, since_secs).await
+    }
+
+    async fn older_client_seen(
+        &self,
+        workspace_id: &str,
+        since_secs: u64,
+    ) -> Result<Vec<ClientSighting>> {
+        self.side_older_client_seen(workspace_id, since_secs).await
+    }
+
+    async fn provenance_runs(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<(RunRecord, serde_json::Value)>> {
+        self.side_provenance_runs(workspace_id, key, limit).await
+    }
+
+    async fn plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>> {
+        self.side_plan_key(workspace_id).await
+    }
+
+    async fn all_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {
+        self.side_all_pending_ops(workspace_id).await
+    }
+
+    async fn locks_of(&self, workspace_id: &str) -> Result<Vec<Lock>> {
+        self.side_locks_of(workspace_id).await
+    }
+
+    async fn latest_encryption_event(&self, workspace_id: &str) -> Result<Option<EncryptionEvent>> {
+        self.side_latest_encryption_event(workspace_id).await
     }
 
     fn key_cache(&self) -> &KeyCache {

@@ -303,8 +303,12 @@ CREATE TABLE IF NOT EXISTS enforcement (
 
 /// The write functions (design 0008, 22.5), with `@S@` for oxid's schema: one batch, since
 /// PL/pgSQL bodies hold `;`. Installed by migration 13, and again whenever the database's bundle
-/// is older than [`PG_FUNCTIONS_VERSION`].
-pub const PG_FUNCTIONS_SQL: &str = include_str!("postgres_functions.sql");
+/// is older than [`PG_FUNCTIONS_VERSION`]. Version 4's functions are in a file of their own
+/// (design 0010, 4.5), which ends with its own grants.
+pub const PG_FUNCTIONS_SQL: &str = concat!(
+    include_str!("postgres_functions.sql"),
+    include_str!("postgres_functions_v4.sql")
+);
 
 /// The version of [`PG_FUNCTIONS_SQL`], apart from the migrations: raised whenever a body
 /// changes, so `migrate` installs the bodies again under the migration lock. No migration
