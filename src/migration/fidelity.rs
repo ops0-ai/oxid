@@ -69,10 +69,14 @@ impl FidelityReport {
 /// 7). An instance the import skipped (already in the workspace) is not compared.
 pub fn compare(state_json: &str, written: &Written) -> FidelityReport {
     let mut report = FidelityReport {
-        unknown: unknown_fields(state_json),
-        not_kept: not_kept(state_json),
         ..Default::default()
     };
+    // Parsed once: a state can be large.
+    let Ok(raw) = serde_json::from_str::<Value>(state_json) else {
+        return report;
+    };
+    report.unknown = unknown_in(&raw);
+    report.not_kept = not_kept(&raw);
     let Ok(state) = TfState::parse(state_json) else {
         return report;
     };
@@ -183,8 +187,8 @@ pub fn compare(state_json: &str, written: &Written) -> FidelityReport {
     }
 
     report.differences = diffs;
-    let depends = instances_of(state_json)
-        .any(|(_, _, i)| i["dependencies"].as_array().is_some_and(|d| !d.is_empty()));
+    let depends = instances_of(&raw)
+        .any(|(_, i)| i["dependencies"].as_array().is_some_and(|d| !d.is_empty()));
     if depends {
         report.notes.push(
             "dependencies are not compared: oxid keeps none on import and writes them from the \
@@ -248,9 +252,11 @@ const OUTPUT_FIELDS: &[&str] = &["value", "type", "sensitive"];
 /// The fields of the state `state_json` that oxid does not read, by path (`-strict-fidelity`
 /// refuses them). The JSON, not a parsed `TfState`, which drops what it does not know.
 pub fn unknown_fields(state_json: &str) -> Vec<String> {
-    let Ok(v) = serde_json::from_str::<Value>(state_json) else {
-        return Vec::new();
-    };
+    serde_json::from_str::<Value>(state_json).map_or_else(|_| Vec::new(), |v| unknown_in(&v))
+}
+
+/// [`unknown_fields`] of the parsed state `v`.
+fn unknown_in(v: &Value) -> Vec<String> {
     let known = |fields: &[&str], not_kept: &[(&str, &str)], k: &str| {
         fields.contains(&k) || not_kept.iter().any(|(n, _)| *n == k)
     };
@@ -262,7 +268,7 @@ pub fn unknown_fields(state_json: &str) -> Vec<String> {
             }
         }
     };
-    unknown(&v, STATE_FIELDS, STATE_NOT_KEPT, "");
+    unknown(v, STATE_FIELDS, STATE_NOT_KEPT, "");
     for o in v["outputs"]
         .as_object()
         .into_iter()
@@ -284,21 +290,19 @@ pub fn unknown_fields(state_json: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// The fields of `state_json` oxid reads and does not keep, each with the first address that
+/// The fields of the state `v` oxid reads and does not keep, each with the first address that
 /// has it and why.
-fn not_kept(state_json: &str) -> Vec<String> {
+fn not_kept(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(v) = serde_json::from_str::<Value>(state_json) {
-        for (field, why) in STATE_NOT_KEPT {
-            if v.get(field).is_some_and(|f| !f.is_null()) {
-                out.push(format!("{field}: {why}"));
-            }
+    for (field, why) in STATE_NOT_KEPT {
+        if v.get(field).is_some_and(|f| !f.is_null()) {
+            out.push(format!("{field}: {why}"));
         }
     }
     for (field, why) in INSTANCE_NOT_KEPT {
-        let with: Vec<String> = (instances_of(state_json))
-            .filter(|(_, _, i)| i.get(field).is_some_and(|f| !f.is_null() && f != false))
-            .map(|(r, k, _)| address_of(&r, &k))
+        let with: Vec<String> = (instances_of(v))
+            .filter(|(_, i)| i.get(field).is_some_and(|f| !f.is_null() && f != false))
+            .map(|(r, i)| address_of(r, &i["index_key"]))
             .collect();
         if let Some(first) = with.first() {
             let more = if with.len() > 1 { ", ..." } else { "" };
@@ -311,16 +315,10 @@ fn not_kept(state_json: &str) -> Vec<String> {
     out
 }
 
-/// Each instance of `state_json` as JSON with its resource and index key.
-fn instances_of(state_json: &str) -> impl Iterator<Item = (Value, Value, Value)> {
-    let v: Value = serde_json::from_str(state_json).unwrap_or_default();
-    let resources = v["resources"].as_array().cloned().unwrap_or_default();
-    resources.into_iter().flat_map(|r| {
-        let instances = r["instances"].as_array().cloned().unwrap_or_default();
-        instances
-            .into_iter()
-            .map(move |i| (r.clone(), i["index_key"].clone(), i))
-    })
+/// Each instance of the state `v` as JSON with its resource.
+fn instances_of(v: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+    (v["resources"].as_array().into_iter().flatten())
+        .flat_map(|r| (r["instances"].as_array().into_iter().flatten()).map(move |i| (r, i)))
 }
 
 /// A resource instance's address from its JSON (for messages).

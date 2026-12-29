@@ -289,17 +289,25 @@ pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
     print!("{}", report.text());
     crate::cli_json::emit(&report);
     if let Some(path) = &args.bundle {
-        let secrets: Vec<String> = match &configured {
-            Configured::Backend(_, s) | Configured::Local(s) => (s.iter())
-                .filter(|(k, _)| bundle::credential_name(k))
-                .filter_map(|(_, v)| v.as_str().map(str::to_string))
-                .collect(),
-        };
+        let (Configured::Backend(_, s) | Configured::Local(s)) = &configured;
+        let mut secrets = Vec::new();
+        credentials_in(s, &mut secrets);
         bundle::write(cli, path, &report, &secrets).await?;
     }
     match report.ready() {
         true => Ok(()),
         false => Err(crate::ExitStatus(2).into()),
+    }
+}
+
+/// The string values of `settings` (nested blocks too) whose key names a credential.
+fn credentials_in(settings: &Settings, out: &mut Vec<String>) {
+    for (k, v) in settings {
+        match v {
+            serde_json::Value::String(s) if bundle::credential_name(k) => out.push(s.clone()),
+            serde_json::Value::Object(o) => credentials_in(o, out),
+            _ => {}
+        }
     }
 }
 
