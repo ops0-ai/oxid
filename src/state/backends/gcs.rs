@@ -5,7 +5,8 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 
-use super::{text, Read, Settings};
+use super::{text, Read, Settings, Stat};
+use crate::state::source::SourceVersion;
 
 const READ_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_only";
 
@@ -18,28 +19,38 @@ pub fn object_name(settings: &Settings, workspace: &str) -> String {
     }
 }
 
-pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
-    // `kms_encryption_key` only says how tofu writes: reads decrypt on the server side.
-    let Some(bucket) = text(settings, "bucket") else {
-        bail!("backend \"gcs\": `bucket` is not set");
-    };
-    let object = object_name(settings, workspace);
-    let source = format!("gs://{bucket}/{object}");
+/// The JSON API's `.../b/` URL (`storage_custom_endpoint` or Google's), https only.
+fn buckets_url(settings: &Settings) -> Result<reqwest::Url> {
     let base = text(settings, "storage_custom_endpoint")
         .unwrap_or("https://storage.googleapis.com/storage/v1/")
         .trim_end_matches('/')
         .to_string();
-    let mut url = reqwest::Url::parse(&format!("{base}/b/"))
+    let url = reqwest::Url::parse(&format!("{base}/b/"))
         .context("backend \"gcs\": `storage_custom_endpoint` is not a URL")?;
     // The Google token never goes out unencrypted.
     if url.scheme() != "https" && !super::test_plain_http() {
         bail!("backend \"gcs\": `storage_custom_endpoint` must be an https URL");
     }
+    Ok(url)
+}
+
+/// The bucket, the object of `workspace`'s state, its `gs://` name and its JSON API URL.
+fn target<'a>(settings: &'a Settings, workspace: &str) -> Result<(&'a str, String, reqwest::Url)> {
+    let Some(bucket) = text(settings, "bucket") else {
+        bail!("backend \"gcs\": `bucket` is not set");
+    };
+    let object = object_name(settings, workspace);
+    let source = format!("gs://{bucket}/{object}");
+    let mut url = buckets_url(settings)?;
     url.path_segments_mut()
         .map_err(|_| anyhow::anyhow!("backend \"gcs\": bad endpoint"))?
         .pop_if_empty()
         .extend([bucket, "o", &object]);
-    url.set_query(Some("alt=media"));
+    Ok((bucket, source, url))
+}
+
+/// GET `url` with the Google token and the customer-supplied `encryption_key` when set.
+async fn get(settings: &Settings, url: reqwest::Url, source: &str) -> Result<reqwest::Response> {
     let token = crate::cloud_auth::gcp::access_token(settings, &[READ_SCOPE])
         .await
         .context("backend \"gcs\": no Google credentials")?;
@@ -55,32 +66,30 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
             .header("x-goog-encryption-key", key)
             .header("x-goog-encryption-key-sha256", b64.encode(sha));
     }
-    let resp = req
-        .send()
+    req.send()
         .await
-        .with_context(|| format!("backend \"gcs\": reading {source} failed"))?;
+        .with_context(|| format!("backend \"gcs\": reading {source} failed"))
+}
+
+/// A 404 or a refusal of `source`: `Missing` only for a missing object ("No such object:
+/// ...", or the XML API's NoSuchKey); a missing bucket, as in OpenTofu ("bucket doesn't
+/// exist"), and a refusal are `Denied`; any other answer an error, failing closed. Told apart
+/// by the answer's text: a bucket lookup would need storage.buckets.get, which object roles
+/// lack.
+async fn not_read(resp: reqwest::Response, bucket: &str, source: &str) -> Result<Stat> {
     let status = resp.status();
-    let state = match status.as_u16() {
-        200 => Some(
-            crate::provider::registry::read_text_capped(resp, crate::provider::registry::MAX_LARGE)
-                .await
-                .context("backend \"gcs\": reading the state")?,
-        ),
-        // Only a missing object is no state ("No such object: ...", or the XML API's
-        // NoSuchKey); a missing bucket, as in OpenTofu ("bucket doesn't exist"), and any other
-        // 404 are errors, failing closed. Told apart by the answer's text: a bucket lookup
-        // would need storage.buckets.get, which object roles lack.
+    match status.as_u16() {
         404 => {
             let body = crate::provider::registry::read_text_capped(resp, 64 * 1024)
                 .await
                 .unwrap_or_default();
             if body.contains("No such object") || body.contains("NoSuchKey") {
-                None
+                Ok(Stat::Missing)
             } else if body.to_ascii_lowercase().contains("bucket does not exist") {
-                bail!(
-                    "backend \"gcs\": bucket \"{bucket}\" does not exist, so {source} cannot be \
-                     read. Nothing was imported."
-                );
+                Ok(Stat::Denied(format!(
+                    "backend \"gcs\": bucket \"{bucket}\" does not exist, so {source} cannot \
+                     be read. Nothing was imported."
+                )))
             } else {
                 bail!(
                     "backend \"gcs\": reading {source} returned {status} without saying the \
@@ -88,18 +97,71 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
                 );
             }
         }
-        401 | 403 => bail!(
+        401 | 403 => Ok(Stat::Denied(format!(
             "backend \"gcs\": reading {source} was refused ({status}): the credentials cannot \
              read this bucket"
-        ),
+        ))),
         _ => bail!("backend \"gcs\": reading {source} returned {status}"),
+    }
+}
+
+pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
+    // `kms_encryption_key` only says how tofu writes: reads decrypt on the server side.
+    let (bucket, source, mut url) = target(settings, workspace)?;
+    url.set_query(Some("alt=media"));
+    let resp = get(settings, url, &source).await?;
+    let (state, meta) = match resp.status().as_u16() {
+        200 => {
+            let meta = SourceVersion {
+                generation: (resp.headers().get("x-goog-generation"))
+                    .and_then(|g| g.to_str().ok())
+                    .map(str::to_string),
+                ..SourceVersion::default()
+            };
+            let body = crate::provider::registry::read_text_capped(
+                resp,
+                crate::provider::registry::MAX_LARGE,
+            )
+            .await
+            .context("backend \"gcs\": reading the state")?;
+            (Some(body).filter(|s| !s.trim().is_empty()), meta)
+        }
+        _ => match not_read(resp, bucket, &source).await? {
+            Stat::Denied(why) => bail!(why),
+            _ => (None, SourceVersion::default()),
+        },
     };
     Ok(Read {
-        state: state.filter(|s| !s.trim().is_empty()),
+        version: super::version_of(state.as_deref(), meta),
+        state,
         source,
         notes: Vec::new(),
-        version: None,
     })
+}
+
+/// The metadata of `workspace`'s state object (no `alt=media`, so never its body): its
+/// generation (design 0010, 5.6 and 6.1).
+pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
+    let (bucket, source, mut url) = target(settings, workspace)?;
+    url.set_query(Some("fields=generation"));
+    let resp = get(settings, url, &source).await?;
+    if resp.status().as_u16() != 200 {
+        return not_read(resp, bucket, &source).await;
+    }
+    let meta =
+        crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_JSON)
+            .await
+            .with_context(|| format!("backend \"gcs\": the metadata of {source}"))?;
+    // The JSON API gives the generation (an int64) as a string.
+    let generation = match &meta["generation"] {
+        serde_json::Value::String(g) => g.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => bail!("backend \"gcs\": the metadata of {source} has no generation"),
+    };
+    Ok(Stat::Found(SourceVersion {
+        generation: Some(generation),
+        ..SourceVersion::default()
+    }))
 }
 
 /// The Terraform workspaces other than `default` with state in this bucket: the
@@ -113,15 +175,7 @@ pub async fn workspaces(settings: &Settings) -> Result<Vec<String>> {
         true => String::new(),
         false => format!("{prefix}/"),
     };
-    let base = text(settings, "storage_custom_endpoint")
-        .unwrap_or("https://storage.googleapis.com/storage/v1/")
-        .trim_end_matches('/')
-        .to_string();
-    let mut url = reqwest::Url::parse(&format!("{base}/b/"))
-        .context("backend \"gcs\": `storage_custom_endpoint` is not a URL")?;
-    if url.scheme() != "https" && !super::test_plain_http() {
-        bail!("backend \"gcs\": `storage_custom_endpoint` must be an https URL");
-    }
+    let mut url = buckets_url(settings)?;
     url.path_segments_mut()
         .map_err(|_| anyhow::anyhow!("backend \"gcs\": bad endpoint"))?
         .pop_if_empty()

@@ -57,6 +57,20 @@ pub struct SourceVersion {
     pub serial: Option<u64>,
 }
 
+impl SourceVersion {
+    /// The version of a state body read: its SHA-256, lineage and serial (the reader adds what
+    /// its backend's response says).
+    pub fn of_body(state_json: &str) -> SourceVersion {
+        let (lineage, serial) = lineage_serial(state_json);
+        SourceVersion {
+            content_sha256: Some(hex::encode(Sha256::digest(state_json.as_bytes()))),
+            lineage,
+            serial,
+            ..SourceVersion::default()
+        }
+    }
+}
+
 impl Source {
     /// The source recorded in a run's `provenance_json`, if any.
     pub fn from_provenance(provenance: &serde_json::Value) -> Option<Source> {

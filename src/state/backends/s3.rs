@@ -7,7 +7,8 @@
 use anyhow::Context;
 use anyhow::{bail, Result};
 
-use super::{refuse_settings, text, Read, Settings};
+use super::{refuse_settings, text, Read, Settings, Stat};
+use crate::state::source::SourceVersion;
 
 /// The object key of `workspace`'s state.
 pub fn object_key(settings: &Settings, workspace: &str) -> String {
@@ -21,22 +22,30 @@ pub fn object_key(settings: &Settings, workspace: &str) -> String {
     }
 }
 
-pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
+/// The bucket and object key of `workspace`'s state, the settings checked.
+fn target<'a>(settings: &'a Settings, workspace: &str) -> Result<(&'a str, String)> {
     check_settings(settings)?;
     let Some(bucket) = text(settings, "bucket") else {
         bail!("backend \"s3\": `bucket` is not set (in the block or -backend-config)");
     };
-    let key = object_key(settings, workspace);
     if text(settings, "key").is_none() {
         bail!("backend \"s3\": `key` is not set (in the block or -backend-config)");
     }
+    Ok((bucket, object_key(settings, workspace)))
+}
+
+pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
+    let (bucket, key) = target(settings, workspace)?;
     let source = format!("s3://{bucket}/{key}");
-    let state = fetch(settings, bucket, &key).await?;
+    let (state, meta) = match fetch(settings, bucket, &key).await? {
+        Some((body, meta)) => (Some(body).filter(|s| !s.trim().is_empty()), meta),
+        None => (None, SourceVersion::default()),
+    };
     Ok(Read {
-        state: state.filter(|s| !s.trim().is_empty()),
+        version: super::version_of(state.as_deref(), meta),
+        state,
         source,
         notes: Vec::new(),
-        version: None,
     })
 }
 
@@ -62,7 +71,11 @@ fn go_duration(text: &str) -> Option<u64> {
 }
 
 #[cfg(feature = "aws")]
-async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<String>> {
+async fn fetch(
+    settings: &Settings,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<(String, SourceVersion)>> {
     let client = client(settings).await?;
     let resp = match client.get_object().bucket(bucket).key(key).send().await {
         Ok(r) => r,
@@ -77,6 +90,11 @@ async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<St
     if resp.content_length().is_some_and(|l| l > cap as i64) {
         return Err(too_large());
     }
+    let meta = SourceVersion {
+        etag: resp.e_tag().map(str::to_string),
+        version_id: resp.version_id().map(str::to_string),
+        ..SourceVersion::default()
+    };
     let (mut stream, mut body) = (resp.body, Vec::new());
     while let Some(chunk) = stream
         .try_next()
@@ -89,7 +107,35 @@ async fn fetch(settings: &Settings, bucket: &str, key: &str) -> Result<Option<St
         body.extend_from_slice(&chunk);
     }
     let state_json = String::from_utf8(body).context("S3 state file contains invalid UTF-8")?;
-    Ok(Some(state_json))
+    Ok(Some((state_json, meta)))
+}
+
+/// `HeadObject` on `workspace`'s state (design 0010, 5.6 and 6.1): its ETag and version id,
+/// never its body.
+#[cfg(feature = "aws")]
+pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
+    let (bucket, key) = target(settings, workspace)?;
+    let client = client(settings).await?;
+    match client.head_object().bucket(bucket).key(&key).send().await {
+        Ok(h) => Ok(Stat::Found(SourceVersion {
+            etag: h.e_tag().map(str::to_string),
+            version_id: h.version_id().map(str::to_string),
+            ..SourceVersion::default()
+        })),
+        Err(e) if e.as_service_error().is_some_and(|e| e.is_not_found()) => Ok(Stat::Missing),
+        Err(aws_sdk_s3::error::SdkError::ServiceError(s))
+            if matches!(s.raw().status().as_u16(), 401 | 403) =>
+        {
+            Ok(Stat::Denied(format!(
+                "reading s3://{bucket}/{key} was refused (HTTP {}): the credentials cannot \
+                 read this object (S3 also answers 403 for a missing object to a caller without \
+                 s3:ListBucket)",
+                s.raw().status().as_u16()
+            )))
+        }
+        Err(e) => Err(sdk_error(e))
+            .with_context(|| format!("Failed to read the metadata of s3://{bucket}/{key}")),
+    }
 }
 
 /// An S3 SDK error as its kind, and for an answer its HTTP status, code and message: never the
@@ -270,7 +316,16 @@ pub async fn workspaces(_settings: &Settings) -> Result<Vec<String>> {
 }
 
 #[cfg(not(feature = "aws"))]
-async fn fetch(_settings: &Settings, _bucket: &str, _key: &str) -> Result<Option<String>> {
+pub(super) async fn stat(settings: &Settings, _workspace: &str) -> Result<Stat> {
+    fetch(settings, "", "").await.map(|_| Stat::Missing)
+}
+
+#[cfg(not(feature = "aws"))]
+async fn fetch(
+    _settings: &Settings,
+    _bucket: &str,
+    _key: &str,
+) -> Result<Option<(String, SourceVersion)>> {
     bail!(
         "S3 backend support is not compiled in.\n\
          Rebuild with: cargo build --features aws\n\

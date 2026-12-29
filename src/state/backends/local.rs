@@ -51,11 +51,12 @@ pub async fn read_in(settings: &Settings, workspace: &str, base: &Path) -> Resul
         ),
         false => None,
     };
+    // An empty file (left by `tofu init -migrate-state`) holds no state.
+    let state = state.filter(|s| !s.trim().is_empty());
     Ok(Read {
-        // An empty file (left by `tofu init -migrate-state`) holds no state.
-        state: state.filter(|s| !s.trim().is_empty()),
+        version: super::version_of(state.as_deref(), Default::default()),
+        state,
         source,
         notes: Vec::new(),
-        version: None,
     })
 }
