@@ -52,3 +52,4 @@ Generated from `tests/capabilities.csv` by `tests/capability_matrix_test.rs` (`O
 | `plan:refresh_false_reads_data` | plan | tested | 1.11.5 | `plan_json_parity_test::test_refresh_off_reads_data_sources_as_tofu` |
 | `json_ui:ephemeral_messages` | json ui | tested | 1.11.5 | `ephemeral_resource_test::json_ephemeral_messages_match_tofu`, `ephemeral_resource_test::json_renew_is_reported` |
 | `provider:failure_classification` | providers | tested |  | `provider_failure_test::classified_at_each_provider_call`, `provider_failure_test::classified_at_start_and_install`, `provider_failure_test::retryable_from_the_status_never_the_text` |
+| `plan:drift_of_deleted_objects` | plan | tested | 1.11.5 | `plan_json_parity_test::test_drift_of_a_deleted_object_and_trigger_reason_match_tofu` |
