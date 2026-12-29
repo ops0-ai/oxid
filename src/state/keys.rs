@@ -2260,9 +2260,10 @@ async fn downgrade_evidence(
     {
         return Ok(Some((e.run_id.clone(), e.kid.clone())));
     }
-    // The newest run whose provenance details name a kid (`provenance.details.kid`; insertion
-    // order on SQLite, the server's clock on PostgreSQL). 0.11.4's disable runs name theirs,
-    // so a disable after it is that run.
+    // The newest run whose provenance details name a kid (`provenance.details.kid`, which
+    // `begin_run` in main.rs records on every state-writing run of an encrypted workspace and
+    // on 0.11.4's disable runs, before they remove the key; insertion order on SQLite, the
+    // server's clock on PostgreSQL). A disable after the last run naming a kid is that run.
     let Some((run, kid)) = (b.provenance_runs(ws, "kid", 1).await?)
         .into_iter()
         .find_map(|(run, kid)| Some((run, kid.as_str()?.to_string())))

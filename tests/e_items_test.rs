@@ -72,31 +72,55 @@ fn refused_sync(r: &Root) -> String {
     rows.into_iter().next().unwrap_or_default()
 }
 
-/// A workspace oxid took over from an http backend, with `terraform_data.a` and `.b`.
+/// The JSON document (or the UI stream's error diagnostic) a `-json` command printed.
+fn document(o: &std::process::Output) -> Value {
+    let out = String::from_utf8_lossy(&o.stdout);
+    let line = out.lines().rev().find(|l| l.trim_start().starts_with('{'));
+    let line = line.unwrap_or_else(|| panic!("no JSON in:\n{}", harness::text(o)));
+    serde_json::from_str(line).unwrap()
+}
+
+/// A workspace oxid took over from an http backend with `terraform_data.a` and `.b`, then
+/// applied twice (adding `.c`, then `.d`): every oxid write raises the workspace serial, so it
+/// is well above the backend's when the handback exports.
 fn taken_over(base: &std::path::Path, db: bool) -> (Store, Root) {
     let store = Store::new(Some(tfstate(base, &["a", "b"], "default")));
-    let r = Root::new(
-        base,
-        "app",
-        &format!("{}{}", store.backend(), config(&["a", "b"])),
-        db,
-    );
+    let tf = |names: &[&str]| format!("{}{}", store.backend(), config(names));
+    let r = Root::new(base, "app", &tf(&["a", "b"]), db);
     r.ok(&["init"]);
     r.ok(&["apply", "-auto-approve", "-take-over"]);
+    r.write("main.tf", &tf(&["a", "b", "c"]));
+    r.ok(&["apply", "-auto-approve"]);
+    r.write("main.tf", &tf(&["a", "b", "c", "d"]));
+    r.ok(&["apply", "-auto-approve"]);
     (store, r)
 }
+
+const ALL: [&str; 4] = [
+    "terraform_data.a",
+    "terraform_data.b",
+    "terraform_data.c",
+    "terraform_data.d",
+];
 
 // ─── The hand_back_pending rule of `oxid sync` (9.2, M4.4 ending) ───
 
 /// Terraform wrote instead of pushing, or pushed another state: refused, naming `handback
 /// -force`. Written on top of the push with objects that differ from oxid's: listed, refused
-/// (`source_differs`) until `-accept-source`, which a person passes.
+/// (`source_differs`, in the JSON document too) until `-accept-source`, which a person passes.
+/// A file or standard input never ends a handback.
 fn hand_back_refusals_and_accept_source(db: bool) {
     let base = tempfile::tempdir().unwrap();
     let (store, r) = taken_over(base.path(), db);
-    // Outside a handback `-accept-source` means nothing: refused, not ignored.
-    let t = r.fails(&["sync", "-accept-source"]);
-    assert!(t.contains("-accept-source is read only while"), "{t}");
+    // Outside a handback `-accept-source` means nothing: refused (`usage`), not ignored.
+    let o = r.run(&["sync", "-accept-source", "-json"], &[]);
+    assert!(!o.status.success());
+    let doc = document(&o);
+    assert_eq!(doc["error"]["code"], "usage", "{doc}");
+    assert!(doc["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("-accept-source is read only while"));
     hand_back(&r);
     // The handback's export (the `state export` run is exempt from the guard).
     let export = r.stdout(&["state", "export"]);
@@ -112,10 +136,6 @@ fn hand_back_refusals_and_accept_source(db: bool) {
             edited(&export, exported, |v| change_input(v, "a")),
             "the export's, with other content",
         ),
-        (
-            edited(&export, exported - 1, |_| {}),
-            &*format!("below the export's {exported}"),
-        ),
     ];
     for (pushed, why) in &cases {
         store.set(pushed);
@@ -129,6 +149,23 @@ fn hand_back_refusals_and_accept_source(db: bool) {
         assert_eq!(refused_sync(&r), "migration_in_progress");
         assert_eq!(r.last_write("default"), "apply");
     }
+    store.set(&edited(&export, exported - 1, |_| {}));
+    let t = r.fails(&["sync"]);
+    assert!(t.contains(&format!("below the export's {exported}")), "{t}");
+    assert!(t.contains("push the export first"), "{t}");
+    // The export itself, from a file or standard input: never ends the handback.
+    r.write("pushed.tfstate", &export);
+    let t = r.fails(&["sync", "pushed.tfstate"]);
+    assert!(
+        t.contains("only a sync from the backend it was imported from"),
+        "{t}"
+    );
+    let t = harness::fails(r.run_in(&["sync", "-"], &[], Some(&export)));
+    assert!(
+        t.contains("only a sync from the backend it was imported from"),
+        "{t}"
+    );
+    assert_eq!(r.last_write("default"), "apply");
     // Terraform applied on top of the push: `a` changed, `b` destroyed.
     let theirs = edited(&export, exported + 2, |v| {
         change_input(v, "a");
@@ -141,15 +178,33 @@ fn hand_back_refusals_and_accept_source(db: bool) {
         "{t}"
     );
     assert!(
-        t.contains("Terraform's state holds these otherwise than oxid: terraform_data.a"),
-        "{t}"
+        t.contains("Terraform's state holds these otherwise than oxid: terraform_data.a."),
+        "listed once:\n{t}"
     );
     assert!(t.contains("oxid sync -accept-source"), "{t}");
     assert_eq!(refused_sync(&r), "migration_precondition");
+    let o = r.run(&["sync", "-json"], &[]);
+    assert!(!o.status.success());
+    let doc = document(&o);
+    let d = &doc["error"]["details"];
+    assert_eq!(doc["error"]["code"], "migration_precondition", "{doc}");
+    assert_eq!(d["precondition"], "source_differs", "{doc}");
     assert_eq!(
-        r.addresses("default"),
-        ["terraform_data.a", "terraform_data.b"]
+        d["missing"],
+        serde_json::json!(["terraform_data.b"]),
+        "{doc}"
     );
+    assert_eq!(
+        d["differing"],
+        serde_json::json!(["terraform_data.a"]),
+        "{doc}"
+    );
+    assert_eq!(d["state"], "hand_back_pending", "{doc}");
+    assert!(
+        d["migration"].is_string() && d["since"].is_string(),
+        "{doc}"
+    );
+    assert_eq!(r.addresses("default"), ALL);
     // An agent may not decide that Terraform's view wins.
     let o = r.run(&["sync", "-accept-source"], &[("OXID_AGENT_ID", "bot")]);
     let t = harness::fails(o);
@@ -158,7 +213,10 @@ fn hand_back_refusals_and_accept_source(db: bool) {
     let t = r.ok(&["sync", "-accept-source"]);
     assert!(t.contains("Mirroring it (-accept-source)"), "{t}");
     assert!(t.contains("terraform_data.b"), "{t}");
-    assert_eq!(r.addresses("default"), ["terraform_data.a"]);
+    assert_eq!(
+        r.addresses("default"),
+        ["terraform_data.a", "terraform_data.c", "terraform_data.d"]
+    );
     assert_eq!(r.last_write("default"), "sync");
 }
 
@@ -169,8 +227,10 @@ fn hand_back_sync_refuses_other_states_and_differences() {
     }
 }
 
-/// The export pushed as it is (same serial and content) is mirrored; so is a higher serial
-/// whose objects are oxid's (Terraform wrote on top of the push, changing nothing of them).
+/// After a take-over and two applies, the export pushed as it is (same serial and content) is
+/// mirrored, also when the configuration changed its sensitive marks since the export; so is
+/// a higher serial whose objects are oxid's (Terraform wrote on top of the push, changing
+/// nothing of them).
 fn hand_back_mirrors_the_push(db: bool, on_top: bool) {
     let base = tempfile::tempdir().unwrap();
     let (store, r) = taken_over(base.path(), db);
@@ -179,15 +239,24 @@ fn hand_back_mirrors_the_push(db: bool, on_top: bool) {
     let export = r.stdout(&["state", "export"]);
     let t = r.fails(&["sync"]);
     assert!(t.contains("below the export's"), "{t}");
+    // The configuration marks `a`'s input sensitive after the export: a fresh export would
+    // carry the mark, the pushed one does not.
+    let marked = format!(
+        "{}resource \"terraform_data\" \"a\" {{\n  input = sensitive(terraform.workspace)\n}}\n{}",
+        store.backend(),
+        config(&["b", "c", "d"])
+    );
+    r.write("main.tf", &marked);
+    // (Not exported again here: that export would be the one a sync compares with.)
+    assert!(!export.contains("sensitive_attributes\": [{"), "{export}");
     let bumped = serial(&export) + i64::from(on_top);
     store.set(&edited(&export, bumped, |_| {}));
-    let t = r.ok(&["sync"]);
-    assert!(!t.contains("warning:"), "{t}");
+    let o = r.run(&["sync", "-json"], &[]);
+    let t = harness::ok(o.clone());
+    assert!(!t.contains("warning: "), "{t}");
+    assert_eq!(document(&o)["workspace"], "default", "{t}");
     assert_eq!(r.last_write("default"), "sync");
-    assert_eq!(
-        r.addresses("default"),
-        ["terraform_data.a", "terraform_data.b"]
-    );
+    assert_eq!(r.addresses("default"), ALL);
 }
 
 #[test]
@@ -198,10 +267,80 @@ fn hand_back_sync_mirrors_the_pushed_export() {
     }
 }
 
+/// `state export` holds the workspace lock from its read to its serial's bump: an apply that
+/// starts meanwhile is refused `lock_held`.
+fn export_holds_the_lock(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let (_store, r) = taken_over(base.path(), db);
+    let mut env: Vec<(String, String)> = r.env.clone();
+    env.push(("OXID_TEST_FAULT".into(), "hang-start-run:run".into()));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oxid"));
+    cmd.current_dir(&r.dir)
+        .args(["-c", ".", "-w", r.state.to_str().unwrap()])
+        .args(["state", "export", "-out", "held.tfstate"])
+        .env("NO_COLOR", "1")
+        .env("OXID_AGENT_DETECT", "0")
+        .envs(env)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for var in common::CI_VARS {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let held = "SELECT CAST(count(*) AS TEXT) FROM resource_locks WHERE resource_address = \
+                '__workspace__'";
+    let start = std::time::Instant::now();
+    while r.query(held)[0] == "0" {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no lock taken"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // An apply with a change to make (one with none takes no lock).
+    let tf = r.read("main.tf");
+    r.write("main.tf", &format!("{tf}{}", config(&["e"])));
+    let o = r.run(&["apply", "-auto-approve", "-json"], &[]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!o.status.success());
+    let t = harness::text(&o);
+    assert!(t.contains("\"code\":\"lock_held\""), "{t}");
+}
+
+#[test]
+fn an_apply_during_an_export_is_refused_lock_held() {
+    for db in dbs() {
+        export_holds_the_lock(db);
+    }
+}
+
 // ─── The noop_plan stop of a cutover's take-over (9.1 step 6) ───
 
+/// A configuration with a plain data source and a check block's data source (both read at
+/// every plan, neither a change).
+const READS: &str = r#"
+terraform {
+  required_providers {
+    null = { source = "hashicorp/null", version = "3.2.4" }
+  }
+}
+data "null_data_source" "plain" {
+  inputs = { a = "b" }
+}
+check "reads" {
+  data "null_data_source" "scoped" {
+    inputs = { a = "b" }
+  }
+  assert {
+    condition     = data.null_data_source.scoped.outputs["a"] == "b"
+    error_message = "unexpected"
+  }
+}
+"#;
+
 fn cutover_take_over_must_be_a_no_op(db: &Db) {
-    let p = Project::new(db, &config(&["a"]));
+    let p = Project::new(db, &format!("{READS}{}", config(&["a"])));
     p.ok(&["init"]);
     p.ok(&["apply", "-auto-approve"]);
     let cutover = [("OXID_TEST_FAULT", "cutover:apply")];
@@ -214,6 +353,30 @@ fn cutover_take_over_must_be_a_no_op(db: &Db) {
         .flatten()
         .next()
     };
+    let resources = |p: &Project| {
+        p.query("SELECT address FROM resources WHERE address NOT LIKE 'data.%' ORDER BY address")
+    };
+    // Anything but a whole, refreshed plan made here: refused before it is applied.
+    p.ok(&["plan", "-out", "tfplan"]);
+    for args in [
+        &["apply", "-auto-approve", "tfplan"][..],
+        &["apply", "-auto-approve", "-refresh=false"],
+        &["apply", "-auto-approve", "-refresh-only"],
+        &["apply", "-auto-approve", "-target", "terraform_data.a"],
+        &["apply", "-auto-approve", "-exclude", "terraform_data.a"],
+        &["apply", "-auto-approve", "-replace", "terraform_data.a"],
+    ] {
+        let t = project::fails(p.run(args, &cutover));
+        assert!(
+            t.contains("must plan the whole configuration with refresh"),
+            "{args:?}:\n{t}"
+        );
+        assert_eq!(
+            refused(&p).as_deref(),
+            Some("migration_precondition"),
+            "{args:?}"
+        );
+    }
     // A resource change, then an output change alone: stopped before any provider applies.
     for (tf, changed) in [
         (config(&["a", "b"]), "terraform_data.b"),
@@ -222,19 +385,30 @@ fn cutover_take_over_must_be_a_no_op(db: &Db) {
             "output.o",
         ),
     ] {
-        p.write("main.tf", &tf);
+        p.write("main.tf", &format!("{READS}{tf}"));
         let t = project::fails(p.run(&["apply", "-auto-approve"], &cutover));
         assert!(t.contains("is not a no-op"), "{t}");
         assert!(t.contains(changed), "{changed}:\n{t}");
         assert!(t.contains("Nothing was applied"), "{t}");
         assert_eq!(refused(&p).as_deref(), Some("migration_precondition"));
-        let rows = p.query("SELECT address FROM resources ORDER BY address");
-        assert_eq!(rows, [Some("terraform_data.a".to_string())]);
+        assert_eq!(resources(&p), [Some("terraform_data.a".to_string())]);
+        // The UI stream's diagnostic carries the details.
+        let o = p.run(&["apply", "-auto-approve", "-json"], &cutover);
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let diag = out
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["diagnostic"]["code"] == "migration_precondition")
+            .unwrap_or_else(|| panic!("no diagnostic in:\n{out}"));
+        let d = &diag["diagnostic"]["details"];
+        assert_eq!(d["precondition"], "noop_plan", "{diag}");
+        assert_eq!(d["changes"], serde_json::json!([changed]), "{diag}");
     }
     // Without the cutover, the same apply goes ahead.
     let o = p.run(&["apply", "-auto-approve"], &[]);
     assert!(o.status.success(), "{}", project::text(&o));
-    // No change: the take-over is a run of its own, recorded as one.
+    // No change (the data sources and the check block only read): the take-over is a run of
+    // its own, recorded as one.
     project::ok(p.run(&["apply", "-auto-approve"], &cutover));
     let last = p.query(
         "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE operation = 'apply' AND status = \
@@ -248,6 +422,64 @@ fn cutover_take_over_must_be_a_no_op(db: &Db) {
 fn cutover_take_over_stops_on_any_change() {
     for db in dbs_projects() {
         cutover_take_over_must_be_a_no_op(&db);
+    }
+}
+
+/// A cutover's take-over of a mirror: refused unless it reads the object the final sync read;
+/// then recorded with the run id the cutover chose and the migration's id.
+fn cutover_take_over_reads_the_final_sync(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = Root::new(
+        base.path(),
+        "app",
+        &format!("{}{}", store.backend(), config(&["a"])),
+        db,
+    );
+    r.ok(&["init"]);
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let run = |version: &oxid::state::source::SourceVersion| {
+        serde_json::json!({
+            "run_id": run_id, "migration_id": "m-1", "source_version": version,
+        })
+        .to_string()
+    };
+    let read = oxid::state::source::SourceVersion::of_body(&store.get());
+    let other = oxid::state::source::SourceVersion::of_body("{}");
+    for (version, ok) in [(None, false), (Some(&other), false), (Some(&read), true)] {
+        let given = match version {
+            Some(v) => run(v),
+            None => serde_json::json!({ "run_id": run_id, "migration_id": "m-1" }).to_string(),
+        };
+        let env = [
+            ("OXID_TEST_FAULT", "cutover:apply"),
+            ("OXID_TEST_CUTOVER_RUN", given.as_str()),
+        ];
+        let o = r.run(&["apply", "-auto-approve"], &env);
+        let t = harness::text(&o);
+        assert_eq!(o.status.success(), ok, "{t}");
+        if !ok {
+            assert!(t.contains("is not the one the final sync read"), "{t}");
+            assert_eq!(r.last_write("default"), "sync");
+        }
+    }
+    let last = r.query(&format!(
+        "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE id = '{run_id}' AND operation = \
+         'apply' AND status = 'succeeded'"
+    ));
+    let p0: Value = serde_json::from_str(&last[0]).unwrap();
+    assert_eq!(
+        (&p0["take_over"], &p0["migration"]),
+        (&true.into(), &"m-1".into()),
+        "{p0}"
+    );
+    assert_eq!(r.last_write("default"), "apply");
+}
+
+#[test]
+fn cutover_take_over_reads_the_final_syncs_object_with_its_run_id() {
+    for db in dbs() {
+        cutover_take_over_reads_the_final_sync(db);
     }
 }
 
@@ -302,6 +534,76 @@ fn enable_rotate_key_and_rekey_record_event_runs() {
     }
 }
 
+/// A rotate-key that fails (no old key given) is recorded too, as a failed event.
+fn failed_encryption_event(db: &Db) {
+    let mut p = Project::new(db, &config(&["a"]));
+    p.set_env("OXID_STATE_PASSPHRASE", "first-passphrase-long-enough");
+    p.set_env("OXID_TEST_PBKDF2_ROUNDS", "1000");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.fails(&["state", "encryption", "rotate-key"]);
+    let rows = p.query(
+        "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE operation = 'plan' AND status \
+         = 'failed'",
+    );
+    let event = serde_json::from_str::<Value>(rows[0].as_deref().unwrap()).unwrap()
+        ["encryption_event"]
+        .clone();
+    assert_eq!(event["kind"], "rotate-key", "{event}");
+    assert_eq!(event["status"], "failed", "{event}");
+}
+
+#[test]
+fn a_failed_rotate_key_records_a_failed_event() {
+    for db in dbs_projects() {
+        failed_encryption_event(&db);
+    }
+}
+
+/// Every state-writing run of an encrypted workspace names its key (`details.kid`, design
+/// 0010, 16.2), so key rows removed by hand are refused at the next write
+/// (`encryption_downgrade`) without any encryption event.
+fn writes_name_their_kid(db: &Db) {
+    let mut p = Project::new(db, &config(&["a"]));
+    p.set_env("OXID_STATE_PASSPHRASE", "first-passphrase-long-enough");
+    p.set_env("OXID_TEST_PBKDF2_ROUNDS", "1000");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    let kid = p.query("SELECT kid FROM encryption_keys")[0]
+        .clone()
+        .unwrap();
+    let last = p.query(
+        "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE operation = 'apply' AND status = \
+         'succeeded' ORDER BY started_at DESC LIMIT 1",
+    );
+    let details: Value = serde_json::from_str(last[0].as_deref().unwrap()).unwrap();
+    assert_eq!(details["kid"], kid.as_str(), "{details}");
+    let events = p.query("SELECT count(*) FROM runs WHERE operation = 'plan'");
+    assert_eq!(events, [Some("0".to_string())], "no encryption event here");
+    p.exec("DELETE FROM encryption_keys");
+    p.write("main.tf", &config(&["a", "b"]));
+    let o = p.run(&["apply", "-auto-approve", "-json"], &[]);
+    let t = project::text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("\"code\":\"encryption_downgrade\""), "{t}");
+    assert!(t.contains(&kid), "{t}");
+    // And an `encryption disable` run names the key it removes.
+    p.ok(&["state", "encryption", "enable", "-auto-approve"]);
+    p.ok(&["state", "encryption", "disable", "-auto-approve"]);
+    let rows = p.query(
+        "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE operation = 'encryption disable'",
+    );
+    let details: Value = serde_json::from_str(rows[0].as_deref().unwrap()).unwrap();
+    assert!(details["kid"].is_string(), "{details}");
+}
+
+#[test]
+fn state_writing_runs_name_the_kid() {
+    for db in dbs_projects() {
+        writes_name_their_kid(&db);
+    }
+}
+
 // ─── details.provider_failure (11, M6.3) ───
 
 /// A provider that exits before its handshake: the error document of a `-json` command carries
@@ -340,6 +642,33 @@ fn error_document_carries_the_provider_failure() {
     );
     assert_eq!(f["stage"], "start", "{doc}");
     assert_eq!(f["retryable"], false, "{doc}");
+}
+
+/// A provider call of a resource that fails (an import's read past its deadline): the error
+/// document of `import -json` carries `details.provider_failure`, retryable.
+#[test]
+fn import_failure_carries_the_provider_failure() {
+    let p = Project::new(
+        &Db::Sqlite,
+        "terraform {\n  required_providers {\n    null = { source = \"hashicorp/null\", version = \"3.2.4\" }\n  }\n}\nresource \"null_resource\" \"a\" {}\n",
+    );
+    p.ok(&["init"]);
+    let o = p.run(
+        &["import", "-json", "null_resource.a", "x"],
+        &[
+            ("OXID_TEST_FAULT", "hang-rpc:ImportResourceState"),
+            ("OXID_PROVIDER_RPC_TIMEOUT", "1s"),
+        ],
+    );
+    assert!(!o.status.success(), "{}", project::text(&o));
+    let doc = document(&o);
+    let f = &doc["error"]["details"]["provider_failure"];
+    assert_eq!(f["stage"], "import", "{doc}");
+    assert_eq!(f["retryable"], true, "{doc}");
+    assert_eq!(
+        f["provider"], "registry.terraform.io/hashicorp/null",
+        "{doc}"
+    );
 }
 
 // ─── Help and docs (14) ───

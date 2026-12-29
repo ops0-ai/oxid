@@ -113,7 +113,11 @@ impl ErrorObject {
                 Some(serde_json::Value::Object(d))
             }
             (None, Some(f)) => Some(serde_json::json!({ "provider_failure": f })),
-            (details, _) => details,
+            // Details that are not an object are kept beside it, never dropped.
+            (Some(other), Some(f)) => {
+                Some(serde_json::json!({ "value": other, "provider_failure": f }))
+            }
+            (details, None) => details,
         };
         ErrorObject {
             code,
@@ -339,6 +343,17 @@ pub struct ImportTfstate {
     pub skipped: usize,
     pub warnings: Vec<String>,
     /// What the import kept of the state it read (design 0010, 7).
+    pub fidelity: crate::migration::fidelity::FidelityReport,
+}
+
+/// `sync`: what the sync wrote into the workspace.
+#[derive(Debug, Serialize)]
+pub struct Sync {
+    pub workspace: String,
+    pub updated: usize,
+    pub added: usize,
+    pub removed: usize,
+    /// What the sync kept of the state it read (design 0010, 7).
     pub fidelity: crate::migration::fidelity::FidelityReport,
 }
 
