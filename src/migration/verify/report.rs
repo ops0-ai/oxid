@@ -22,13 +22,15 @@ pub const VERIFY_REPORT: &str = "oxid-migration-verify";
 pub const REDACTED: &str = "(sensitive)";
 
 /// The sections of the plan JSON verify does not compare.
-pub const NOT_COMPARED: [&str; 6] = [
+pub const NOT_COMPARED: [&str; 7] = [
     "configuration",
     "planned_values (beyond schema versions)",
     "prior_state",
     "relevant_attributes",
     "checks",
     "variables",
+    // OpenTofu 1.12 writes it, oxid does not yet.
+    "resource identity (#137)",
 ];
 
 /// The counts of the report's addresses by status.
