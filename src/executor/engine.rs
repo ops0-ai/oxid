@@ -6383,27 +6383,8 @@ impl NodePlanner {
                     ephemeral_paths: Vec::new(),
                 };
 
-                // --refresh=false: skip data source cloud reads, use cached state
-                if !self.refresh {
-                    let cached = self.prior_states.get(address).map(|c| c.state.clone());
-                    return Ok(match cached {
-                        Some(cached) => {
-                            println!("{}: {}", address, "Using cached state".dimmed());
-                            let marks = self.prior_states.get(address);
-                            let marks = marks.map(|c| c.sensitive_attrs.clone());
-                            Some(read_change(Some(cached), None, marks.unwrap_or_default()))
-                        }
-                        None => {
-                            println!(
-                                "{}: {}",
-                                address,
-                                "Skipped (no cached state, use --refresh to read)".dimmed()
-                            );
-                            None
-                        }
-                    });
-                }
-
+                // Read with `-refresh=false` too, as OpenTofu does (#199): only managed
+                // resources skip refresh.
                 let data_ctx = self.instance_ctx(node);
                 let lc = &config.lifecycle;
                 if !self.destroy {

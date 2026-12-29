@@ -508,3 +508,73 @@ variable "c" {
         serde_json::from_str(&ok(oxid(dir.path(), &["show", "--json", "p2"]))).unwrap();
     assert_eq!(plan["variables"]["c"], json!({"value": "7"}));
 }
+
+#[allow(dead_code)]
+mod common;
+
+/// A local state whose output `v` is `value`.
+fn producer(value: &str) -> String {
+    format!(
+        r#"{{"version": 4, "terraform_version": "1.11.5", "serial": 1, "lineage": "aaaaaaaa-1111-2222-3333-444444444444", "outputs": {{"v": {{"value": "{value}", "type": "string"}}}}, "resources": []}}"#
+    )
+}
+
+const REFRESH_OFF: &str = r#"
+data "terraform_remote_state" "s" {
+  backend = "local"
+  config = {
+    path = "${path.module}/producer.tfstate"
+  }
+}
+resource "terraform_data" "use" {
+  input = data.terraform_remote_state.s.outputs.v
+}
+"#;
+
+/// #199 with `run` (an engine: args to exit code and text): apply, then `plan -refresh=false`
+/// plans nothing while the remote state is unchanged, and the update when it changed (the data
+/// source is read; only managed resources skip refresh).
+fn refresh_off_reads_data(dir: &Path, run: &dyn Fn(&[&str]) -> (i32, String)) -> Vec<i32> {
+    std::fs::write(dir.join("main.tf"), REFRESH_OFF).unwrap();
+    std::fs::write(dir.join("producer.tfstate"), producer("one")).unwrap();
+    assert_eq!(run(&["init"]).0, 0);
+    let (code, t) = run(&["apply", "-auto-approve"]);
+    assert_eq!(code, 0, "{t}");
+    let plan = ["plan", "-refresh=false", "-detailed-exitcode"];
+    let (same, t) = run(&plan);
+    assert_eq!(same, 0, "{t}");
+    std::fs::write(dir.join("producer.tfstate"), producer("two")).unwrap();
+    let (changed, t) = run(&plan);
+    assert!(t.contains(r#""one" -> "two""#), "{t}");
+    vec![same, changed]
+}
+
+#[test]
+fn test_refresh_off_reads_data_sources_as_tofu() {
+    let output = |o: Output| {
+        let t = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.code().unwrap_or(-1), t)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = refresh_off_reads_data(dir.path(), &|args| output(oxid(dir.path(), args)));
+    assert_eq!(ours, [0, 2]);
+    let Some(tofu) = common::require("tofu", "compares #199 with `tofu plan`") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = refresh_off_reads_data(dir.path(), &|args| {
+        let mut cmd = Command::new(&tofu);
+        cmd.current_dir(dir.path())
+            .args(args)
+            .args(["-input=false", "-no-color"])
+            .env("TF_IN_AUTOMATION", "1")
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null());
+        output(cmd.output().unwrap())
+    });
+    assert_eq!(ours, theirs);
+}

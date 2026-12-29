@@ -281,8 +281,8 @@ fn a_remote_sensitive_output_refuses_every_form_after_apply() {
         // Also after an apply of a saved plan, and one with refresh off.
         r.ok(&["apply", "p.tfplan"]);
         every_form_refused(&r, SECRET);
-        // Refresh off: no remote state read; `terraform_data.use` is unknown and fails.
-        drop(r.fails(&["apply", "-auto-approve", "-refresh=false"]));
+        // Refresh off: the remote state is still read (#199), as OpenTofu does.
+        r.ok(&["apply", "-auto-approve", "-refresh=false"]);
         every_form_refused(&r, SECRET);
     }
 }
@@ -385,7 +385,7 @@ fn no_sensitive_remote_output_or_no_remote_state_is_not_refused() {
     }
 }
 
-/// A plan made with `-refresh=false` skips the `terraform_remote_state` it cannot read, and its
+/// A plan made with `-refresh=false` (which reads the `terraform_remote_state`, #199), and its
 /// apply from the plan file kept what the plan recorded. Before, the apply rebuilt the plan's
 /// options with refresh on, recorded that nothing sensitive was read, and an imported copy of
 /// a secret was printed to the agent.
