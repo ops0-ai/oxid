@@ -1711,7 +1711,7 @@ fn edited_plan_revision_is_ignored(db: &Db) {
     let file = old.join("p.tfplan");
     let t = fails(w.run(&old, &["apply", "p.tfplan"]));
     assert!(t.contains("does not contain the pinned commit"), "{t}");
-    // Claim the pinned commit and recompute the hash.
+    // Claim the pinned commit and recompute the hash: the body's MAC still refuses it.
     use sha2::Digest;
     let mut v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -1723,8 +1723,7 @@ fn edited_plan_revision_is_ignored(db: &Db) {
     v["body"] = body.into();
     std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
     let t = fails(w.run(&old, &["apply", "p.tfplan"]));
-    assert!(t.contains("does not contain the pinned commit"), "{t}");
-    assert_eq!(w.refused_code(&old), "pin_not_satisfied");
+    assert!(t.contains("its MAC does not check"), "{t}");
     let r = w.query(
         &main,
         "SELECT config_commit FROM resources WHERE address = 'terraform_data.r'",
