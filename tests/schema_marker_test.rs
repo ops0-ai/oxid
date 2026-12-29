@@ -296,6 +296,16 @@ fn read_only_database_reads_but_refuses_writes() {
         p.ok(&["apply", "-auto-approve"]);
         if db.is_pg() {
             p.ok(&["state", "setup-query-role"]);
+            // PostgreSQL keeps the plan key in plan_keys: none yet, and making one is a write.
+            craft(&p, Some(&marker(this(), &next_patch())));
+            let t = p.fails(&["plan", "-out=p.plan"]);
+            assert!(
+                t.contains("no plan key yet, and none can be made on a read-only database"),
+                "{t}"
+            );
+            assert!(t.contains(READ_ONLY), "{t}");
+            uncraft(&p);
+            p.ok(&["plan", "-out=p.plan"]);
         }
         craft(&p, Some(&marker(this(), &next_patch())));
         p.write("main.tf", CHANGED);

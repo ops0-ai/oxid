@@ -955,7 +955,20 @@ impl PostgresBackend {
         .await
         .map_err(|e| pg_side_error(e, workspace_id, None))?;
         if key.is_none() {
-            access.refuse_write()?;
+            if let Err(e) = access.refuse_write() {
+                // Name the write refused: the key, not the plan (an existing key is read).
+                return Err(match e.downcast::<Refused>() {
+                    Ok(mut r) => {
+                        r.message = format!(
+                            "This workspace has no plan key yet, and none can be made on a \
+                             read-only database. {}",
+                            r.message
+                        );
+                        r.into()
+                    }
+                    Err(e) => e,
+                });
+            }
             return Err(Refused::error(
                 "write_not_permitted",
                 "This workspace has no plan key yet, and this database login may not make one: \
