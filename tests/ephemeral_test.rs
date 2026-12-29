@@ -42,7 +42,10 @@ impl Db {
                 let mut all = Vec::new();
                 for e in std::fs::read_dir(dir.join(".oxid")).unwrap().flatten() {
                     if e.file_name().to_string_lossy().starts_with("oxid.db") {
-                        all.extend(std::fs::read(e.path()).unwrap());
+                        // The plan key directory (`oxid.db.plan-keys`) holds no state.
+                        if e.path().is_file() {
+                            all.extend(std::fs::read(e.path()).unwrap());
+                        }
                     }
                 }
                 all

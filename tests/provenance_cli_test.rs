@@ -112,7 +112,10 @@ impl Db {
                 for e in std::fs::read_dir(dir.join(".oxid")).unwrap().flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
                     if name.starts_with("oxid.db") {
-                        all.extend(std::fs::read(e.path()).unwrap());
+                        // The plan key directory (`oxid.db.plan-keys`) holds no state.
+                        if e.path().is_file() {
+                            all.extend(std::fs::read(e.path()).unwrap());
+                        }
                     }
                 }
                 all
@@ -506,6 +509,23 @@ fn saved_plan_mismatch_records_the_plan(db: &Db) {
     let body = body.to_string();
     use sha2::Digest;
     let sha = hex::encode(sha2::Sha256::digest(body.as_bytes()));
+    // MACed with the workspace's plan key, as the other version's own key would have.
+    let key = match db {
+        Db::Sqlite => {
+            let keys = d.join(".oxid/oxid.db.plan-keys");
+            let entry = std::fs::read_dir(keys).unwrap().flatten().next().unwrap();
+            std::fs::read(entry.path()).unwrap()
+        }
+        _ => {
+            let k = db.rows(d, "SELECT encode(key, 'hex') AS k FROM plan_keys");
+            hex::decode(k[0]["k"].as_str().unwrap()).unwrap()
+        }
+    };
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+    mac.update(b"body\0");
+    mac.update(body.as_bytes());
+    file["body_mac"] = json!(hex::encode(mac.finalize().into_bytes()));
     file["body"] = json!(body);
     file["sha256"] = json!(sha);
     std::fs::write(d.join("old.bin"), file.to_string()).unwrap();
@@ -537,6 +557,12 @@ fn plan_row_missing(db: &Db) {
     }
     ok(&oxid(db, &a, &["plan", "-out", "p.bin"], &refs(&pr)));
     std::fs::copy(a.join("p.bin"), b.join("p.bin")).unwrap();
+    // On SQLite the plan's key, made by that plan, lives beside A's database: B's copy of the
+    // state is older than it, the key travels with the plan.
+    let keys = ".oxid/oxid.db.plan-keys";
+    if a.join(keys).exists() {
+        copy_dir(&a.join(keys), &b.join(keys));
+    }
     let merge = github("merger", "200", false);
     ok(&oxid(db, &b, &["apply", "p.bin"], &refs(&merge)));
     let joined = db.rows(&b, PLAN_JOIN);

@@ -5896,7 +5896,8 @@ async fn cmd_plan(
             replace: opts.replace.clone(),
             refresh_only: opts.refresh_only,
             ephemeral_variables: plan_file::ephemeral_variables(&workspace),
-            variables: plan_file::variable_digests(&workspace)?,
+            // Their commitments, filled in by `plan_file::write`.
+            variables: Default::default(),
             var_options: plan_file::var_options(),
             made_by: Some(provenance::sanitize_plan_maker(made_by)),
             revision: revision::current().map(|c| c.revision),

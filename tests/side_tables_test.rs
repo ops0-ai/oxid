@@ -559,6 +559,14 @@ async fn latest_encryption_event_is_the_newest_succeeded() {
         db.b.complete_run(&failed, "failed", 0, 0, None, None)
             .await
             .unwrap();
+        // Nor is an event its own status calls failed (in a run that succeeded).
+        let unfinished = with_details(
+            serde_json::json!({"encryption_event": {"kind": "rekey", "kid": "k3", "status": "failed"}}),
+        );
+        let unfinished = db.b.start_run(&ws, "plan", 0, &unfinished).await.unwrap();
+        db.b.complete_run(&unfinished, "succeeded", 0, 0, None, None)
+            .await
+            .unwrap();
         let plain =
             db.b.start_run(
                 &ws,

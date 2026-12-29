@@ -893,7 +893,40 @@ async fn aws_decrypt(_: &Provider, _: &str, _: &str, _: &[u8]) -> Result<Vec<u8>
 }
 
 /// `cryptoKeys.<op>` of Cloud KMS key `key` (`projects/../cryptoKeys/..`).
+/// The most one Cloud KMS call may take, token fetch (and impersonation) included: each of its
+/// requests has its own timeout, and together they could hold a command for minutes (#201).
+const GCP_KMS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// [`GCP_KMS_DEADLINE`]; debug builds take `OXID_TEST_KMS_DEADLINE_MS` (the suite's stub that
+/// never answers).
+fn gcp_kms_deadline() -> std::time::Duration {
+    let test = cfg!(debug_assertions)
+        .then(|| env("OXID_TEST_KMS_DEADLINE_MS")?.parse().ok())
+        .flatten();
+    test.map_or(GCP_KMS_DEADLINE, std::time::Duration::from_millis)
+}
+
 pub(crate) async fn gcp_call(
+    key: &str,
+    settings: &serde_json::Map<String, serde_json::Value>,
+    op: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let deadline = gcp_kms_deadline();
+    match tokio::time::timeout(deadline, gcp_call_within(key, settings, op, body)).await {
+        Ok(out) => out,
+        Err(_) => Err(kms_unreachable(
+            &Provider::GcpKms {
+                key: key.to_string(),
+                settings: settings.clone(),
+            },
+            "Google's token service or Cloud KMS",
+            format!("no answer within {} s", deadline.as_secs_f32()),
+        )),
+    }
+}
+
+async fn gcp_call_within(
     key: &str,
     settings: &serde_json::Map<String, serde_json::Value>,
     op: &str,
@@ -928,7 +961,11 @@ pub(crate) async fn gcp_call(
     };
     let base = base.as_deref().unwrap_or("https://cloudkms.googleapis.com");
     let url = format!("{base}/v1/{key}:{op}");
-    let resp = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("building the Cloud KMS client")?;
+    let resp = client
         .post(&url)
         .bearer_auth(token)
         .json(&body)
@@ -1074,7 +1111,7 @@ async fn unlock(
     let retired = rows.iter().filter(|r| r.retired_at.is_some()).count();
     match unlocked {
         Err(e) if retired > 0 && cfg.is_some() => match e.downcast_ref::<Refused>() {
-            Some(r) => Err(Refused::with_details(
+            Some(r) if r.code != UNVERIFIED => Err(Refused::with_details(
                 r.code,
                 format!(
                     "the configured key does not open this workspace: a rekey of it did not \
@@ -1086,7 +1123,7 @@ async fn unlock(
                 ),
                 r.details.clone().unwrap_or_default(),
             )),
-            None => Err(e),
+            _ => Err(e),
         },
         out => out,
     }
@@ -1123,7 +1160,8 @@ async fn unlock_rows(
     };
     check_row(cfg, current).await?;
     let mut deks = Vec::new();
-    for row in rows {
+    // A row the recovery rekey retired as untrusted never opens a value.
+    for row in (rows.iter()).filter(|r| r.retired_at.is_none() || !meta_flag(r, UNTRUSTED)) {
         let dek = unwrap_cached(b, &cfg.provider, row).await.map_err(|e| {
             match row.retired_at.is_some() && e.downcast_ref::<Refused>().is_some() {
                 true => mismatch(
@@ -1139,11 +1177,114 @@ async fn unlock_rows(
         })?;
         deks.push((row.kid.clone(), dek));
     }
+    if rows.iter().any(|r| r.retired_at.is_some()) && kms_wrapped(current) {
+        let dek = |kid: &str| deks.iter().find_map(|(k, d)| (k == kid).then_some(d));
+        let new = dek(&current.kid).context("the current data key is not unwrapped")?;
+        let vouched = (rows.iter())
+            .filter(|r| r.retired_at.is_some() && !meta_flag(r, UNTRUSTED))
+            .any(|r| dek(&r.kid).is_some_and(|old| vouches(ws, r, old, current, new)));
+        if !vouched {
+            return Err(Refused::with_details(
+                UNVERIFIED,
+                format!(
+                    "workspace {ws}'s retired key does not vouch for its current key {}: someone \
+                     changed encryption_keys, or a rekey started by oxid 0.11.3 is unfinished. \
+                     Run `oxid state encryption rekey` with the key that opens the retired one \
+                     configured, to make a fresh key from it (values sealed with key {} are \
+                     refused: restore them from a backup). \
+                     Nothing was written.",
+                    current.kid, current.kid
+                ),
+                serde_json::json!({ "workspace_id": ws, "kid": current.kid }),
+            ));
+        }
+    }
     Ok(Arc::new(WorkspaceKeys::new(
         cfg.mode,
         current.clone(),
         deks,
     )))
+}
+
+// ─── Data-key succession (design 0010, 12.2) ────────────────────────────────
+
+/// The refusal of a current key no retired key vouches for.
+const UNVERIFIED: &str = "key_succession_unverified";
+
+/// Whether `row`'s data key comes from a key service (a cloud KMS, openbao's transit, an
+/// external command), where a login may make a wrapped key without being able to unwrap one
+/// (KMS `Encrypt`, transit `datakey`): only then can a row be planted that opens without its
+/// maker holding the key. A passphrase row is AES-GCM under a key derived from the configured
+/// passphrase, with the workspace and kid as associated data, so a row that unwraps proves its
+/// maker held the passphrase, and needs no succession check (design 0010, 12.2).
+fn kms_wrapped(row: &KeyRow) -> bool {
+    row.key_provider != "passphrase"
+}
+
+/// A retired row's metadata entry naming the key that replaced it, authenticated with its own
+/// data key: `{"kid": .., "mac": ..}`.
+const SUCCESSOR: &str = "successor";
+
+/// The flag of a row whose succession did not verify, retired by the recovery rekey: it never
+/// opens a value and never vouches, and is deleted when the rekey finishes.
+const UNTRUSTED: &str = "untrusted";
+
+/// The MAC input of `new_kid`'s succession: the workspace, the kid, an identifier of the new
+/// data key (an HKDF output: it reveals nothing, and does not change when re-wrapped) and the
+/// mode.
+fn succession_parts(ws: &str, new_kid: &str, new: &Dek, mode: &str) -> Vec<u8> {
+    let id = super::commit_key::hkdf_sha256(&new.0, b"", b"oxid key succession id v1");
+    [
+        ws.as_bytes(),
+        &[0],
+        new_kid.as_bytes(),
+        &[0],
+        &id,
+        &[0],
+        mode.as_bytes(),
+    ]
+    .concat()
+}
+
+fn succession_key(old: &Dek) -> [u8; 32] {
+    super::commit_key::hkdf_sha256(&old.0, b"", b"oxid key succession v1")
+}
+
+/// The [`SUCCESSOR`] entry of a row retired with data key `old` for the new key `new_kid`.
+fn successor(ws: &str, old: &Dek, new_kid: &str, new: &Dek, mode: &str) -> serde_json::Value {
+    let mut key = succession_key(old);
+    let mac = super::commit_key::commit(&key, &[&succession_parts(ws, new_kid, new, mode)]);
+    zeroize::Zeroize::zeroize(&mut key);
+    serde_json::json!({ "kid": new_kid, "mac": mac })
+}
+
+/// Whether retired `row` (data key `old`) names `current` (data key `new`) as its successor,
+/// with a MAC that verifies (in constant time).
+fn vouches(ws: &str, row: &KeyRow, old: &Dek, current: &KeyRow, new: &Dek) -> bool {
+    let meta: serde_json::Value = (row.provider_meta.as_deref())
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_default();
+    let entry = &meta[SUCCESSOR];
+    if entry["kid"].as_str() != Some(current.kid.as_str()) {
+        return false;
+    }
+    let mut key = succession_key(old);
+    let parts = succession_parts(ws, &current.kid, new, &current.mode);
+    let ok = (entry["mac"].as_str()).is_some_and(|m| super::commit_key::verify(&key, &[&parts], m));
+    zeroize::Zeroize::zeroize(&mut key);
+    ok
+}
+
+/// `meta` (a key row's metadata) with `old`'s entries that outlive a re-wrap carried over.
+fn carry_meta(old: &KeyRow, meta: &mut serde_json::Value) {
+    let old: serde_json::Value = (old.provider_meta.as_deref())
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_default();
+    for key in [SUCCESSOR, UNTRUSTED, COMPACT] {
+        if !old[key].is_null() {
+            meta[key] = old[key].clone();
+        }
+    }
 }
 
 /// A new current key for `ws` with `cfg`'s provider; `retire` (rows already marked retired)
@@ -1180,12 +1321,14 @@ async fn new_key_retiring(
 }
 
 /// A new current key for `ws` with `cfg`'s provider (`retire`: the existing rows become
-/// retired, re-wrapped by the new provider too).
+/// retired, re-wrapped by the new provider too, each vouching for the new key with its own
+/// data key; `untrusted`: rows retired as they are, vouching for nothing).
 async fn new_key(
     b: &dyn StateBackend,
     ws: &str,
     cfg: &KeyConfig,
     retire: &[(KeyRow, Arc<Dek>)],
+    untrusted: &[KeyRow],
 ) -> Result<KeyRow> {
     use aes_gcm::aead::rand_core::RngCore;
     let mut id = [0u8; 8];
@@ -1205,16 +1348,19 @@ async fn new_key(
         retired_at: None,
     };
     let mut retired = Vec::new();
-    for (old, dek) in retire {
-        let (wrapped, meta) = wrap(&cfg.provider, ws, &old.kid, dek).await?;
+    for (old, old_dek) in retire {
+        let (wrapped, meta) = wrap(&cfg.provider, ws, &old.kid, old_dek).await?;
+        let mut meta: serde_json::Value = serde_json::from_str(&meta)?;
+        meta[SUCCESSOR] = successor(ws, old_dek, &kid, &dek, cfg.mode.as_str());
         retired.push(KeyRow {
             wrapped_dek: wrapped,
             key_provider: cfg.provider.name().to_string(),
-            provider_meta: Some(meta),
+            provider_meta: Some(meta.to_string()),
             retired_at: Some(old.retired_at.clone().unwrap_or_else(|| now.clone())),
             ..old.clone()
         });
     }
+    retired.extend_from_slice(untrusted);
     b.put_encryption_keys(&row, &retired).await?;
     b.key_cache()
         .deks
@@ -1270,7 +1416,7 @@ async fn key_state_for(b: &dyn StateBackend, ws: &str, write: bool) -> Result<Ke
                 if !write {
                     return Ok(KeyState::Plain { enforced: false });
                 }
-                if let Err(e) = new_key(b, ws, cfg, &[]).await {
+                if let Err(e) = new_key(b, ws, cfg, &[], &[]).await {
                     // Another process may have made it first (one current key per workspace).
                     rows = b.encryption_keys(ws).await?;
                     if rows.is_empty() {
@@ -1293,6 +1439,22 @@ async fn key_state_for(b: &dyn StateBackend, ws: &str, write: bool) -> Result<Ke
     }
     let state = match (rows.is_empty(), &cfg) {
         (true, Some(cfg)) => {
+            // A workspace that was encrypted and lost its key rows is not written plain.
+            if let Some((run, kid)) = match write {
+                true => downgrade_evidence(b, ws).await?,
+                false => None,
+            } {
+                return Err(Refused::with_details(
+                    "encryption_downgrade",
+                    format!(
+                        "workspace {ws} was encrypted (run {run}, key {}) and now has no key: \
+                         its key rows were removed. Restore them from a backup, or run `oxid \
+                         state encryption enable`. Nothing was written.",
+                        kid.as_deref().unwrap_or("unknown")
+                    ),
+                    serde_json::json!({ "workspace_id": ws, "run_id": run, "kid": kid }),
+                ));
+            }
             if WARNED.set(()).is_ok() {
                 eprintln!(
                     "warning: encryption is configured but not enabled for this workspace: run \
@@ -1781,7 +1943,7 @@ pub async fn enable(
                 .any(|r| r.retired_at.is_none() && meta_flag(r, COMPACT))
             || !b.holds_sealed_values(ws).await?;
         if rows.is_empty() {
-            new_key(b, ws, &cfg, &[]).await?;
+            new_key(b, ws, &cfg, &[], &[]).await?;
             crate::executor::kill_at("encryption enable", "key-written");
         }
         // A plain value written outside oxid stops it before anything changes (the unfinished
@@ -1876,10 +2038,9 @@ pub async fn rotate_key(b: &dyn StateBackend, ws: &str) -> Result<String> {
             let (wrapped, meta) = wrap(&new.provider, ws, &row.kid, &dek).await?;
             let mut meta: serde_json::Value = serde_json::from_str(&meta)?;
             meta["rotated_at"] = now.clone().into();
-            // An unfinished enable stays unfinished.
-            if meta_flag(row, COMPACT) {
-                meta[COMPACT] = true.into();
-            }
+            // An unfinished enable stays unfinished, and a retired key still vouches for its
+            // successor (the data keys, which the MAC covers, do not change).
+            carry_meta(row, &mut meta);
             rewrapped.push(KeyRow {
                 wrapped_dek: wrapped,
                 key_provider: new.provider.name().to_string(),
@@ -1913,8 +2074,12 @@ pub async fn rekey(
         }
         // Read before the old rows are re-wrapped (their metadata replaced).
         let pending = rows.iter().any(|r| meta_flag(r, COMPACT));
-        let resuming = rows.iter().any(|r| r.retired_at.is_some())
-            && unlock(b, ws, &rows, Some(&new)).await.is_ok();
+        let opened = match rows.iter().any(|r| r.retired_at.is_some()) {
+            true => Some(unlock(b, ws, &rows, Some(&new)).await),
+            false => None,
+        };
+        let unverified = matches!(&opened, Some(Err(e)) if refusal_code(e) == Some(UNVERIFIED));
+        let resuming = matches!(opened, Some(Ok(_)));
         // What no key opens stops the rekey, naming its row.
         let unreadable = |resumed: bool| {
             move |e: anyhow::Error| match is_unreadable(&e) {
@@ -1933,7 +2098,10 @@ pub async fn rekey(
                 _ => e,
             }
         };
-        if !resuming {
+        if unverified {
+            replace_unverified(b, ws, &new, &rows, !drop_unreadable, pending).await?;
+            crate::executor::kill_at("encryption rekey", "key-written");
+        } else if !resuming {
             let (old_cfg, new) = old_and_new().await?;
             let old_keys = unlock(b, ws, &rows, Some(&old_cfg)).await?;
             // Every value must open before the new key is written: a value that does not would
@@ -1960,7 +2128,7 @@ pub async fn rekey(
             for row in &rows {
                 retire.push((row.clone(), unwrap_cached(b, &old_cfg.provider, row).await?));
             }
-            new_key(b, ws, &new, &retire).await?;
+            new_key(b, ws, &new, &retire, &[]).await?;
             crate::executor::kill_at("encryption rekey", "key-written");
         }
         // An unfinished enable's flag moves to the new current key, cleared once compacted.
@@ -2007,6 +2175,114 @@ pub async fn rekey(
     })
     .await?;
     Ok(out)
+}
+
+/// The code of `e` when it is a refusal.
+fn refusal_code(e: &anyhow::Error) -> Option<&'static str> {
+    e.downcast_ref::<Refused>().map(|r| r.code)
+}
+
+/// Recovery from a current key no retired key vouches for (design 0010, 12.2): a fresh data
+/// key, vouched for by the retired keys that open with `cfg`; the unverified row is retired as
+/// [`UNTRUSTED`] (never opened, deleted when the rekey finishes), so a value sealed with it is
+/// refused, never trusted. With `check`, every value must open with the trusted keys first.
+async fn replace_unverified(
+    b: &dyn StateBackend,
+    ws: &str,
+    cfg: &KeyConfig,
+    rows: &[KeyRow],
+    check: bool,
+    pending: bool,
+) -> Result<()> {
+    let mut trusted = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.retired_at.is_some() && !meta_flag(r, UNTRUSTED))
+    {
+        trusted.push((row.clone(), unwrap_cached(b, &cfg.provider, row).await?));
+    }
+    let Some((first, _)) = trusted.first() else {
+        bail!("no retired key of workspace {ws} opens with the configured key: restore encryption_keys from a backup");
+    };
+    if check {
+        let deks = trusted.iter().map(|(r, d)| (r.kid.clone(), d.clone()));
+        let keys = Arc::new(WorkspaceKeys::new(cfg.mode, first.clone(), deks));
+        let unreadable = |e: &anyhow::Error| {
+            is_unreadable(e) || refusal_code(e) == Some("encryption_key_missing")
+        };
+        let stop = |e: anyhow::Error| match unreadable(&e) {
+            true => e.context(
+                "the rekey stopped before it changed anything: that value is sealed with the \
+                 unverified key (or none), which is never trusted. Restore it from a backup, or \
+                 run `oxid state encryption rekey -drop-unreadable` to drop each such value \
+                 (its row is listed) and finish",
+            ),
+            false => e,
+        };
+        let secrets = stored_secrets_with(b, ws, Some(&keys))
+            .await
+            .map_err(stop)?;
+        let check = Reseal {
+            from: Some(keys.clone()),
+            to: Some(keys),
+            refuse_plain: !pending,
+            drop_unreadable: false,
+            dry_run: true,
+            secrets,
+        };
+        b.reseal_workspace(ws, &check).await.map_err(stop)?;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let untrusted: Vec<KeyRow> = (rows.iter())
+        .filter(|r| r.retired_at.is_none())
+        .map(|r| KeyRow {
+            retired_at: Some(now.clone()),
+            provider_meta: Some(with_flag(r, UNTRUSTED)),
+            ..r.clone()
+        })
+        .collect();
+    new_key(b, ws, cfg, &trusted, &untrusted).await?;
+    b.key_cache().forget(ws);
+    Ok(())
+}
+
+/// Positive evidence that workspace `ws` was encrypted (design 0010, 12.1): its newest
+/// succeeded encryption event is an `enable`, `rotate-key` or `rekey`, or a run newer than its
+/// newest disable names a key of it. The run and kid, to name them.
+async fn downgrade_evidence(
+    b: &dyn StateBackend,
+    ws: &str,
+) -> Result<Option<(String, Option<String>)>> {
+    let event = b.latest_encryption_event(ws).await?;
+    if let Some(e) = event
+        .as_ref()
+        .filter(|e| matches!(e.kind.as_str(), "enable" | "rotate-key" | "rekey"))
+    {
+        return Ok(Some((e.run_id.clone(), e.kid.clone())));
+    }
+    // The newest run whose provenance details name a kid (`provenance.details.kid`; insertion
+    // order on SQLite, the server's clock on PostgreSQL). 0.11.4's disable runs name theirs,
+    // so a disable after it is that run.
+    let Some((run, kid)) = (b.provenance_runs(ws, "kid", 1).await?)
+        .into_iter()
+        .find_map(|(run, kid)| Some((run, kid.as_str()?.to_string())))
+    else {
+        return Ok(None);
+    };
+    if run.operation.starts_with("encryption disable") {
+        return Ok(None);
+    }
+    // shortcut: a disable that names no kid (0.11.3's) is ordered by the runs' clocks; that
+    // goes once every runner is 0.11.4.
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let after = event.as_ref().is_none_or(|e| {
+        e.run_id != run.id
+            && match (time(&run.started_at), time(&e.at)) {
+                (Some(r), Some(d)) => r > d,
+                _ => run.started_at > e.at,
+            }
+    });
+    Ok(after.then_some((run.id, Some(kid))))
 }
 
 /// `oxid state encryption disable`: every value written plain again, then the key rows deleted
