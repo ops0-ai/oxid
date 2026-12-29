@@ -142,6 +142,24 @@ without a mark (an attribute the provider schema does not mark sensitive, a remo
 sensitive output copied into a resource) shows in a query of unencrypted state. The control that holds is encrypting the state
 ([encryption at rest](encryption.md)) and withholding the key from the agent.
 
+## Error codes of 0.11.4
+
+| Code | `next` | Meaning |
+|---|---|---|
+| `migration_required` | `ask_human` | Schema migration: oxid's database needs one only an administrator applies (`oxid state migrate`). Not a workspace migration |
+| `migration_in_progress` | `ask_human` | Workspace migration (`oxid migration ...`): the workspace's migration state refuses this command now (a handback waiting for its push, a Terraform write after the cut-over); the message names the command that ends it |
+| `migration_precondition` | `fix` | Workspace migration (`oxid migration ...`): a step's precondition failed, named in `details.precondition` (`state`, `record_current`, `attestation`, `old_runner`, `sqlite_ci`, `fingerprint`, `verify`, `noop_plan`, `pending_operations`, `source_differs`, or `transition` with `from` and `to`) |
+| `source_written` | `ask_human` | Workspace migration: Terraform or OpenTofu wrote the source after the cut-over; a human runs `oxid migration reconfirm`, `handback` or `retire` |
+| `verify_reference` | `fix` | `oxid migration verify` cannot use its OpenTofu reference: use the pinned one (`-reference-version`) |
+| `quarantined` | `ask_human` | An earlier run's operation at this address has an unknown outcome: a human runs `oxid state pending reconcile <address>` |
+| `encryption_downgrade` | `ask_human` | The workspace was encrypted and its key rows are gone: a human restores them from a backup |
+| `key_succession_unverified` | `ask_human` | The retired data key does not vouch for the current one: a human checks the key table and runs `oxid state encryption rekey` |
+| `state_corrupt` | `ask_human` | The state database is damaged: a human restores it from a backup |
+| `record_changed` | `retry` | The workspace's migration record changed while the command ran: run it again |
+
+`oxid sync -accept-source` (mirroring a handed-back workspace whose objects Terraform's state
+holds otherwise than oxid) is refused in agent mode (`approval_required`).
+
 ## Who ran it (0.9.0)
 
 From 0.9.0, every run row also records who or what started it: `initiator_kind` (`agent`,
