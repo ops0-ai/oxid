@@ -37,6 +37,7 @@ mod stdout;
 mod agent;
 mod cli_json;
 mod cloud_auth;
+mod cmd;
 mod config;
 mod cty;
 mod dag;
@@ -179,6 +180,11 @@ struct Cli {
     /// from now on; recorded in the run
     #[arg(long, global = true)]
     take_over: bool,
+
+    /// `init`, `import tfstate`, `sync`: refuse a state with fields oxid does not keep, and fail
+    /// when what was written differs from it (the fidelity report)
+    #[arg(long, global = true, hide = true)]
+    strict_fidelity: bool,
 
     /// Set a variable, as `NAME=VALUE` (repeatable; overrides .tfvars files and TF_VAR_*)
     #[arg(long = "var", global = true, value_name = "NAME=VALUE")]
@@ -688,6 +694,14 @@ enum Commands {
     /// Watch Terraform/OpenTofu JSON output and emit structured logs
     /// Usage: terraform apply -json | oxid watch --log-file ./oxid.log
     Watch,
+
+    /// Move a workspace from Terraform or OpenTofu to oxid, and back (a workspace migration;
+    /// a schema migration of oxid's database is `oxid state migrate`)
+    #[command(hide = true)]
+    Migration {
+        #[command(subcommand)]
+        command: cmd::migration::MigrationCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -939,6 +953,14 @@ enum PendingCommands {
         #[arg(long)]
         all: bool,
     },
+
+    /// Show unfinished provider operations, their runs and locks (reads only)
+    #[command(hide = true)]
+    Inspect(cmd::pending::InspectArgs),
+
+    /// Read an unfinished operation's object back and record what is true
+    #[command(hide = true)]
+    Reconcile(cmd::pending::ReconcileArgs),
 }
 
 #[derive(Subcommand)]
@@ -1426,7 +1448,7 @@ async fn main() -> Result<()> {
     revision::set_allow_stale(cli.allow_stale, cli.allow_stale_for.clone());
     provenance::allow_other_identity(cli.allow_other_identity);
     TAKE_OVER.store(
-        cli.take_over && matches!(cli.command, Commands::Apply { .. }),
+        take_over(&cli) && matches!(cli.command, Commands::Apply { .. }),
         std::sync::atomic::Ordering::Relaxed,
     );
     ADOPT_LINEAGE.store(cli.adopt_lineage, std::sync::atomic::Ordering::Relaxed);
@@ -1641,6 +1663,7 @@ async fn main() -> Result<()> {
                 json,
             } => cmd_history(&cli, address, limit, json).await,
             Commands::Watch => cmd_watch().await,
+            Commands::Migration { ref command } => cmd::migration::run(&cli, command).await,
         };
         // A failed or refused run, not an exit status: the code only, as on node spans.
         if result
@@ -1771,6 +1794,15 @@ fn json_document(command: &Commands) -> bool {
                 | WorkspaceCommands::Pin { json, .. }
                 | WorkspaceCommands::Unpin { json },
         } => *json,
+        Commands::State {
+            command:
+                StateCommands::Pending {
+                    command:
+                        PendingCommands::Inspect(cmd::pending::InspectArgs { json, .. })
+                        | PendingCommands::Reconcile(cmd::pending::ReconcileArgs { json, .. }),
+                },
+        } => *json,
+        Commands::Migration { command } => command.json(),
         _ => false,
     }
 }
@@ -1844,8 +1876,8 @@ fn report_usage_error(command: &clap::Command, args: &[std::ffi::OsString], mess
 /// `oxid show -json` without a plan file: the selected workspace's state in OpenTofu's
 /// `show -json` format (an OpenTofu format: sensitive values as tofu shows them, marked).
 async fn cmd_show_state(cli: &Cli) -> Result<()> {
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let backend = open_backend_read(&cli.working_dir).await?;
+    backend.initialize_read().await?;
     let ws = selected_workspace(cli, &*backend).await?;
     let mut rows = backend
         .list_resources(&ws.id, &ResourceFilter::default())
@@ -2034,11 +2066,22 @@ fn resolve_backend_config() -> StateBackendConfig {
 }
 
 async fn open_backend(working_dir: &str) -> Result<Box<dyn StateBackend>> {
-    open_backend_as(working_dir, true).await
+    open_backend_as(working_dir, true, false).await
 }
 
-/// [`open_backend`]; `announce`: print which backend on stderr (not for `workspace show`).
-async fn open_backend_as(working_dir: &str, announce: bool) -> Result<Box<dyn StateBackend>> {
+/// [`open_backend`] for a command that changes no state, to open with
+/// `StateBackend::initialize_read` (design 0010, 4.4).
+async fn open_backend_read(working_dir: &str) -> Result<Box<dyn StateBackend>> {
+    open_backend_as(working_dir, true, true).await
+}
+
+/// [`open_backend`]; `announce`: print which backend on stderr (not for `workspace show`);
+/// `read`: the command changes no state.
+async fn open_backend_as(
+    working_dir: &str,
+    announce: bool,
+    read: bool,
+) -> Result<Box<dyn StateBackend>> {
     let config = resolve_backend_config();
     match config {
         StateBackendConfig::Sqlite { path } => {
@@ -2068,7 +2111,8 @@ async fn open_backend_as(working_dir: &str, announce: bool) -> Result<Box<dyn St
                     schema
                 );
             }
-            let mut backend = PostgresBackend::connect(&connection_string, &schema).await?;
+            let mut backend =
+                PostgresBackend::connect_with(&connection_string, &schema, !read).await?;
             if let Ok(url) = std::env::var("OXID_QUERY_DATABASE_URL") {
                 backend = backend.with_query_url(&url);
             }
@@ -2877,7 +2921,15 @@ async fn cmd_init(
                     refuse_lineage_elsewhere(&*backend, lineage, Some(&ws.name)).await?;
                 }
                 refuse_shared_objects(cli, &*backend, &state_json, Some(&ws.name)).await?;
-                import_in_run(&*backend, &ws.id, &state_json, Some(&source), operation).await
+                import_in_run(
+                    cli,
+                    &*backend,
+                    &ws.id,
+                    &state_json,
+                    Some(&source),
+                    operation,
+                )
+                .await
             })
             .await?;
             mirrored = (operation == "sync").then(|| ws.name.clone());
@@ -3663,6 +3715,7 @@ async fn adopt_backend_lineage(
     let (origin, _) = stored_source(backend, ws).await?;
     let class = ownership(&origin);
     let checked = async {
+        cmd::guard::refuse_lineage_or_delete(backend, ws).await?;
         if class == Ownership::Mirror {
             return Err(state::error::Refused::error(
                 "mirror_workspace",
@@ -3913,7 +3966,12 @@ fn import_operation(
 
 /// Refuse a write to a workspace that mirrors Terraform state (its newest state-writing run is
 /// a `sync`), with code `mirror_workspace`.
-async fn refuse_mirror(backend: &dyn StateBackend, ws: &state::models::Workspace) -> Result<()> {
+async fn refuse_mirror(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+) -> Result<()> {
+    cmd::guard::refuse_write(cli, backend, ws).await?;
     let (origin, stored) = stored_source(backend, ws).await?;
     if ownership(&origin) == Ownership::Mirror {
         // What oxid read itself it reads again; standard input is piped again.
@@ -4416,12 +4474,14 @@ fn refuse_unencrypted(
 /// nothing) is recorded as refused, so it does not. A `sync` over rows a copy holds replaces
 /// them, as `oxid sync` does (rows Terraform deleted go); otherwise rows are only added.
 async fn import_in_run(
+    cli: &Cli,
     backend: &dyn StateBackend,
     ws_id: &str,
     state_json: &str,
     source: Option<&state::source::Source>,
     operation: &'static str,
 ) -> Result<state::models::ImportResult> {
+    refuse_unknown_fields(cli, state_json)?;
     let provenance = with_state_source(run_provenance(None), source);
     warn_dropped_identity(state_json);
     let replace = operation == "sync" && backend.count_resources(ws_id).await? > 0;
@@ -4444,6 +4504,7 @@ async fn import_in_run(
         Ok(r) => {
             let n = r.imported as i32;
             finish_run(backend, &run, "succeeded", n, 0, None, None).await?;
+            report_fidelity(cli, state_json, &r.written)?;
         }
         Err(e) => {
             let message = run_error_message(&format!("{e:#}"));
@@ -4452,6 +4513,50 @@ async fn import_in_run(
         }
     }
     result
+}
+
+/// `-strict-fidelity`, before an import or sync writes anything: refuse a state with fields
+/// oxid does not keep (design 0010, 7). A state that does not parse is the import's error.
+fn refuse_unknown_fields(cli: &Cli, state_json: &str) -> Result<()> {
+    let Some(source) = (cli.strict_fidelity)
+        .then(|| state::models::TfState::parse(state_json).ok())
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let unknown = migration::fidelity::unknown_fields(&source);
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(state::error::Refused::with_details(
+        "unsupported",
+        format!(
+            "-strict-fidelity: this state has fields oxid does not keep ({}). Nothing was \
+             written.",
+            unknown.join(", ")
+        ),
+        serde_json::json!({ "unknown_fields": unknown }),
+    ))
+}
+
+/// After an import or sync committed: its fidelity report on stderr (design 0010, 7); with
+/// `-strict-fidelity` a difference fails the command, the rows written and the run succeeded.
+fn report_fidelity(cli: &Cli, state_json: &str, written: &state::models::Written) -> Result<()> {
+    let Ok(source) = state::models::TfState::parse(state_json) else {
+        return Ok(());
+    };
+    let report = migration::fidelity::compare(&source, written);
+    for line in report.lines() {
+        eprintln!("{line}");
+    }
+    if cli.strict_fidelity && !report.differences.is_empty() {
+        bail!(
+            "-strict-fidelity: what oxid wrote differs from the state it read at {} place(s), \
+             listed above; the rows are written.",
+            report.differences.len()
+        );
+    }
+    Ok(())
 }
 
 /// Refuses importing again into workspace `ws` once oxid wrote to it since it was imported (or
@@ -4635,6 +4740,14 @@ fn refuse_agent_override() -> Result<()> {
 
 /// `apply -take-over` was given: recorded in the run.
 static TAKE_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `oxid migration cutover` is applying its take-over in this process (design 0010, 9.1).
+static CUTOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This apply takes the workspace over: `-take-over`, or a cutover's take-over.
+fn take_over(cli: &Cli) -> bool {
+    cli.take_over || CUTOVER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The workspaces of this state that were imported from Terraform state and are written by
 /// oxid since (not `sync` mirrors), for `terraform_remote_state` to warn when it reads the
@@ -5117,7 +5230,7 @@ async fn finish_dropped_run(working_dir: &str) {
         return;
     };
     let finished = async {
-        let backend = open_backend_as(working_dir, false).await?;
+        let backend = open_backend_as(working_dir, false, false).await?;
         let message = "interrupted twice: stopped at once, without waiting for providers";
         let failed =
             (backend.complete_run(&run_id, "failed", 0, 0, Some("interrupted"), Some(message)))
@@ -5583,8 +5696,8 @@ async fn cmd_plan(
 
     // After the configuration is checked: its errors come first.
     refuse_uninitialized(&cli.working_dir)?;
-    let backend: Arc<dyn StateBackend> = Arc::from(open_backend(&cli.working_dir).await?);
-    backend.initialize().await?;
+    let backend: Arc<dyn StateBackend> = Arc::from(open_backend_read(&cli.working_dir).await?);
+    backend.initialize_read().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
     if let Some(name) = imported_workspace_name(&*backend, &ws).await {
@@ -5601,8 +5714,15 @@ async fn cmd_plan(
             return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
         }
     };
-    reap_dead_runs(&*backend, &ws.id).await?;
+    // A plan writes no state: on a database it may only read, reaping is skipped.
+    if let Err(e) = reap_dead_runs(&*backend, &ws.id).await {
+        if !read_only(&*backend) {
+            return Err(e);
+        }
+        tracing::debug!(error = %format!("{e:#}"), "Dead runs were not reaped (read-only)");
+    }
     check_pending(cli, &*backend, &ws.id, None, true).await?;
+    cmd::guard::watch(cli, &*backend, &ws).await?;
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
     detect_revision(cli, &workspace).await?;
     note_managed_states(&backend).await;
@@ -5865,8 +5985,8 @@ async fn cmd_show(cli: &Cli, plan_file: &str, json: bool) -> Result<()> {
         // As for the state, when the plan's workspace is in this directory's database; from
         // another directory the file's own flag decided.
         if state_database_exists(&cli.working_dir) {
-            let backend = open_backend(&cli.working_dir).await?;
-            backend.initialize().await?;
+            let backend = open_backend_read(&cli.working_dir).await?;
+            backend.initialize_read().await?;
             let here = backend.list_workspaces().await?;
             if here.iter().any(|w| w.id == saved.workspace_id) {
                 let config = load_selected_workspace(cli).ok();
@@ -5920,7 +6040,7 @@ async fn cmd_apply(
         } => (*force, backend_config.as_slice()),
         _ => (false, &[][..]),
     };
-    if !backend_config.is_empty() && !cli.take_over {
+    if !backend_config.is_empty() && !take_over(cli) {
         bail!("-backend-config is read by -take-over only");
     }
     // A saved plan was approved when it was saved, as in Terraform.
@@ -5976,17 +6096,19 @@ async fn cmd_apply(
         Err(e) => return Err(record_refusal(&*backend, &ws.id, operation, None, e).await),
     };
     // A mirror of Terraform state is written by `sync` only, until a human's `apply -take-over`.
-    let mirror = match cli.take_over && !opts.refresh_only {
-        true => match agent::mode::refuse_in_agent_mode("-take-over") {
-            Ok(()) => match refuse_sqlite_take_over(cli, &*backend, &ws).await {
-                Ok(()) => refuse_backend_changed(cli, &*backend, &ws, None, force, backend_config)
+    let mirror = match take_over(cli) && !opts.refresh_only {
+        true => {
+            async {
+                agent::mode::refuse_in_agent_mode("-take-over")?;
+                cmd::guard::refuse_take_over(&*backend, &ws).await?;
+                refuse_sqlite_take_over(cli, &*backend, &ws).await?;
+                refuse_backend_changed(cli, &*backend, &ws, None, force, backend_config)
                     .await
-                    .map(|_| ()),
-                refused => refused,
-            },
-            refused => refused,
-        },
-        false => refuse_mirror(&*backend, &ws).await,
+                    .map(|_| ())
+            }
+            .await
+        }
+        false => refuse_mirror(cli, &*backend, &ws).await,
     };
     if let Err(e) = mirror {
         return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
@@ -6067,7 +6189,7 @@ async fn cmd_apply(
         (Some(pending), false) => {
             let targeted = !plan_opts.targets.is_empty() || !plan_opts.excludes.is_empty();
             let kind = RootCheck::Apply { targeted };
-            decide_root(&ws, pending, kind, &plan, cli.take_over)
+            decide_root(&ws, pending, kind, &plan, take_over(cli))
         }
     };
     let checked = match (decided, plan_file) {
@@ -6150,7 +6272,7 @@ async fn cmd_apply(
         // something records it.
         let record_move = root_move_unrecorded()
             && ownership(&stored_source(&*backend, &ws).await?.0) == Ownership::Owned;
-        if (cli.take_over || record_move) && !plan_opts.refresh_only {
+        if (take_over(cli) || record_move) && !plan_opts.refresh_only {
             let take_over = async {
                 let run = begin_run(&*backend, &ws.id, "apply", 0, &run_provenance(None)).await?;
                 finish_run(&*backend, &run, "succeeded", 0, 0, None, None).await
@@ -6303,7 +6425,7 @@ async fn cmd_apply(
     // The addresses of the deposed objects it destroys too.
     lock_addresses.extend(plan.deposed.iter().map(|d| d.address.clone()));
     // A take-over changes the whole workspace's owner: its lock too (see above).
-    if advancing || (cli.take_over && !plan_opts.refresh_only) {
+    if advancing || (take_over(cli) && !plan_opts.refresh_only) {
         lock_addresses.push(state::models::WORKSPACE_LOCK_ADDRESS.to_string());
     }
     test_barrier();
@@ -6643,9 +6765,21 @@ async fn record_refusal(
             record_on_root(&run_id, &provenance);
             telemetry::audit_run_started(&provenance, &run_id, operation);
         }
+        // Housekeeping a read-only open may not do (design 0010, 16.1 item 10).
+        Err(w) if read_only(backend) => {
+            tracing::debug!(error = %format!("{w:#}"), "Failed to record the refused run")
+        }
         Err(w) => tracing::warn!(error = %format!("{w:#}"), "Failed to record the refused run"),
     }
     e
+}
+
+/// Whether the backend was opened on a database this oxid may only read (design 0010, 4.2).
+fn read_only(backend: &dyn StateBackend) -> bool {
+    matches!(
+        backend.schema_access(),
+        state::migration::SchemaAccess::ReadOnly { .. }
+    )
 }
 
 /// With `-input=false` nothing may be asked: approval must come from `-auto-approve`.
@@ -6736,6 +6870,7 @@ async fn check_pending(
         .chain(plan.deposed.iter().map(|d| d.address.as_str()))
         .collect();
     refuse_in_flight(backend, workspace_id, &pending, &changing).await?;
+    recovery::quarantine::refuse(backend, workspace_id, &pending, &changing).await?;
     let blocked: Vec<&str> = plan
         .changes
         .iter()
@@ -7298,6 +7433,12 @@ async fn acquire_run_locks(
         {
             Ok(locks) => {
                 LOCKS_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::debug!(
+                    event = "lock.acquired",
+                    locks = locks.len(),
+                    wait_ms = started.elapsed().as_millis() as u64,
+                    "State locks acquired"
+                );
                 return Ok(locks);
             }
             Err(e) => e,
@@ -7790,7 +7931,7 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>, backend_config: &[String]
             let mut tf_ws = tf_workspace(&dest);
             // An existing workspace reads the Terraform workspace its source records.
             if state_database_exists(&cli.working_dir) {
-                let backend = open_backend_as(&cli.working_dir, false).await?;
+                let backend = open_backend_as(&cli.working_dir, false, false).await?;
                 backend.initialize().await?;
                 if let Some(ws) = backend.get_workspace(&dest).await? {
                     let (_, stored) = stored_source(&*backend, &ws).await?;
@@ -8025,9 +8166,10 @@ async fn cmd_sync_into(
         }
     }
 
+    refuse_unknown_fields(cli, &state_json)?;
     // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any,
     // and what it checks (who wrote last, the lineage) cannot change before it writes.
-    let result = with_workspace_lock(cli, backend, &ws.id, async {
+    let (result, run_id) = with_workspace_lock(cli, backend, &ws.id, async {
         if let Err(e) = sync_allowed(cli, backend, &ws, &source, &sync).await {
             return Err(record_refusal(backend, &ws.id, "sync", None, e).await);
         }
@@ -8051,9 +8193,11 @@ async fn cmd_sync_into(
         let completed = finish_run(backend, &run, status, succeeded, failed, None, None).await;
         let result = synced?;
         completed?;
-        Ok(result)
+        Ok((result, run.id))
     })
     .await?;
+    cmd::guard::after_sync(backend, &ws, &run_id).await?;
+    report_fidelity(cli, &state_json, &result.written)?;
 
     tracing::info!(
         event = "sync.complete",
@@ -8114,7 +8258,7 @@ async fn cmd_destroy(
 
     let ws = selected_workspace(cli, &*backend).await?;
     let refused = match refuse_other_root(cli, &*backend, &ws, RootCheck::Other, &[]).await {
-        Ok(_) => refuse_mirror(&*backend, &ws).await,
+        Ok(_) => refuse_mirror(cli, &*backend, &ws).await,
         Err(e) => Err(e),
     };
     if let Err(e) = refused {
@@ -8844,6 +8988,15 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     if let StateCommands::Migrate { dry_run, .. } = command {
         return cmd_state_migrate(cli, *dry_run).await;
     }
+    match command {
+        StateCommands::Pending {
+            command: PendingCommands::Inspect(args),
+        } => return cmd::pending::inspect(cli, args).await,
+        StateCommands::Pending {
+            command: PendingCommands::Reconcile(args),
+        } => return cmd::pending::reconcile(cli, args).await,
+        _ => {}
+    }
     if matches!(
         command,
         StateCommands::SetupRoles { .. }
@@ -8853,13 +9006,20 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
     ) {
         return cmd_state_roles(cli, command).await;
     }
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let read = matches!(
+        command,
+        StateCommands::List { .. } | StateCommands::Show { .. }
+    );
+    let backend = open_backend_as(&cli.working_dir, true, read).await?;
+    match read {
+        true => backend.initialize_read().await?,
+        false => backend.initialize().await?,
+    }
 
     let ws = selected_workspace(cli, &*backend).await?;
     if let Some(command) = writes {
         let refused = match refuse_other_root(cli, &*backend, &ws, RootCheck::Other, &[]).await {
-            Ok(_) => refuse_mirror(&*backend, &ws).await,
+            Ok(_) => refuse_mirror(cli, &*backend, &ws).await,
             Err(e) => Err(e),
         };
         if let Err(e) = refused {
@@ -9344,7 +9504,10 @@ async fn cmd_state(cli: &Cli, command: &StateCommands) -> Result<()> {
         | StateCommands::SetupRoles { .. }
         | StateCommands::GrantWriter { .. }
         | StateCommands::RevokeWriter { .. }
-        | StateCommands::Writers { .. } => {
+        | StateCommands::Writers { .. }
+        | StateCommands::Pending {
+            command: PendingCommands::Inspect(_) | PendingCommands::Reconcile(_),
+        } => {
             unreachable!("handled before the backend is initialized")
         }
     }
@@ -9373,7 +9536,7 @@ async fn cmd_taint(cli: &Cli, address: &str, taint: bool, allow_missing: bool) -
     backend.initialize().await?;
     let ws = selected_workspace(cli, &*backend).await?;
     let refused = match refuse_other_root(cli, &*backend, &ws, RootCheck::Other, &[]).await {
-        Ok(_) => refuse_mirror(&*backend, &ws).await,
+        Ok(_) => refuse_mirror(cli, &*backend, &ws).await,
         Err(e) => Err(e),
     };
     if let Err(e) = refused {
@@ -10586,7 +10749,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                     let dest = selected_workspace_name(cli)?;
                     let mut tf_ws = tf_workspace(&dest);
                     if state_database_exists(&cli.working_dir) {
-                        let backend = open_backend_as(&cli.working_dir, false).await?;
+                        let backend = open_backend_as(&cli.working_dir, false, false).await?;
                         backend.initialize().await?;
                         if let Some(ws) = backend.get_workspace(&dest).await? {
                             let (_, stored) = stored_source(&*backend, &ws).await?;
@@ -10644,7 +10807,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
         ImportCommands::Tfstate { .. } => Ok(None),
     };
     let refused = match refused {
-        Ok(_) => refuse_mirror(&*backend, &ws).await,
+        Ok(_) => refuse_mirror(cli, &*backend, &ws).await,
         Err(e) => Err(e),
     };
     if let Err(e) = refused {
@@ -10691,8 +10854,14 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 }
                 let (origin, _) = stored_source(&*backend, &ws).await?;
                 let operation = import_operation(ownership(&origin), &source, remote);
-                let result =
-                    import_in_run(&*backend, &ws.id, &state_json, Some(&source), operation);
+                let result = import_in_run(
+                    cli,
+                    &*backend,
+                    &ws.id,
+                    &state_json,
+                    Some(&source),
+                    operation,
+                );
                 Ok((result.await?, operation))
             };
             let (result, operation) = with_workspace_lock(cli, &*backend, &ws.id, import).await?;
@@ -10904,8 +11073,8 @@ async fn cmd_query(cli: &Cli, sql: &str, format: &str) -> Result<()> {
         println!("{}", state::query::format_rows(&columns, &rows, fmt)?);
         return Ok(());
     }
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let backend = open_backend_read(&cli.working_dir).await?;
+    backend.initialize_read().await?;
 
     let fmt = QueryFormat::parse(format);
     let result = execute_query(&*backend, sql, fmt).await?;
@@ -10920,8 +11089,8 @@ async fn cmd_query(cli: &Cli, sql: &str, format: &str) -> Result<()> {
 }
 
 async fn cmd_query_schema(cli: &Cli, format: &str) -> Result<()> {
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let backend = open_backend_read(&cli.working_dir).await?;
+    backend.initialize_read().await?;
     let json = matches!(QueryFormat::parse(format), QueryFormat::Json);
     println!("{}", state::query::format_schema(&*backend, json).await?);
     Ok(())
@@ -10943,7 +11112,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
         let mut pin = None;
         if exists {
             let read = async {
-                let backend = open_backend_as(&cli.working_dir, false).await?;
+                let backend = open_backend_as(&cli.working_dir, false, true).await?;
                 match backend.migrate(true).await?.is_empty() {
                     true => Ok(backend.get_workspace(&workspace).await?.and_then(|w| w.pin)),
                     false => anyhow::Ok(None),
@@ -10982,8 +11151,12 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             deleted,
         })
     };
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let read = matches!(command, WorkspaceCommands::List { .. });
+    let backend = open_backend_as(&cli.working_dir, true, read).await?;
+    match read {
+        true => backend.initialize_read().await?,
+        false => backend.initialize().await?,
+    }
 
     match command {
         WorkspaceCommands::List { .. } => {
@@ -11082,7 +11255,11 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
             reference, advance, ..
         } => {
             let ws = selected_workspace(cli, &*backend).await?;
-            if let Err(e) = agent::mode::refuse_in_agent_mode("`oxid workspace pin`") {
+            let refused = match agent::mode::refuse_in_agent_mode("`oxid workspace pin`") {
+                Ok(()) => cmd::guard::refuse_write(cli, &*backend, &ws).await,
+                refused => refused,
+            };
+            if let Err(e) = refused {
                 return Err(record_refusal(&*backend, &ws.id, "workspace pin", None, e).await);
             }
             let config = Path::new(&cli.config);
@@ -11115,7 +11292,11 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
 
         WorkspaceCommands::Unpin { .. } => {
             let ws = selected_workspace(cli, &*backend).await?;
-            if let Err(e) = agent::mode::refuse_in_agent_mode("`oxid workspace unpin`") {
+            let refused = match agent::mode::refuse_in_agent_mode("`oxid workspace unpin`") {
+                Ok(()) => cmd::guard::refuse_write(cli, &*backend, &ws).await,
+                refused => refused,
+            };
+            if let Err(e) = refused {
                 return Err(record_refusal(&*backend, &ws.id, "workspace unpin", None, e).await);
             }
             let unpinned = set_pin(&*backend, &ws, None, "workspace unpin");
@@ -11143,6 +11324,7 @@ async fn cmd_workspace(cli: &Cli, command: &WorkspaceCommands) -> Result<()> {
                 );
             }
             let ws = ws.context(format!("Workspace '{}' not found.", name))?;
+            cmd::guard::refuse_lineage_or_delete(&*backend, &ws).await?;
             // Never under a live run, even with -force: the deletion would remove its locks
             // and journal while it creates objects. Its whole-workspace lock keeps new runs
             // out until the workspace (and the lock with it) is gone; dead runs' locks are
@@ -11206,6 +11388,7 @@ async fn set_pin(
 /// `OXID_INSECURE_SKIP_PROVIDER_SIGNATURE`, `dev_overrides` and filesystem mirror installs of
 /// providers not in the lock file. Not a security boundary (see `agent::mode`).
 fn refuse_human_only(cli: &Cli) -> Result<()> {
+    use cmd::migration::MigrationCommands as M;
     use ImportCommands as I;
     use StateCommands as S;
     let state = |f: fn(&StateCommands) -> bool| match &cli.command {
@@ -11213,7 +11396,11 @@ fn refuse_human_only(cli: &Cli) -> Result<()> {
         _ => false,
     };
     // `oxid sync` refuses its own cases (a file, a copy), design 0009, 4.7.
-    let table: [(&str, bool); 16] = [
+    let migration = |f: fn(&cmd::migration::MigrationCommands) -> bool| match &cli.command {
+        Commands::Migration { command } => f(command),
+        _ => false,
+    };
+    let table: [(&str, bool); 24] = [
         ("-adopt-lineage", cli.adopt_lineage),
         ("-allow-empty-state", cli.allow_empty_state),
         ("-allow-shared-objects", cli.allow_shared_objects),
@@ -11244,7 +11431,25 @@ fn refuse_human_only(cli: &Cli) -> Result<()> {
         ),
         (
             "`oxid state pending clear`",
-            state(|c| matches!(c, S::Pending { .. })),
+            state(|c| {
+                matches!(
+                    c,
+                    S::Pending {
+                        command: PendingCommands::Clear { .. }
+                    }
+                )
+            }),
+        ),
+        (
+            "`oxid state pending reconcile`",
+            state(|c| {
+                matches!(
+                    c,
+                    S::Pending {
+                        command: PendingCommands::Reconcile(_)
+                    }
+                )
+            }),
         ),
         (
             "`oxid state export` (state with its secrets)",
@@ -11273,6 +11478,41 @@ fn refuse_human_only(cli: &Cli) -> Result<()> {
         (
             "`oxid state revoke-writer`",
             state(|c| matches!(c, S::RevokeWriter { .. })),
+        ),
+        (
+            "`oxid migration freeze`",
+            migration(|c| matches!(c, M::Freeze { .. })),
+        ),
+        (
+            "`oxid migration cutover`",
+            migration(|c| matches!(c, M::Cutover { .. })),
+        ),
+        (
+            "`oxid migration handback`",
+            migration(|c| matches!(c, M::Handback { .. })),
+        ),
+        (
+            "`oxid migration reconfirm`",
+            migration(|c| matches!(c, M::Reconfirm { .. })),
+        ),
+        (
+            "`oxid migration retire`",
+            migration(|c| matches!(c, M::Retire { .. })),
+        ),
+        (
+            "`oxid migration abort`",
+            migration(|c| matches!(c, M::Abort { .. })),
+        ),
+        (
+            "`oxid migration bulk cutover`",
+            migration(|c| {
+                matches!(
+                    c,
+                    M::Bulk {
+                        command: cmd::bulk::BulkCommands::Cutover(_)
+                    }
+                )
+            }),
         ),
     ];
     for (what, used) in table {
@@ -11704,8 +11944,8 @@ async fn cmd_watch() -> Result<()> {
 }
 
 async fn cmd_history(cli: &Cli, address: &str, limit: usize, json: bool) -> Result<()> {
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let backend = open_backend_read(&cli.working_dir).await?;
+    backend.initialize_read().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
     report_crashes(cli, &*backend, &ws.id).await?;
@@ -12003,8 +12243,8 @@ async fn cmd_blast_radius(
 
     // Open backend once if needed for --state or --plan
     let backend: Option<Box<dyn StateBackend>> = if state_filter || plan_mode {
-        let b = open_backend(&cli.working_dir).await?;
-        b.initialize().await?;
+        let b = open_backend_read(&cli.working_dir).await?;
+        b.initialize_read().await?;
         Some(b)
     } else {
         None
@@ -12429,10 +12669,11 @@ async fn managed_rows(backend: &dyn StateBackend, ws_id: &str) -> Result<Vec<Res
 
 async fn cmd_drift(cli: &Cli, refresh: bool) -> Result<()> {
     let workspace = load_selected_workspace(cli)?;
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let backend = open_backend_read(&cli.working_dir).await?;
+    backend.initialize_read().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
+    cmd::guard::watch(cli, &*backend, &ws).await?;
 
     // Collect attribute-level drift: (address, vec of (attr_name, stored_val, cloud_val))
     let mut attribute_drifts: Vec<(String, Vec<AttrDrift>)> = Vec::new();
@@ -13022,8 +13263,8 @@ fn json_values_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 }
 
 async fn cmd_output(cli: &Cli, name: Option<&str>, json: bool, raw: bool) -> Result<()> {
-    let backend = open_backend(&cli.working_dir).await?;
-    backend.initialize().await?;
+    let backend = open_backend_read(&cli.working_dir).await?;
+    backend.initialize_read().await?;
 
     let ws = selected_workspace(cli, &*backend).await?;
 
