@@ -6,21 +6,40 @@
 cargo build --release
 bench/run.sh 100                      # oxid, terraform, tofu
 bench/run.sh 1000 oxid tofu           # pick engines
-bench/run.sh 5000                     # optional large run
+bench/run.sh 10000 oxid              # release QA only, on a quiet machine
 OXID_BIN=/path/to/oxid bench/run.sh 100
+BENCH_REPEAT=5 bench/run.sh 1000 oxid # more runs per step (default 3)
 BENCH_GEN_FLAGS=--no-indexed-refs BENCH_TAG=compat bench/run.sh 100
 ```
 
 `bench/gen.py <N> <dir>` writes a `main.tf` of exactly N resource instances using only
-`hashicorp/null`, `hashicorp/random` and `hashicorp/time` (no credentials): 40% chains of
-depth 10 (each link references the predecessor's `.id`), 15% `count` groups, 10% `for_each`
-groups, 5% `time_static`, the rest fan-out from a `random_pet` root plus independent pets.
+`hashicorp/null`, `hashicorp/random` and `hashicorp/time` (no credentials), up to 10,000 and
+more: 40% chains of depth 10 (each link references the predecessor's `.id`), 15% `count`
+groups, 10% `for_each` groups, 5% `time_static`, the rest fan-out from a `random_pet` root
+plus independent pets.
 
-`run.sh` times init, first apply, no-op plan (refresh on), no-op plan (refresh off) and
-destroy for each engine in its own fresh directory. Providers are downloaded in an untimed
-warm-up (tf/tofu share `TF_PLUGIN_CACHE_DIR`; oxid gets a copied `.oxid/providers`), so no
-timing includes provider downloads. Each step runs once; `(changes!)` marks a "no-op" plan
-that still proposed changes. Results land in `bench/results/<date>-<size>[-tag].md`.
+`run.sh` runs init, first apply, no-op plan (refresh on), no-op plan (refresh off), import and
+destroy for each engine, `BENCH_REPEAT` times (default 3), each time in a fresh directory.
+Providers are downloaded in an untimed warm-up (tf/tofu share `TF_PLUGIN_CACHE_DIR`; oxid gets
+a copied `.oxid/providers`), so no timing includes provider downloads. Per step it records:
+
+- wall time, the median of the runs that passed; `(changes!)` marks a "no-op" plan that still
+  proposed changes;
+- peak memory, from `/usr/bin/time -l` (macOS) or `-v` (Linux): the largest single process of
+  the step (the engine or one provider), not a sum;
+- database writes (oxid): with SQLite, the bytes the step wrote to the WAL (a reader holds a
+  snapshot open during the step so the WAL is neither reused nor deleted); with
+  `OXID_DATABASE_URL`, the change of `pg_stat_database`'s `xact_commit` and
+  `tup_inserted + tup_updated + tup_deleted` (needs `psql`);
+- lock wait (oxid): the `wait_ms` of the `lock.acquired` debug events, summed (oxid steps run
+  with `TF_LOG=DEBUG` and `TF_LOG_PATH` for it; binaries before 0.11.4 log no such event);
+- failures over the runs.
+
+The import step (oxid only) exports the applied state (`state export`, untimed) and times
+`import tfstate` of it in a fresh initialised directory, on SQLite. The results file names the
+machine, OS, repository commit, the oxid binary and version, and OpenTofu's version. Results
+land in `bench/results/<date>-<size>[-tag].md`. Keep laptop runs at 1,000 resources or fewer;
+the 5,000 and 10,000 runs belong to release QA on a quiet machine.
 
 ### Baseline (oxid 0.4.4, 2026-12-12, Mac15,9, 16 CPUs)
 
