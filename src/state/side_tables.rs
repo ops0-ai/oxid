@@ -14,6 +14,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::error::Refused;
 use super::keys;
+#[cfg(feature = "postgres")]
+use super::migration::SchemaAccess;
 use super::models::{
     run_status, ClientSighting, EncryptionEvent, Lock, MigrationRecordRow, PendingOp, RunRecord,
     RunnerSeen, PLAN_OPERATION,
@@ -933,6 +935,26 @@ impl PostgresBackend {
     }
 
     pub(super) async fn side_plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>> {
+        // `oxid_plan_key` makes the key on first use, a write (design 0010, 4.2).
+        // shortcut: S3's refusal copied, until its `SchemaAccess::refuse_write` is on this branch.
+        if let SchemaAccess::ReadOnly {
+            versions,
+            min_write,
+        } = super::backend::StateBackend::schema_access(self)
+        {
+            let list: Vec<String> = versions.iter().map(i64::to_string).collect();
+            return Err(Refused::with_details(
+                "schema_too_new",
+                format!(
+                    "The state database has schema version {}, written by oxid {min_write} or \
+                     later, which this oxid ({}) may read but not write: upgrade oxid to \
+                     {min_write} to change state.",
+                    list.join(", "),
+                    env!("CARGO_PKG_VERSION")
+                ),
+                serde_json::json!({"mode": "read_only", "versions": versions, "min_write": min_write}),
+            ));
+        }
         sqlx::query_scalar::<_, Option<Vec<u8>>>(&format!(
             "SELECT {}($1)",
             self.function("oxid_plan_key")

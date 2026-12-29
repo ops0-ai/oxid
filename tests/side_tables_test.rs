@@ -618,3 +618,39 @@ async fn plan_key_storage() {
     let err = db.b.plan_key(&ws).await.unwrap_err();
     assert_eq!(refusal_code(&err), Some("migration_required"), "{err:#}");
 }
+
+/// Making a plan key is a write: refused on a database a newer oxid allows this one only to
+/// read (design 0010, 4.2). Passes once track S3's marker rows (4.1) open such a database.
+#[tokio::test]
+async fn pg_plan_key_refused_on_a_read_only_database() {
+    let Some(url) = common::pg_url() else { return };
+    let db = Db::pg(&url, "plankeyro").await;
+    let ws = db.b.create_workspace("prod").await.unwrap();
+    let core = env!("CARGO_PKG_VERSION").split('-').next().unwrap();
+    let (minor, patch) = core.rsplit_once('.').unwrap();
+    let next = format!("{minor}.{}", patch.parse::<u64>().unwrap() + 1);
+    let marker = serde_json::json!({
+        "oxid_compat": 1, "min_read": core, "min_write": next, "note": "test",
+    });
+    db.exec("", "INSERT INTO schema_migrations VALUES (14, now())")
+        .await
+        .unwrap();
+    db.exec(
+        "",
+        &format!("INSERT INTO schema_version VALUES (14, now(), '{marker}')"),
+    )
+    .await
+    .unwrap();
+    let schema = &db._schema.as_ref().unwrap().name;
+    let b = PostgresBackend::connect(&url, schema).await.unwrap();
+    b.initialize().await.unwrap();
+    let err = b.plan_key(&ws).await.unwrap_err();
+    assert_eq!(refusal_code(&err), Some("schema_too_new"), "{err:#}");
+    let details = err
+        .downcast_ref::<Refused>()
+        .unwrap()
+        .details
+        .clone()
+        .unwrap();
+    assert_eq!(details["mode"], "read_only");
+}
