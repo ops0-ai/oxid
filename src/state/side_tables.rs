@@ -799,7 +799,9 @@ impl PostgresBackend {
             Err(e) if sqlstate(&e).as_deref() == Some("42501") => Err(e).context(format!(
                 "This database login may not read the migration record: it needs EXECUTE on \
                  {} (and SELECT on {}.migration_records before `oxid state setup-roles`), \
-                 granted as on resources; `oxid state migrate` with this oxid copies the grants",
+                 granted as on resources. Before setup-roles, `oxid state migrate` with this oxid, \
+                 run by the owner of oxid's tables, copies them; after it, `oxid state \
+                 grant-writer` does",
                 self.function("oxid_migration_record(text)"),
                 self.schema
             )),
@@ -935,34 +937,30 @@ impl PostgresBackend {
     }
 
     pub(super) async fn side_plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>> {
-        // `oxid_plan_key` makes the key on first use, a write (design 0010, 4.2).
-        // shortcut: S3's refusal copied, until its `SchemaAccess::refuse_write` is on this branch.
-        if let SchemaAccess::ReadOnly {
-            versions,
-            min_write,
-        } = super::backend::StateBackend::schema_access(self)
-        {
-            let list: Vec<String> = versions.iter().map(i64::to_string).collect();
-            return Err(Refused::with_details(
-                "schema_too_new",
-                format!(
-                    "The state database has schema version {}, written by oxid {min_write} or \
-                     later, which this oxid ({}) may read but not write: upgrade oxid to \
-                     {min_write} to change state.",
-                    list.join(", "),
-                    env!("CARGO_PKG_VERSION")
-                ),
-                serde_json::json!({"mode": "read_only", "versions": versions, "min_write": min_write}),
-            ));
-        }
-        sqlx::query_scalar::<_, Option<Vec<u8>>>(&format!(
-            "SELECT {}($1)",
+        // An existing key is read on any database; making one is a write (design 0010, 4.2),
+        // so a read-only schema asks for none (and the function makes none in a read-only
+        // transaction): refused only when none exists. The function makes the key itself, so
+        // no key is ever a statement parameter. Planners make one (`may_write` is false
+        // for them), so the server decides for logins.
+        let access = super::backend::StateBackend::schema_access(self);
+        let key = sqlx::query_scalar::<_, Option<Vec<u8>>>(&format!(
+            "SELECT {}($1, $2)",
             self.function("oxid_plan_key")
         ))
         .bind(workspace_id)
+        .bind(access == SchemaAccess::ReadWrite)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| pg_side_error(e, workspace_id, None))
+        .map_err(|e| pg_side_error(e, workspace_id, None))?;
+        if key.is_none() {
+            access.refuse_write()?;
+            return Err(Refused::error(
+                "write_not_permitted",
+                "This workspace has no plan key yet, and this database login may not make one: \
+                 a writer's `oxid plan -out` makes it once.",
+            ));
+        }
+        Ok(key)
     }
 
     pub(super) async fn side_all_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {

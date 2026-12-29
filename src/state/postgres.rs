@@ -677,6 +677,74 @@ impl PostgresBackend {
         .fetch_one(&self.pool)
         .await?;
         self.login_writes.store(writes, Ordering::Relaxed);
+        // Best effort, never a failed open: a warning for administrators (who can fix it),
+        // a debug line for everyone else.
+        let mut missing = Vec::new();
+        if let Ok(mut conn) = self.pool.acquire().await {
+            missing = roles::planners_missing(&mut conn, &self.schema)
+                .await
+                .unwrap_or_default();
+        }
+        if !missing.is_empty() {
+            let text = format!(
+                "the plan-only group of schema {} may not run {}: `plan -out` by its logins \
+                 fails until an administrator runs `oxid state grant-writer -plan-only` with \
+                 this oxid, which grants them",
+                self.schema,
+                missing.join(", ")
+            );
+            let admin: bool = sqlx::query_scalar(
+                "SELECT COALESCE(pg_has_role(session_user, (SELECT c.relowner FROM pg_class c
+                    WHERE c.oid = to_regclass($1)), 'MEMBER'), false)",
+            )
+            .bind(format!("{}.resources", self.schema))
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false);
+            match admin {
+                true => eprintln!("warning: {text}"),
+                false => tracing::debug!("{text}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Version 4's grants again (`PG_V4_GRANTS_SQL`), before `setup-roles`, when the login owns
+    /// oxid's tables and a role that may write `resources` lacks what the install would have
+    /// copied to it (granted after the install): the commit guard names `oxid state migrate`
+    /// for that. One catalog read otherwise. After `setup-roles` the functions are definers and
+    /// `harden` grants.
+    async fn copy_v4_grants(&self) -> Result<()> {
+        let s = &self.schema;
+        let due: bool = sqlx::query_scalar(&format!(
+            "SELECT to_regprocedure('{s}.oxid__note_client(text)') IS NOT NULL
+               AND NOT COALESCE((SELECT e.enabled FROM {s}.enforcement e WHERE e.id = 1), false)
+               AND pg_has_role(session_user, (SELECT c.relowner FROM pg_class c
+                                              WHERE c.oid = '{s}.resources'::regclass), 'MEMBER')
+               AND EXISTS (
+                 SELECT 1 FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+                 JOIN pg_roles r ON r.oid = a.grantee
+                 WHERE c.oid = '{s}.resources'::regclass
+                   AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
+                   AND (NOT has_table_privilege(r.oid, '{s}.migration_records', a.privilege_type)
+                        OR NOT has_function_privilege(r.oid, '{s}.oxid_migration_record(text)',
+                                                      'EXECUTE')
+                        OR (a.privilege_type <> 'SELECT' AND (
+                            NOT has_table_privilege(r.oid, '{s}.plan_keys', a.privilege_type)
+                            OR NOT has_function_privilege(r.oid, '{s}.oxid__note_client(text)',
+                                                          'EXECUTE')))))"
+        ))
+        .fetch_one(&self.pool)
+        .await?;
+        if due {
+            let mut tx = self.pool.begin().await?;
+            run_batch(
+                &mut tx,
+                &postgres_schema::PG_V4_GRANTS_SQL.replace("@S@", s),
+            )
+            .await?;
+            tx.commit().await?;
+        }
         Ok(())
     }
 
@@ -1534,6 +1602,7 @@ async fn query_views(
                     .iter()
                     .map(|t| t.to_string()),
             )
+            .chain(side_tables::SIDE_TABLES.iter().map(|t| t.to_string()))
             .collect::<Vec<_>>(),
     )
     .fetch_one(&mut **tx)
@@ -2077,6 +2146,11 @@ impl StateBackend for PostgresBackend {
                     tracing::debug!(error = %format!("{e:#}"), "Query views not updated");
                 }
             }
+            if !dry_run && applied.contains(&13) {
+                if let Err(e) = self.copy_v4_grants().await {
+                    tracing::debug!(error = %format!("{e:#}"), "Version 4 grants not copied");
+                }
+            }
             return Ok(pending);
         }
         // After setup-roles only the owner role's members migrate, as that role. A writer that
@@ -2216,7 +2290,7 @@ impl StateBackend for PostgresBackend {
         self.writable()?;
         sqlx::query(&format!(
             "SELECT {}($1)",
-            self.function("oxid_delete_workspace")
+            self.function("oxid_delete_workspace_v4")
         ))
         .bind(name)
         .execute(&self.pool)

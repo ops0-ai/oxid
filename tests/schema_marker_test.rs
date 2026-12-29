@@ -39,6 +39,16 @@ fn this() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// The highest `min_write` this oxid writes: its own version, or for a pre-release (which may
+/// lack what its release writes, design 0010, 4.1) the previous patch.
+fn writes_at() -> String {
+    let Some((core, _)) = this().split_once('-') else {
+        return this().to_string();
+    };
+    let (rest, patch) = core.rsplit_once('.').unwrap();
+    format!("{rest}.{}", patch.parse::<u64>().unwrap().saturating_sub(1))
+}
+
 fn next_patch() -> String {
     let core = this().split('-').next().unwrap();
     let (rest, patch) = core.rsplit_once('.').unwrap();
@@ -310,7 +320,7 @@ fn read_only_database_reads_but_refuses_writes() {
         );
         // Its own oxid's migration (min_write this version): written as usual.
         uncraft(&p);
-        craft(&p, Some(&marker(this(), this())));
+        craft(&p, Some(&marker(this(), &writes_at())));
         p.ok(&["apply", "-auto-approve"]);
     }
 }
@@ -489,7 +499,7 @@ fn newer_database_keeps_its_views() {
         .replace("oxid query redaction body 4", "another oxid's body");
     p.exec(&other);
     let before = body();
-    craft(&p, Some(&marker(this(), this())));
+    craft(&p, Some(&marker(this(), &writes_at())));
     p.write("main.tf", CHANGED);
     p.ok(&["apply", "-auto-approve"]);
     p.ok(&["plan"]);

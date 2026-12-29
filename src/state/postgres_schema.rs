@@ -307,21 +307,35 @@ CREATE TABLE IF NOT EXISTS enforcement (
 /// (design 0010, 4.5), which ends with its own grants.
 pub const PG_FUNCTIONS_SQL: &str = concat!(
     include_str!("postgres_functions.sql"),
-    include_str!("postgres_functions_v4.sql")
+    include_str!("postgres_functions_v4.sql"),
+    include_str!("postgres_functions_v4_grants.sql")
 );
+
+/// Version 4's grants alone (the end of [`PG_FUNCTIONS_SQL`]), with `@S@` for oxid's schema:
+/// `migrate` runs them again before `setup-roles` when a role that may write `resources` lacks
+/// them (a login granted after the install), so `oxid state migrate` is the remedy the commit
+/// guard names. Idempotent.
+pub const PG_V4_GRANTS_SQL: &str = include_str!("postgres_functions_v4_grants.sql");
 
 /// The version of [`PG_FUNCTIONS_SQL`], apart from the migrations: raised whenever a body
 /// changes, so `migrate` installs the bodies again under the migration lock. No migration
 /// number, so older 0.11 binaries (bundle 1, no version recorded) keep opening the database;
 /// the bundle keeps every signature they call. Recorded as the comment of `oxid_commit`
 /// (`FUNCTIONS_COMMENT` and the version), which no older binary touches.
-pub const PG_FUNCTIONS_VERSION: i64 = 3;
+pub const PG_FUNCTIONS_VERSION: i64 = 4;
 
 /// The comment that records the bundle's version, before the number.
 pub const FUNCTIONS_COMMENT: &str = "oxid write functions ";
 
-/// Tables only owners read: no query view, and writers get no SELECT on them.
-pub const PRIVATE_TABLES: &[&str] = &["writer_scopes", "enforcement"];
+/// Tables only owners read: no query view, and writers get no SELECT on them. The plan keys
+/// and older clients' sightings (side tables, design 0010, 5.1) are read through definer
+/// functions only.
+pub const PRIVATE_TABLES: &[&str] = &[
+    "writer_scopes",
+    "enforcement",
+    "plan_keys",
+    "client_sightings",
+];
 
 /// Migration 12 (see `migration::SQLITE_V12`), applied on open. `encryption_keys` is never
 /// granted to the query role (`oxid_tables` leaves it out): wrapped keys are not for queries.

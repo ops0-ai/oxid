@@ -47,9 +47,21 @@ pub fn planners_role_name(database: &str, schema: &str) -> String {
     role_name("planners", database, schema)
 }
 
-/// What `plan -out` writes: its run row and results. Every other write function refuses a
-/// plan-only login (no EXECUTE).
-const PLAN_FUNCTIONS: [&str; 3] = ["oxid_begin_run", "oxid_finish_run", "oxid_run_results"];
+/// What `plan -out` writes (its run row and results) and reads (the plan key and the
+/// migration record; design 0010, 4.5). Every other write function refuses
+/// a plan-only login (no EXECUTE).
+const PLAN_FUNCTIONS: [&str; 5] = [
+    "oxid_begin_run",
+    "oxid_finish_run",
+    "oxid_run_results",
+    "oxid_migration_record",
+    "oxid_plan_key",
+];
+
+/// The reads every login that may read `resources` may also make, planners and read-only
+/// logins included (design 0010, 4.5): never PUBLIC. (Older clients' sightings are read by
+/// `freeze`, `cutover` and `handback`, writes: writers only.)
+const READ_FUNCTIONS: [&str; 1] = ["oxid_migration_record"];
 
 /// The plan-only group, if it exists and is oxid's: NOLOGIN, no attributes, a member of no
 /// role, and administered only by the owner role and its members (a group someone else made
@@ -224,7 +236,55 @@ END $do$"#
         .execute(&mut *tx)
         .await?;
     }
+    // Any other role that reads resources (a reporting login running `plan`) reads the
+    // migration record too, as the version 4 install granted it (design 0010, 4.5, 5.1).
+    if tables.iter().any(|t| t == "migration_records") {
+        sqlx::query(&format!(
+            r#"DO $do$
+DECLARE
+  g name;
+  f regprocedure;
+BEGIN
+  FOR g IN SELECT DISTINCT r.rolname FROM pg_class c
+           CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
+           WHERE c.oid = '{schema}.resources'::regclass AND a.privilege_type = 'SELECT'
+             AND a.grantee <> c.relowner LOOP
+    EXECUTE format('GRANT SELECT ON {schema}.migration_records TO %I', g);
+    FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
+             WHERE p.pronamespace = '{schema}'::regnamespace
+               AND p.proname = ANY (ARRAY['{}']::name[])
+               AND p.proowner = '{owner}'::regrole LOOP
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', f, g);
+    END LOOP;
+  END LOOP;
+END $do$"#,
+            READ_FUNCTIONS.join("', '")
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
     Ok(())
+}
+
+/// The [`PLAN_FUNCTIONS`] the plan-only group of `schema` may not run: a group 0.11.3's
+/// `grant-writer -plan-only` made or hardened after the version 4 install lacks the new ones
+/// (design 0010, 4.5). Empty without the group or the functions.
+pub(crate) async fn planners_missing(
+    conn: &mut sqlx::PgConnection,
+    schema: &str,
+) -> Result<Vec<String>> {
+    let database = PostgresBackend::database(&mut *conn).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT p.proname::text FROM pg_proc p JOIN pg_roles r ON r.rolname = $3
+         WHERE p.pronamespace = to_regnamespace($1) AND p.proname = ANY ($2)
+           AND NOT has_function_privilege(r.oid, p.oid, 'EXECUTE')
+         ORDER BY 1",
+    )
+    .bind(schema)
+    .bind(PLAN_FUNCTIONS.to_vec())
+    .bind(planners_role_name(&database, schema))
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// The names of oxid's write functions, as migration 13 creates them.
@@ -248,7 +308,7 @@ async fn existing_tables(conn: &mut sqlx::PgConnection, schema: &str) -> Result<
     .bind(schema)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(oxid_tables()
+    let mut tables: Vec<String> = oxid_tables()
         .into_iter()
         .chain(
             postgres_schema::PRIVATE_TABLES
@@ -258,8 +318,17 @@ async fn existing_tables(conn: &mut sqlx::PgConnection, schema: &str) -> Result<
         // Not a query table (the query role never reads wrapped keys), but oxid's: writers read
         // it, to open their workspace's values with their key.
         .chain(["encryption_keys".to_string()])
+        // The side tables (design 0010, 5.1): oxid's, so the owner role owns them too.
+        .chain(
+            super::side_tables::SIDE_TABLES
+                .iter()
+                .map(|t| t.to_string()),
+        )
         .filter(|t| existing.contains(t))
-        .collect())
+        .collect();
+    tables.sort();
+    tables.dedup();
+    Ok(tables)
 }
 
 /// A privilege `setup-roles` revoked.
