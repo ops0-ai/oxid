@@ -4744,14 +4744,7 @@ async fn detect_revision(cli: &Cli, workspace: &config::types::WorkspaceConfig) 
         })
         .collect();
     let yaml = matches!(loader::detect_mode(dir), loader::ConfigMode::Yaml);
-    let strict = match std::env::var("OXID_STALE_GUARD").ok().as_deref() {
-        None | Some("") => false,
-        Some("strict") => true,
-        Some(other) => bail!(
-            "OXID_STALE_GUARD={other:?} is not a value oxid accepts: set it to `strict`, or leave \
-             it unset (or empty) for the default."
-        ),
-    };
+    let strict = revision::stale_guard()? == revision::StaleGuard::Strict;
     let mut current = revision::detect(dir, &modules, &var_files, yaml).await;
     current.strict = strict;
     if !current.changed_since_load.is_empty() {

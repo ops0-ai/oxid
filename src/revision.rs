@@ -45,6 +45,28 @@ pub struct Current {
     pub strict: bool,
 }
 
+/// What the guard does with an update over a writer a shallow or partial clone cannot check
+/// (`OXID_STALE_GUARD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleGuard {
+    /// Unset or empty: warned.
+    Default,
+    /// `strict`: refused.
+    Strict,
+}
+
+/// `OXID_STALE_GUARD`, refused when it is not a value oxid accepts.
+pub fn stale_guard() -> anyhow::Result<StaleGuard> {
+    match std::env::var("OXID_STALE_GUARD").ok().as_deref() {
+        None | Some("") => Ok(StaleGuard::Default),
+        Some("strict") => Ok(StaleGuard::Strict),
+        Some(other) => anyhow::bail!(
+            "OXID_STALE_GUARD={other:?} is not a value oxid accepts: set it to `strict`, or leave \
+             it unset (or empty) for the default."
+        ),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Repo {
     pub top: PathBuf,
