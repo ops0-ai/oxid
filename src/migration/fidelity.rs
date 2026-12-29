@@ -30,27 +30,34 @@ impl FidelityReport {
     /// The lines to print on stderr after the import or sync: one when it was kept exactly,
     /// else a warning and the list.
     pub fn lines(&self) -> Vec<String> {
-        let mut out = Vec::new();
         let kept = format!(
             "Fidelity: {} addresses, {} outputs",
             self.addresses, self.outputs
         );
-        if self.differences.is_empty() && self.unknown.is_empty() {
-            out.push(format!("{kept}, kept exactly"));
-        } else {
-            out.push(format!(
-                "warning: {kept}: {} difference(s), {} unknown field(s) not kept (a bug in oxid; \
-                 -strict-fidelity refuses this)",
-                self.differences.len(),
+        let mut problems = Vec::new();
+        if !self.differences.is_empty() {
+            problems.push(format!(
+                "{} difference(s) between what oxid wrote and the state it read (a bug in oxid: \
+                 please report it)",
+                self.differences.len()
+            ));
+        }
+        if !self.unknown.is_empty() {
+            problems.push(format!(
+                "{} field(s) oxid does not read, not kept (-strict-fidelity refuses them)",
                 self.unknown.len()
             ));
-            out.extend(self.differences.iter().map(|d| format!("  differs: {d}")));
-            out.extend(
-                self.unknown
-                    .iter()
-                    .map(|u| format!("  unknown, not kept: {u}")),
-            );
         }
+        let mut out = vec![match problems.is_empty() {
+            true => format!("{kept}, kept exactly"),
+            false => format!("warning: {kept}: {}", problems.join("; ")),
+        }];
+        out.extend(self.differences.iter().map(|d| format!("  differs: {d}")));
+        out.extend(
+            self.unknown
+                .iter()
+                .map(|u| format!("  unknown, not kept: {u}")),
+        );
         out.extend(self.not_kept.iter().map(|n| format!("  not kept: {n}")));
         out.extend(self.notes.iter().map(|n| format!("  note: {n}")));
         out

@@ -23,7 +23,7 @@ pub struct AssessArgs {
     #[arg(long = "workspace", value_name = "NAME")]
     pub workspaces: Vec<String>,
     /// Assess every workspace the backend holds
-    #[arg(long)]
+    #[arg(long, conflicts_with = "workspaces")]
     pub all_workspaces: bool,
     /// Backend settings (a file or KEY=VALUE, repeatable), as `oxid init -backend-config`
     #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
@@ -220,6 +220,8 @@ pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
             None
         }
     };
+    // A block that cannot be read is reported as such, never as the local backend.
+    let unreadable = configured.is_none();
     let configured = configured.unwrap_or(Configured::Local(Settings::new()));
     backend_findings.extend(backend_settings(&configured));
 
@@ -235,6 +237,7 @@ pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
         let mut findings = config.findings.clone();
         findings.extend(backend_findings.iter().cloned());
         let (kind, settings) = match &configured {
+            _ if unreadable => ("unknown", &Settings::new()),
             Configured::Local(s) => ("local", s),
             Configured::Backend(t, s) => (t.as_str(), s),
         };
@@ -267,7 +270,9 @@ pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
                 findings,
                 backend: report::Backend {
                     kind: kind.to_string(),
-                    label: r.source.map(|s| s.label).unwrap_or_default(),
+                    label: (r.source.filter(|_| !unreadable))
+                        .map(|s| s.label)
+                        .unwrap_or_default(),
                     partial: !args.backend_config.is_empty(),
                     credentials,
                 },

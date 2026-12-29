@@ -118,8 +118,8 @@ pub fn init(cli: &Options) {
     // `oxid migration assess -bundle`: this run's log at debug level, in memory (design 0010,
     // 6.3); its argument is not parsed yet, hence the look at the raw arguments.
     let bundle = std::env::args().skip(1).any(|a| {
-        let a = a.trim_start_matches('-');
-        a == "bundle" || a.starts_with("bundle=")
+        let flag = a.trim_start_matches('-');
+        a.starts_with('-') && (flag == "bundle" || flag.starts_with("bundle="))
     });
     let capture = bundle.then(|| {
         let layer = fmt::layer()
