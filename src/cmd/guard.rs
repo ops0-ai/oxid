@@ -629,6 +629,37 @@ pub async fn after_sync(backend: &dyn StateBackend, ws: &Workspace, run_id: &str
         }
         _ => return Ok(()),
     };
+    // Only a pathless sync of the migration's own source ends it: a file or standard input
+    // may mirror the workspace but proves nothing about the backend Terraform writes.
+    let expected = (rec.fingerprints.get(step::HANDBACK))
+        .or_else(|| rec.fingerprints.get(step::OWNED))
+        .map(|f| f.source.clone());
+    let synced = (backend
+        .provenance_runs(&ws.id, crate::state::source::KEY, 10)
+        .await?)
+        .into_iter()
+        .find(|(run, _)| run.id == run_id)
+        .and_then(|(_, v)| serde_json::from_value::<Source>(v).ok());
+    let ours = match (&expected, &synced) {
+        (Some(e), Some(s)) => e.label == s.label && e.hash == s.hash,
+        _ => false,
+    };
+    if !ours {
+        eprintln!(
+            "{} this sync read {}, not the migration's source{}: workspace migration {} stays \
+             {}. `oxid sync` without a file, from the configured backend, ends it.",
+            "warning:".yellow().bold(),
+            synced
+                .as_ref()
+                .map_or("an unknown source".into(), |s| s.label.clone()),
+            expected
+                .as_ref()
+                .map_or(String::new(), |e| format!(" ({})", e.label)),
+            rec.row.id,
+            rec.state
+        );
+        return Ok(());
+    }
     let event = json!({ "sync_run": run_id, "note": note });
     let ended = put(backend, ws, &rec, MigrationState::SourceOwned, event).await?;
     println!(

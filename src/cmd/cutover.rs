@@ -291,6 +291,7 @@ async fn read_unchanged(
         .read()
         .await
         .map_err(|e| fingerprint_error(ws, &fp.source.label, e))?;
+    // No version read is a mismatch, never a default that could equal another default.
     let now = read.version.clone().unwrap_or_default();
     if read.state.is_none() || !same(&fp.version, &now) {
         return Err(guard::precondition(
@@ -313,8 +314,11 @@ async fn read_unchanged(
 }
 
 /// Two full reads of one state object: the object's version, and the same body.
+/// A missing version on either side never matches (`None == None` is not the same object).
 fn same(then: &SourceVersion, now: &SourceVersion) -> bool {
-    then.same_object(now) != Some(false) && then.content_sha256 == now.content_sha256
+    then.content_sha256.is_some()
+        && then.same_object(now) != Some(false)
+        && then.content_sha256 == now.content_sha256
 }
 
 /// Step 4: store the final sync's run and fingerprint, sync, record `final_sync`.
