@@ -7,6 +7,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, Instrument};
 
 use super::cache::{ProviderCache, VerifiedProvider};
+use super::failure::{Classify, Stage};
 use super::install::{Installation, Location, Source};
 use super::lockfile::provider_address;
 use super::protocol::{FunctionResult, FunctionSignature, ProviderConnection, ProviderSchema};
@@ -767,13 +768,15 @@ impl ProviderManager {
         if crate::executor::builtin_provider::is_builtin(&key) {
             return Ok(());
         }
-        let provider = self
-            .ensure_provider(split_instance(instance).0, version_constraint)
-            .await?;
+        let named = instance_provider_source(&key);
+        let provider = (self.ensure_provider(split_instance(instance).0, version_constraint))
+            .await
+            .classify(named, Stage::Install)?;
         let mut conn = ProviderConnection::start(&provider.binary)
             .await
-            .with_context(|| format!("Failed to start provider {}", key))?;
-        let schema = self.schema_for(&conn, &provider).await?;
+            .with_context(|| format!("Failed to start provider {}", key))
+            .classify(named, Stage::Start)?;
+        let schema = (self.schema_for(&conn, &provider).await).classify(named, Stage::Schema)?;
         let config = make_config.map(|f| f(schema.summary())).transpose()?;
         conn.set_schema(schema);
         if let Some(config) = config {
@@ -789,7 +792,8 @@ impl ProviderManager {
             conn.configure("oxid", &config)
                 .instrument(span)
                 .await
-                .with_context(|| format!("Failed to configure provider {}", key))?;
+                .with_context(|| format!("Failed to configure provider {}", key))
+                .classify(named, Stage::Configure)?;
         }
         // A concurrent start of the same instance may have won; dropping ours kills it.
         (self.connections.write().await)
@@ -805,11 +809,13 @@ impl ProviderManager {
         source: &str,
         version_constraint: &str,
     ) -> Result<Arc<ProviderSchema>> {
-        let provider = self.ensure_provider(source, version_constraint).await?;
+        let provider = (self.ensure_provider(source, version_constraint).await)
+            .classify(source, Stage::Install)?;
         let conn = ProviderConnection::start(&provider.binary)
             .await
-            .with_context(|| format!("Failed to start provider {}", source))?;
-        let schema = self.schema_for(&conn, &provider).await;
+            .with_context(|| format!("Failed to start provider {}", source))
+            .classify(source, Stage::Start)?;
+        let schema = (self.schema_for(&conn, &provider).await).classify(source, Stage::Schema);
         let _ = conn.stop().await;
         schema
     }
@@ -871,7 +877,8 @@ impl ProviderManager {
             return Ok(());
         }
         let conn = self.connected(&key).await?;
-        conn.validate_resource_config(type_name, config).await
+        (conn.validate_resource_config(type_name, config).await)
+            .classify(instance_provider_source(&key), Stage::Validate)
     }
 
     /// Execute a plan for a single resource.
@@ -905,6 +912,7 @@ impl ProviderManager {
             prior_private,
         )
         .await
+        .classify(instance_provider_source(&key), Stage::Plan)
     }
 
     /// Execute an apply for a single resource.
@@ -934,6 +942,7 @@ impl ProviderManager {
             planned_private,
         )
         .await
+        .classify(instance_provider_source(&key), Stage::Apply)
     }
 
     /// Read a resource's current state from the provider.
@@ -955,7 +964,8 @@ impl ProviderManager {
 
         let conn = self.connected(&key).await?;
 
-        conn.read_resource(type_name, current_state, private).await
+        (conn.read_resource(type_name, current_state, private).await)
+            .classify(instance_provider_source(&key), Stage::Read)
     }
 
     /// Upgrade a stored state written with schema `version` (UpgradeResourceState).
@@ -975,6 +985,7 @@ impl ProviderManager {
 
         conn.upgrade_resource_state(type_name, version, raw_json)
             .await
+            .classify(instance_provider_source(&key), Stage::Upgrade)
     }
 
     /// Import an existing object by ID (ImportResourceState).
@@ -991,7 +1002,8 @@ impl ProviderManager {
 
         let conn = self.connected(&key).await?;
 
-        conn.import_resource(type_name, id).await
+        (conn.import_resource(type_name, id).await)
+            .classify(instance_provider_source(&key), Stage::Import)
     }
 
     /// Move a stored object of `source_type` (provider `source_provider`, a full address)
@@ -1028,6 +1040,7 @@ impl ProviderManager {
             target_type,
         )
         .await
+        .classify(instance_provider_source(&key), Stage::Upgrade)
     }
 
     /// Read a data source: its state, and the mark paths of the parts it reads as sensitive
@@ -1057,7 +1070,9 @@ impl ProviderManager {
 
         let conn = self.connected(&key).await?;
 
-        Ok((conn.read_data_source(type_name, config).await?, Vec::new()))
+        let read = (conn.read_data_source(type_name, config).await)
+            .classify(instance_provider_source(&key), Stage::Read)?;
+        Ok((read, Vec::new()))
     }
 
     /// The schema of the ephemeral resource type `type_name` of the provider instance `source`
@@ -1085,8 +1100,9 @@ impl ProviderManager {
     ) -> Result<crate::provider::protocol::OpenedEphemeral> {
         let key = self.instance_key(source)?;
         let conn = self.connected(&key).await?;
-        conn.validate_ephemeral(type_name, config).await?;
-        conn.open_ephemeral(type_name, config).await
+        let named = instance_provider_source(&key);
+        (conn.validate_ephemeral(type_name, config).await).classify(named, Stage::Validate)?;
+        (conn.open_ephemeral(type_name, config).await).classify(named, Stage::Read)
     }
 
     /// RenewEphemeralResource (see [`crate::provider::protocol::ProviderConnection::renew_ephemeral`]).
@@ -1098,7 +1114,8 @@ impl ProviderManager {
     ) -> Result<(Option<std::time::SystemTime>, Option<Vec<u8>>)> {
         let key = self.instance_key(source)?;
         let conn = self.connected(&key).await?;
-        conn.renew_ephemeral(type_name, private).await
+        (conn.renew_ephemeral(type_name, private).await)
+            .classify(instance_provider_source(&key), Stage::Read)
     }
 
     /// CloseEphemeralResource.
@@ -1110,7 +1127,8 @@ impl ProviderManager {
     ) -> Result<()> {
         let key = self.instance_key(source)?;
         let conn = self.connected(&key).await?;
-        conn.close_ephemeral(type_name, private).await
+        (conn.close_ephemeral(type_name, private).await)
+            .classify(instance_provider_source(&key), Stage::Close)
     }
 
     /// Get the schema for a specific resource type.
@@ -1214,7 +1232,7 @@ impl ProviderManager {
 
         let mut conns = self.connections.write().await;
         if let Some(conn) = conns.remove(&key) {
-            conn.stop().await?;
+            (conn.stop().await).classify(instance_provider_source(&key), Stage::Close)?;
         }
         Ok(())
     }

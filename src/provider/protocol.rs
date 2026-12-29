@@ -92,7 +92,8 @@ const EPHEMERAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 macro_rules! ephemeral_rpc {
     ($self:ident, $rpc:ident, |$pb:ident| $request:expr, |$r:ident| $done:expr) => {{
         let what = stringify!($rpc);
-        let failed = |e: tonic::Status| anyhow::anyhow!("{what} RPC failed: {}", e.message());
+        let failed =
+            |e: tonic::Status| rpc_failed(&e, format!("{what} RPC failed: {}", e.message()));
         let late = |_| anyhow::anyhow!("{what}: the provider did not answer in time");
         match $self.protocol_version {
             ProtocolVersion::V5 => {
@@ -589,12 +590,16 @@ impl ProviderConnection {
                 tokio::spawn(async move {
                     let _ = tokio::time::timeout(STOP_TIMEOUT, send_stop(v5, v6)).await;
                 });
-                bail!(
-                    "{rpc} for {target}: the provider did not answer within {}s, so oxid sent it \
-                     Stop. A slow cloud API can take longer: set OXID_PROVIDER_RPC_TIMEOUT (for \
-                     example 1h) to wait longer",
-                    started.elapsed().as_secs()
-                )
+                Err(RpcError {
+                    code: tonic::Code::DeadlineExceeded,
+                    text: format!(
+                        "{rpc} for {target}: the provider did not answer within {}s, so oxid \
+                         sent it Stop. A slow cloud API can take longer: set \
+                         OXID_PROVIDER_RPC_TIMEOUT (for example 1h) to wait longer",
+                        started.elapsed().as_secs()
+                    ),
+                }
+                .into())
             }
         }
     }
@@ -848,7 +853,10 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("PlanResourceChange RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("PlanResourceChange RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 // Log the error details for debugging
@@ -915,7 +923,10 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("PlanResourceChange RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("PlanResourceChange RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
@@ -976,10 +987,9 @@ impl ProviderConnection {
                         .await
                         .map_err(|_| apply_timed_out(type_name, timeout_dur))?
                         .map_err(|e| {
-                            anyhow::anyhow!(
-                                "ApplyResourceChange RPC failed for {}: {}",
-                                type_name,
-                                e
+                            rpc_failed(
+                                &e,
+                                format!("ApplyResourceChange RPC failed for {}: {}", type_name, e),
                             )
                         })?;
                 let mut inner = response.into_inner();
@@ -1055,10 +1065,9 @@ impl ProviderConnection {
                         .await
                         .map_err(|_| apply_timed_out(type_name, timeout_dur))?
                         .map_err(|e| {
-                            anyhow::anyhow!(
-                                "ApplyResourceChange RPC failed for {}: {}",
-                                type_name,
-                                e
+                            rpc_failed(
+                                &e,
+                                format!("ApplyResourceChange RPC failed for {}: {}", type_name, e),
                             )
                         })?;
                 let mut inner = response.into_inner();
@@ -1123,7 +1132,10 @@ impl ProviderConnection {
                     .bounded("ReadResource", type_name, client.read_resource(request))
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("ReadResource RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("ReadResource RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
@@ -1153,7 +1165,10 @@ impl ProviderConnection {
                     .bounded("ReadResource", type_name, client.read_resource(request))
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("ReadResource RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("ReadResource RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
@@ -1180,8 +1195,12 @@ impl ProviderConnection {
         version: i64,
         raw_json: &[u8],
     ) -> Result<serde_json::Value> {
-        let failed =
-            |e| anyhow::anyhow!("UpgradeResourceState RPC failed for {}: {}", type_name, e);
+        let failed = |e| {
+            rpc_failed(
+                &e,
+                format!("UpgradeResourceState RPC failed for {}: {}", type_name, e),
+            )
+        };
         let ty = self.schema()?.resource_type(type_name)?;
         let raw = old_version_state_json(raw_json, &ty)
             .with_context(|| format!("encoding the stored state of {type_name}"))?;
@@ -1264,7 +1283,10 @@ impl ProviderConnection {
                 "Unable to Move Resource State: the provider of {target_type} does not support \
                  moving resource state from another resource type"
             ),
-            _ => anyhow::anyhow!("MoveResourceState RPC failed for {}: {}", target_type, e),
+            _ => rpc_failed(
+                &e,
+                format!("MoveResourceState RPC failed for {}: {}", target_type, e),
+            ),
         };
         let ty = self.schema()?.resource_type(target_type)?;
         let (state, private) = match self.protocol_version {
@@ -1362,7 +1384,10 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("ReadDataSource RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
@@ -1388,7 +1413,10 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("ReadDataSource RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("ReadDataSource RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
@@ -1512,7 +1540,10 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("ImportResourceState RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("ImportResourceState RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v5(&inner.diagnostics)?;
@@ -1549,7 +1580,10 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!("ImportResourceState RPC failed for {}: {}", type_name, e)
+                        rpc_failed(
+                            &e,
+                            format!("ImportResourceState RPC failed for {}: {}", type_name, e),
+                        )
                     })?;
                 let inner = response.into_inner();
                 check_diagnostics_v6(&inner.diagnostics)?;
@@ -1597,10 +1631,12 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!(
-                            "ValidateResourceTypeConfig RPC failed for {}: {}",
-                            type_name,
-                            e
+                        rpc_failed(
+                            &e,
+                            format!(
+                                "ValidateResourceTypeConfig RPC failed for {}: {}",
+                                type_name, e
+                            ),
                         )
                     })?;
                 check_diagnostics_v5(&response.into_inner().diagnostics)?;
@@ -1620,10 +1656,9 @@ impl ProviderConnection {
                     )
                     .await?
                     .map_err(|e| {
-                        anyhow::anyhow!(
-                            "ValidateResourceConfig RPC failed for {}: {}",
-                            type_name,
-                            e
+                        rpc_failed(
+                            &e,
+                            format!("ValidateResourceConfig RPC failed for {}: {}", type_name, e),
                         )
                     })?;
                 check_diagnostics_v6(&response.into_inner().diagnostics)?;
@@ -1929,6 +1964,23 @@ pub struct ReadResult {
 pub struct ApplyResult {
     pub new_state: Option<serde_json::Value>,
     pub private_data: Vec<u8>,
+}
+
+/// A failed RPC, its text as before, keeping the gRPC code it failed with, from which
+/// `failure::retryable` is read (design 0010, M6.3).
+#[derive(Debug, thiserror::Error)]
+#[error("{text}")]
+pub struct RpcError {
+    pub code: tonic::Code,
+    text: String,
+}
+
+fn rpc_failed(e: &tonic::Status, text: String) -> anyhow::Error {
+    RpcError {
+        code: e.code(),
+        text,
+    }
+    .into()
 }
 
 /// ApplyResourceChange answered with errors. `new_state` is the object as the provider left

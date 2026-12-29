@@ -3167,7 +3167,7 @@ impl ResourceEngine {
         let mut results = walker
             .walk_with_filter(
                 &graph,
-                Arc::new(executor),
+                Arc::new(locating(executor, run_id)),
                 crate::dag::walker::WalkMode::Apply,
                 Some(changed_for_walker),
             )
@@ -3467,7 +3467,7 @@ impl ResourceEngine {
         }))
         .await;
         let prov = destroy_provisioners_of(workspace, to_destroy.iter().map(String::as_str));
-        let executor = Arc::new(destroy_executor(
+        let executor = destroy_executor(
             Arc::clone(&self.provider_manager),
             writer.clone(),
             workspace_id.to_string(),
@@ -3478,7 +3478,8 @@ impl ResourceEngine {
             Arc::clone(&to_destroy),
             Arc::new(moves),
             Arc::new(prov),
-        ));
+        );
+        let executor = Arc::new(locating(executor, run_id));
 
         // Progress is shown only for what is destroyed.
         let shown: Arc<HashMap<String, String>> = Arc::new(
@@ -4219,6 +4220,21 @@ async fn deposed_changes(
 
 /// Destroy the plan's deposed objects (after the walk: their replacements and what uses them
 /// are applied), each then removed from the journal. One result per object.
+/// `executor` with each classified provider failure given its instance and run (design 0010,
+/// M6.3): the provider manager knows neither.
+fn locating(executor: NodeExecutor, run_id: Option<&str>) -> NodeExecutor {
+    let run_id = run_id.map(String::from);
+    Box::new(move |idx, node| {
+        let address = node.address().to_string();
+        let run_id = run_id.clone();
+        let done = executor(idx, node);
+        Box::pin(async move {
+            let located = |e| crate::provider::failure::locate(e, &address, run_id.as_deref());
+            done.await.map_err(located)
+        })
+    })
+}
+
 async fn destroy_deposed(
     pm: &ProviderManager,
     writer: &StateWriter,
@@ -5891,6 +5907,7 @@ impl NodePlanner {
                 Ok(None)
             }
             Err(e) => {
+                let e = crate::provider::failure::locate(e, node.address(), None);
                 let msg = format!("{:#}", e);
                 lock(&self.errors).insert(idx, e);
                 Err(anyhow::anyhow!(msg))
