@@ -105,6 +105,16 @@ impl ErrorObject {
             .filter(|r| r.code == code)
             .last()
             .and_then(|r| r.details.clone());
+        // A classified provider failure (design 0010, 11, M6.3), under any code.
+        let failure = crate::provider::failure::ProviderFailure::of(e);
+        let details = match (details, failure.and_then(|f| serde_json::to_value(f).ok())) {
+            (Some(serde_json::Value::Object(mut d)), Some(f)) => {
+                d.insert("provider_failure".into(), f);
+                Some(serde_json::Value::Object(d))
+            }
+            (None, Some(f)) => Some(serde_json::json!({ "provider_failure": f })),
+            (details, _) => details,
+        };
         ErrorObject {
             code,
             // Every secret the run noted masked, as oxid's payloads always are.
