@@ -1,0 +1,158 @@
+version,line,sha,reason
+0.10.0,11,34fe98f1,new behaviour: local-exec provisioners run
+0.10.0,17,bf29151f,compatibility note: no schema change
+0.10.0,20,5b1a8cc7,deliberate OpenTofu address semantics
+0.10.0,23,816fa861,new output format: JSON error document
+0.10.0,29,eb9a8394,new feature: TF_LOG read
+0.10.0,33,ea2fbc40,new support: encryption blocks accepted
+0.10.0,40,bcd4bc1c,deliberate OpenTofu wording
+0.10.0,45,521baf77,new lookup policy: registry service discovery
+0.10.0,51,e81b5dad,the refused features are new in 0.10
+0.10.0,64,528b93b9,new in 0.10.0 (Added)
+0.10.0,74,dfe5cc65,new in 0.10.0 (Added)
+0.10.0,87,c43812da,new in 0.10.0 (Added)
+0.10.0,93,e8633084,new in 0.10.0 (Added)
+0.10.0,98,538d0a1f,new in 0.10.0 (Added)
+0.10.0,103,d50d0225,new in 0.10.0 (Added)
+0.10.0,106,2016b37d,new in 0.10.0 (Added)
+0.10.0,109,26d372c9,new in 0.10.0 (Added)
+0.10.0,111,9c97daaa,new in 0.10.0 (Added)
+0.10.0,112,ef3d92ba,new in 0.10.0 (Added)
+0.10.0,115,1e94eb40,new in 0.10.0 (Added)
+0.10.0,122,f9650d28,new in 0.10.0 (Added)
+0.10.0,126,80cd68b5,new in 0.10.0 (Added)
+0.10.0,129,356bf2c5,new in 0.10.0 (Added)
+0.10.0,135,863fb801,new in 0.10.0 (Added)
+0.10.0,140,64ecc24f,new in 0.10.0 (Added)
+0.10.0,145,f965b2e2,new in 0.10.0 (Added)
+0.10.0,148,be053b35,new in 0.10.0 (Added)
+0.10.0,150,6267a58d,new in 0.10.0 (Added)
+0.10.0,151,b8de2941,new in 0.10.0 (Added)
+0.10.0,155,f65589f8,new in 0.10.0 (Added)
+0.10.0,162,025ffd5a,new in 0.10.0 (Added)
+0.10.0,167,a8ab4210,new in 0.10.0 (Added)
+0.10.0,171,1ae8849f,new in 0.10.0 (Added)
+0.10.0,180,8eac83a3,new in 0.10.0 (Added)
+0.10.0,185,5b9c3914,new in 0.10.0 (Added)
+0.10.0,194,a43fb090,new in 0.10.0 (Added)
+0.10.0,200,3e138fcd,new in 0.10.0 (Added)
+0.10.0,209,47d7c21e,new in 0.10.0 (Added)
+0.10.0,212,5da2d814,new in 0.10.0 (Added)
+0.10.0,216,f9e6bda6,new in 0.10.0 (Added)
+0.10.0,236,2435126f,a known limit, not a fix
+0.10.0,242,a7e9f2ae,a known limit, not a fix
+0.10.0,246,54efcbb0,a known limit, not a fix
+0.10.0,248,21b74884,a known limit, not a fix
+0.10.0,251,2369be45,a known limit, not a fix
+0.10.0,255,96334ebe,a known limit, not a fix
+0.10.0,259,1f72008f,a known limit, not a fix
+0.10.0,263,8d8165b1,a known limit, not a fix
+0.10.0,264,871382f5,a known limit, not a fix
+0.10.0,265,998db2f8,a known limit, not a fix
+0.10.0,267,64b7248b,a known limit, not a fix
+0.10.0,274,824ace95,a known limit, not a fix
+0.10.0,276,0da5af18,a known limit, not a fix
+0.11.0,6,7ccbf89c,upgrade note: schema bump
+0.11.0,10,968cc244,deliberate new policy: stale_config refusal
+0.11.0,22,fcc04afd,release policy: container image dropped
+0.11.0,24,fbbc8ae7,new feature: upgrade backup
+0.11.0,62,9820d8de,documentation: grant instructions
+0.11.0,69,dc53a6a9,new feature: encryption at rest
+0.11.0,77,84ef8b72,new feature: encryption commands
+0.11.0,83,b330d9ab,new feature: fail-closed encryption error codes
+0.11.0,88,ac5322b6,new feature: encrypted import storage
+0.11.0,100,754895f8,new feature: export encryption option
+0.11.0,110,158393ab,new feature: init lists more workspaces
+0.11.0,111,876e3aca,deliberate new policy: shared-objects refusal
+0.11.0,115,dc293f5c,new feature: -adopt-lineage
+0.11.0,133,34c877fe,new feature: backend readers for init
+0.11.0,137,2ce77dcc,new feature: -backend-config merging
+0.11.0,138,d34a9d2a,new feature: TF_WORKSPACE and OXID_WORKSPACE
+0.11.0,141,6edef582,deliberate new policy: state_mismatch refusal
+0.11.0,144,4a14eca3,new feature: sync from stdin, mirrors
+0.11.0,157,c359a312,superseded: 0.11.1 replaced this refusal with provider for_each
+0.11.0,165,2af9fd94,new feature: revision columns
+0.11.0,168,a2ae7431,new feature: stale-write guard
+0.11.0,173,f7e5b8bb,new feature: workspace pin commands
+0.11.0,180,3c30538f,new feature: refusal details and next
+0.11.0,183,3c202a7e,new policy: -allow-stale-for
+0.11.0,186,57db96cf,new policy: pin history, newer_writer
+0.11.0,190,4a872225,documentation: known gaps
+0.11.0,195,54c2f009,new feature: setup-roles enforcement
+0.11.0,204,534e0b77,new feature: writer commands
+0.11.0,208,51016cb8,new feature: write_not_permitted refusal
+0.11.0,211,352b87bb,new feature: writers' coded refusals
+0.11.0,216,6c3d546b,documentation: test coverage and limits
+0.11.1,2,3fffc075,new feature: azurerm backend import
+0.11.1,3,4ebb454e,new feature: KMS-encrypted state read
+0.11.1,7,3329a71f,new feature: key providers for own state
+0.11.1,8,75472f60,new refusal policy: unsupported providers
+0.11.1,21,a2b7c9e1,new feature: openbao environment and TLS
+0.11.1,24,3d36709a,new feature: external provider environment
+0.11.1,28,21cc8e33,new feature: GOOGLE_* environment read
+0.11.1,62,25cb9818,performance only
+0.11.1,67,4fadae8c,refusal message wording
+0.11.1,70,c08fb385,Atlantis workflow and README
+0.11.1,73,f6eb2a32,new feature: frozen remote-state warning
+0.11.1,79,7de31740,documentation only
+0.11.1,81,149f06dc,new feature: ephemeral resources
+0.11.1,90,766ac573,new feature: provider for_each
+0.11.1,130,493be901,test flakiness, not product behaviour
+0.11.1,152,cea37941,documentation only
+0.11.1,156,85ae6561,new feature: override files merged
+0.11.1,164,f9ac7597,new feature: Windows support
+0.11.1,167,d85e548d,new feature: Windows provider mTLS
+0.11.1,169,453928fe,new feature: Windows local-exec and job objects
+0.11.1,172,2b644a3e,new feature: Windows DACLs and console handling
+0.11.1,181,d52c5bb6,new feature: Windows CLI configuration paths
+0.11.1,186,19756e98,new feature: Windows symlink extraction rule
+0.11.1,205,1f3880af,CI release workflow
+0.11.2,13,26329c68,test harness added
+0.11.2,14,896c6686,tests added
+0.11.2,15,3db54e75,CI parity corpus, test infrastructure
+0.11.2,47,38b336f3,release workflow, CI only
+0.11.2,48,52163558,new feature: installers verify signatures
+0.11.2,49,031dae28,upgrade tests, test infrastructure
+0.11.2,50,7ae69c1e,new feature: plan-only writer login
+0.11.2,51,26529c7e,release hardening: pinned toolchain
+0.11.2,52,2a56c6e4,CI policy: actions pinned by SHA
+0.11.2,53,ec6f4d48,new policy: Dependabot
+0.11.2,54,b3be39d5,CI policy: cargo-deny advisories
+0.11.2,55,8847d8fa,dependency bump for an advisory
+0.11.2,57,7d8498d5,test infrastructure: flaky tests
+0.11.2,58,5eea8f29,documentation only
+0.11.2,59,57c88155,example wording, docs
+0.11.2,60,bdfad30f,test infrastructure: tests fail when a tool is missing
+0.11.2,61,31aa518c,tests added: Windows
+0.11.2,62,d3851a36,CI only: PostgreSQL versions
+0.11.2,63,580ac68f,CI policy: release waits for green CI
+0.11.2,64,d1c2d407,CI only: macOS and arm64
+0.11.2,65,09bb5438,CI only: Atlantis and Action replay
+0.11.2,66,a010e57e,new policy: release version check
+0.11.2,69,0c1a9aa3,new release feature: reproducible archives
+0.11.2,70,a3226c62,installer improvement
+0.11.2,71,e2b0ef1a,test infrastructure: faster timeouts
+0.11.2,86,937557b3,build profile setting
+0.11.2,92,5e991e00,test infrastructure: fuzz targets
+0.11.2,108,cc0919ee,tests only
+0.11.2,109,2279abb1,tests only: model-based test
+0.11.2,110,dadc63d3,tests only: lockstep backend comparison
+0.11.2,111,7eb599fb,tests only: clock-skew coverage
+0.11.2,112,44dffb75,tests only: sequence coverage
+0.11.2,123,cd0a3a2d,documentation only
+0.11.2,127,511b616d,new opt-in strict mode
+0.11.2,142,dfdda63f,dead code removed
+0.11.2,158,c09ee599,deliberate deprecation warning
+0.11.2,165,fd9339fc,documentation: runbook and sizing
+0.11.3,9,76eae82c,new feature: more backends read
+0.11.3,10,801f3c73,new feature: validate warns of refusals
+0.11.3,11,128ce8b7,deliberate new policy: imports become mirrors
+0.11.3,12,2b3dcce3,deliberate new policy: adopt-lineage tightened
+0.11.3,16,db617240,new policy: SQLite take-over refused under CI
+0.11.3,17,59709dfb,new agent-mode policy for sync
+0.11.3,23,97cda117,new feature: validate JSON warnings
+0.11.3,29,91abbab4,message improvement, no defect
+0.11.3,36,7f8bc60b,release process policy
+0.11.3,37,2f07f115,CI coverage added
+0.11.3,38,b0e6e4ea,hints and docs
+0.11.3,39,2b7a91c7,documentation only

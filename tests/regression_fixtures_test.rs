@@ -8,6 +8,9 @@ mod support;
 #[path = "common/stub.rs"]
 mod stub;
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use support::{ok, text, Db, Project};
@@ -40,12 +43,37 @@ fn oxid_in(dir: &Path, state: &Path, args: &[&str], env: &[(&str, &str)]) -> Out
         "OXID_TEST_FAULT",
         "CLAUDECODE",
         "AI_AGENT",
-    ] {
-        if !env.iter().any(|(k, _)| *k == var) {
+    ]
+    .iter()
+    // `apply -take-over` of an s3 state on SQLite is refused under CI (design 0009, 4.6).
+    .chain(common::CI_VARS)
+    {
+        if !env.iter().any(|(k, _)| k == var) {
             cmd.env_remove(var);
         }
     }
     cmd.output().unwrap()
+}
+
+/// The environment that puts oxid's state in `db`.
+fn db_env(db: &Db) -> Vec<(&'static str, &str)> {
+    match db {
+        Db::Sqlite => Vec::new(),
+        #[cfg(feature = "postgres")]
+        Db::Pg { url, schema } => vec![
+            ("OXID_DATABASE_URL", url.as_str()),
+            ("OXID_DATABASE_SCHEMA", schema.as_str()),
+        ],
+    }
+}
+
+/// Another database of `db`'s kind (a second PostgreSQL schema), for a second root.
+fn another(db: &Db) -> Db {
+    match db {
+        Db::Sqlite => Db::Sqlite,
+        #[cfg(feature = "postgres")]
+        Db::Pg { .. } => Db::pg().unwrap(),
+    }
 }
 
 fn mkdir(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -131,8 +159,7 @@ both!(
 
 /// 0.11.0: a plain `init` after one given `-backend-config` is not refused "backend settings
 /// changed", and `import tfstate` with no path reads the backend `-backend-config` names.
-#[test]
-fn plain_init_after_backend_config_and_import_takes_it() {
+fn plain_init_after_backend_config_and_import_takes_it(db: &Db) {
     let root = tempfile::tempdir().unwrap();
     let resource = "resource \"terraform_data\" \"a\" {\n  input = \"x\"\n}\n";
     let scratch = mkdir(root.path(), "scratch", &[("main.tf", resource)]);
@@ -145,20 +172,27 @@ fn plain_init_after_backend_config_and_import_takes_it() {
 
     let local = format!("terraform {{\n  backend \"local\" {{}}\n}}\n{resource}");
     let path = format!("-backend-config=path={to}");
+    let (db_b, ea) = (another(db), db_env(db));
+    let eb = db_env(&db_b);
     let a = mkdir(root.path(), "a", &[("main.tf", &local)]);
     let sa = a.join(".oxid");
-    ok(oxid_in(&a, &sa, &["init", &path], &[]));
-    let t = ok(oxid_in(&a, &sa, &["init"], &[]));
+    ok(oxid_in(&a, &sa, &["init", &path], &ea));
+    let t = ok(oxid_in(&a, &sa, &["init"], &ea));
     assert!(!t.contains("backend settings changed"), "{t}");
-    let o = oxid_in(&a, &sa, &["plan", "-detailed-exitcode"], &[]);
+    let o = oxid_in(&a, &sa, &["plan", "-detailed-exitcode"], &ea);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 
     let b = mkdir(root.path(), "b", &[("main.tf", &local)]);
     let sb = b.join(".oxid");
-    ok(oxid_in(&b, &sb, &["import", "tfstate", &path], &[]));
-    let t = oxid_in(&b, &sb, &["state", "list"], &[]);
+    ok(oxid_in(&b, &sb, &["import", "tfstate", &path], &eb));
+    let t = oxid_in(&b, &sb, &["state", "list"], &eb);
     assert!(ok(t).contains("terraform_data.a"));
 }
+both!(
+    plain_init_after_backend_config_and_import_takes_it,
+    plain_init_after_backend_config_and_import_takes_it_sqlite,
+    plain_init_after_backend_config_and_import_takes_it_postgres
+);
 
 /// 0.11.0: `state export` without the plan's variables uses the stored sensitive marks, with
 /// a warning, instead of refusing.
@@ -263,8 +297,7 @@ resource "null_resource" "n" {}
 
 /// 0.11.3 (#194): `destroy` reads `terraform_remote_state` outputs from oxid's copy, as plan
 /// and apply do, with no request to the backend the producer was imported from.
-#[test]
-fn destroy_reads_remote_state_from_oxid() {
+fn destroy_reads_remote_state_from_oxid(db: &Db) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
@@ -316,12 +349,13 @@ fn destroy_reads_remote_state_from_oxid() {
             ),
         )],
     );
-    ok(oxid_in(&net, &state, &["init"], &[]));
+    let producer = db_env(db);
+    ok(oxid_in(&net, &state, &["init"], &producer));
     ok(oxid_in(
         &net,
         &state,
         &["apply", "-auto-approve", "-take-over"],
-        &[],
+        &producer,
     ));
     let app = mkdir(
         root.path(),
@@ -333,7 +367,8 @@ fn destroy_reads_remote_state_from_oxid() {
             ),
         )],
     );
-    let consumer = [("OXID_WORKSPACE", "app")];
+    let mut consumer = db_env(db);
+    consumer.push(("OXID_WORKSPACE", "app"));
     ok(oxid_in(&app, &state, &["init"], &consumer));
     up.store(false, Ordering::SeqCst);
     let before = s3.requests().len();
@@ -352,3 +387,8 @@ fn destroy_reads_remote_state_from_oxid() {
     ));
     assert_eq!(s3.requests().len(), before, "the s3 endpoint was asked");
 }
+both!(
+    destroy_reads_remote_state_from_oxid,
+    destroy_reads_remote_state_from_oxid_sqlite,
+    destroy_reads_remote_state_from_oxid_postgres
+);
