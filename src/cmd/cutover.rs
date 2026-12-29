@@ -53,9 +53,9 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         );
         return Ok(());
     }
-    let rec = match resume_synced(backend, &ws, &rec).await? {
-        Some(synced) => synced,
-        None => rec,
+    let (rec, resumed) = match resume_synced(backend, &ws, &rec).await? {
+        Some(synced) => (synced, true),
+        None => (rec, false),
     };
     // Step 1.
     if !matches!(
@@ -104,7 +104,8 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         .map_err(|e| guard::precondition("sqlite_ci", format!("{e:#}"), json!({})))?;
 
     let stored = guard::stored_source(backend, &ws).await?;
-    let located = guard::locate(cli, backend_config, &ws, &stored)
+    let kept = rec.watched_fingerprint().and_then(|f| f.partial.clone());
+    let located = guard::locate(cli, backend_config, &ws, &stored, kept.as_ref())
         .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
     let frozen = rec
         .fingerprints
@@ -112,11 +113,11 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         .cloned()
         .context("the record holds no freeze fingerprint")?;
 
-    // Step 4: the final sync (repeated on a rerun from final_sync or cutover_verified, D3).
-    let rec = match rec.state {
-        MigrationState::CutoverVerified
-        | MigrationState::FinalSync
-        | MigrationState::SourceFrozen => {
+    // Step 4: the final sync (repeated on a rerun from final_sync or cutover_verified, D3;
+    // skipped when step 0 found the stored one committed).
+    let rec = match resumed {
+        true => rec,
+        false => {
             let read = read_unchanged(&located, &ws, &frozen, "the freeze").await?;
             final_sync(
                 cli,
@@ -130,7 +131,6 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             )
             .await?
         }
-        _ => unreachable!(),
     };
     let synced = rec
         .fingerprints
@@ -185,6 +185,19 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         json!({}),
     )
     .await?;
+    // Nothing may have written the workspace since the verify (a `sync FILE`, say): the
+    // take-over must adopt what was verified.
+    if guard::invalidated(backend, &ws, &rec).await? {
+        return Err(guard::precondition(
+            "record_current",
+            format!(
+                "Workspace \"{}\" was written after the cut-over's verify: run `oxid migration \
+                 cutover` again (it syncs and verifies again). Nothing was taken over.",
+                ws.name
+            ),
+            json!({}),
+        ));
+    }
     crate::CUTOVER.store(true, Ordering::Relaxed);
     let applied = crate::cmd_apply(cli, &Default::default(), true, None).await;
     crate::CUTOVER.store(false, Ordering::Relaxed);
@@ -211,30 +224,42 @@ async fn owned(
     guard::put(backend, ws, &rec, MigrationState::OxidOwned, event).await
 }
 
-/// Whether the newest state-writing run is `stored` (same id and holder, started after the
-/// record's last event): this migration's own, never another login's forged provenance.
-async fn is_own_run(
+/// The succeeded run `stored` names (its id when it has one, and its holder) of `operation`,
+/// started after the record's last event: this migration's own, never another login's run.
+/// Searched among the workspace's runs since then, not only the newest (a later apply by
+/// someone else does not hide it). A take-over must also record `take_over: true`.
+pub(crate) async fn own_run(
     backend: &dyn StateBackend,
     ws: &Workspace,
     rec: &Record,
     stored: Option<&StoredRun>,
     operation: &str,
-) -> Result<bool> {
-    let (Some(stored), Some(last)) = (stored, guard::last_write(backend, ws).await?) else {
-        return Ok(false);
+) -> Result<Option<crate::state::models::RunRecord>> {
+    let Some(stored) = stored else {
+        return Ok(None);
     };
-    let id_matches = stored.id.is_empty() || stored.id == last.id;
-    let after = matches!(
-        (
-            crate::migration::record::parse_time(&last.started_at),
-            crate::migration::record::parse_time(&rec.row.last_event_at),
-        ),
-        (Some(run), Some(event)) if run > event
-    );
-    Ok(id_matches
-        && last.holder.as_deref() == Some(stored.holder.as_str())
-        && last.operation == operation
-        && after)
+    let runs: Vec<_> = match operation {
+        "apply" => (backend
+            .provenance_runs(&ws.id, "take_over", 200)
+            .await?
+            .into_iter())
+        .filter(|(_, v)| v == &serde_json::Value::Bool(true))
+        .map(|(r, _)| r)
+        .collect(),
+        _ => backend.list_runs(&ws.id, 200).await?,
+    };
+    let event = crate::migration::record::parse_time(&rec.row.last_event_at);
+    Ok(runs.into_iter().find(|r| {
+        let after = matches!(
+            (crate::migration::record::parse_time(&r.started_at), event),
+            (Some(run), Some(event)) if run > event
+        );
+        (stored.id.is_empty() || stored.id == r.id)
+            && r.holder.as_deref() == Some(stored.holder.as_str())
+            && r.operation == operation
+            && r.status == "succeeded"
+            && after
+    }))
 }
 
 /// Step 0: a record at `final_sync` or `cutover_verified` whose take-over committed records
@@ -250,7 +275,10 @@ pub(crate) async fn resume_owned(
     ) {
         return Ok(None);
     }
-    if !is_own_run(backend, ws, rec, rec.verify.take_over_run.as_ref(), "apply").await? {
+    if own_run(backend, ws, rec, rec.verify.take_over_run.as_ref(), "apply")
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
     let Some(synced) = rec.fingerprints.get(step::FINAL_SYNC).cloned() else {
@@ -270,7 +298,10 @@ async fn resume_synced(
     {
         return Ok(None);
     }
-    if !is_own_run(backend, ws, rec, rec.verify.final_sync_run.as_ref(), "sync").await? {
+    if own_run(backend, ws, rec, rec.verify.final_sync_run.as_ref(), "sync")
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
     let event = json!({ "resumed": true });
@@ -340,6 +371,8 @@ async fn final_sync(
     let mut source = fp.source.clone();
     source.partial = !backend_config.is_empty();
     rec.fingerprints.insert(step::FINAL_SYNC.into(), fp.clone());
+    // A rerun after a failed take-over: that take-over is not this one's.
+    rec.verify.take_over_run = None;
     rec.verify.final_sync_run = Some(StoredRun {
         // shortcut: the sync makes its own run id until `cmd_sync_into` takes one (E's hook).
         id: String::new(),

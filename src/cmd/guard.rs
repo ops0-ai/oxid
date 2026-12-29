@@ -47,9 +47,11 @@ pub(crate) async fn invalidated(
     rec: &Record,
 ) -> Result<bool> {
     let last = last_write(backend, ws).await?;
-    Ok(rec.invalidated(
-        (last.as_ref()).map(|r| (r.id.as_str(), r.started_at.as_str(), r.holder.as_deref())),
-    ))
+    // When it committed (its end), else its start.
+    Ok(rec.invalidated((last.as_ref()).map(|r| {
+        let at = r.completed_at.as_deref().unwrap_or(&r.started_at);
+        (r.id.as_str(), at, r.holder.as_deref())
+    })))
 }
 
 /// Put `rec` moved to `to` (or kept) with compare and set, then its event run (design 0010,
@@ -82,10 +84,11 @@ pub(crate) async fn put(
     }
     let mut put = Record::decode(row)?;
     put.row.version = version;
-    // The database's clock stamped the put: read it back while it is active.
+    // The database's clock stamped the put: read it back while it is active, and only if it is
+    // still this put (another writer's newer version must make the caller's next put fail).
     if let Some(stored) = active(backend, ws)
         .await?
-        .filter(|r| r.row.id == put.row.id)
+        .filter(|r| r.row.id == put.row.id && r.row.version == version)
     {
         return Ok(stored);
     }
@@ -223,26 +226,41 @@ pub(crate) struct Located {
     configured: Configured,
     pub tf_ws: String,
     config_dir: std::path::PathBuf,
+    /// The partial configuration's settings kept in fingerprints (`record::kept`).
+    partial: Option<crate::state::backends::Settings>,
 }
 
 /// The configured source of `ws`, checked to name what `stored` was read from: `Err` says why
 /// it cannot be read (another backend, settings given with `-backend-config` not given again).
+/// A partial source without `-backend-config` is read with the settings a fingerprint kept
+/// (`kept`), still checked against the stored settings hash.
 pub(crate) fn locate(
     cli: &Cli,
     backend_config: &[String],
     ws: &Workspace,
     stored: &Source,
+    kept: Option<&crate::state::backends::Settings>,
 ) -> Result<Located> {
     let config = Path::new(&cli.config);
-    let configured = crate::configured_source(config, backend_config)?
+    let mut configured = crate::configured_source(config, backend_config)?
         .unwrap_or(Configured::Local(Default::default()));
     let tf_ws = crate::guard_tf_workspace(ws, Some(stored));
-    if stored.partial && backend_config.is_empty() {
-        anyhow::bail!(
+    let partial = match (backend_config.is_empty(), kept) {
+        (false, _) => Some(record::kept(&crate::backend_config_settings(
+            backend_config,
+        )?)),
+        (true, Some(kept)) if stored.partial => {
+            if let Configured::Backend(_, s) = &mut configured {
+                s.extend(kept.clone());
+            }
+            Some(kept.clone())
+        }
+        (true, _) if stored.partial => anyhow::bail!(
             "{} was read with -backend-config settings: pass the same -backend-config flags",
             stored.label
-        );
-    }
+        ),
+        _ => None,
+    };
     match &configured {
         Configured::Backend(..) if stored.hash.is_some() => {
             if !crate::same_settings(stored, &configured, &tf_ws) {
@@ -263,6 +281,7 @@ pub(crate) fn locate(
         configured,
         tf_ws,
         config_dir: crate::config_dir(config).to_path_buf(),
+        partial,
     })
 }
 
@@ -316,6 +335,7 @@ impl Located {
             },
             version,
             read_at: chrono::Utc::now().to_rfc3339(),
+            partial: self.partial.clone(),
         }
     }
 }
@@ -341,8 +361,10 @@ pub(crate) enum Watched {
     Written(SourceVersion),
     /// No state there.
     Gone,
-    /// It could not be read (why).
+    /// The backend answered with an error or not in time (why).
     Unreadable(String),
+    /// This configuration cannot say where the source is (why): the watch is blind.
+    NotLocated(String),
 }
 
 impl Watched {
@@ -352,6 +374,7 @@ impl Watched {
             Watched::Written(v) => json!({ "result": "written", "version": v }),
             Watched::Gone => json!({ "result": "gone" }),
             Watched::Unreadable(why) => json!({ "result": "unreadable", "error": why }),
+            Watched::NotLocated(why) => json!({ "result": "blind", "error": why }),
         }
     }
 }
@@ -364,9 +387,9 @@ pub(crate) async fn compare_source(
     ws: &Workspace,
     fp: &Fingerprint,
 ) -> Watched {
-    let located = match locate(cli, backend_config, ws, &fp.source) {
+    let located = match locate(cli, backend_config, ws, &fp.source, fp.partial.as_ref()) {
         Ok(l) => l,
-        Err(e) => return Watched::Unreadable(format!("{e:#}")),
+        Err(e) => return Watched::NotLocated(format!("{e:#}")),
     };
     let now = match located.version().await {
         Ok(Some(v)) => v,
@@ -380,10 +403,11 @@ pub(crate) async fn compare_source(
             Ok(Read { state: None, .. }) => Watched::Gone,
             Ok(read) => {
                 let body = read.version.unwrap_or_default();
-                let same = match (&fp.version.content_sha256, &body.content_sha256) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => fp.version.lineage == body.lineage && fp.version.serial == body.serial,
-                };
+                // Without both content hashes nothing shows it is the same: written.
+                let same = matches!(
+                    (&fp.version.content_sha256, &body.content_sha256),
+                    (Some(a), Some(b)) if a == b
+                );
                 match same {
                     true => Watched::Same,
                     false => Watched::Written(body),
@@ -471,6 +495,12 @@ pub(crate) async fn run_watch(
             "warning:".yellow().bold(),
             fp.source.label
         ),
+        Watched::NotLocated(why) => eprintln!(
+            "{} the source watch is blind for workspace \"{}\": {why}. Pass the source's \
+             -backend-config flags to `oxid migration status` to check it.",
+            "warning:".yellow().bold(),
+            ws.name
+        ),
     }
     Ok((rec, Some(found)))
 }
@@ -532,7 +562,9 @@ pub async fn refuse_write(cli: &Cli, backend: &dyn StateBackend, ws: &Workspace)
 }
 
 /// End an `assessed` record that a bare take-over or adopt-lineage overrides (an existing
-/// edge, `-> aborted`), so it is not left behind.
+/// edge, `-> aborted`), so it is not left behind. Ended before the operation runs, so a
+/// take-over refused later still leaves it aborted: an assessment is only a note, and a new
+/// `oxid migration assess` makes another.
 async fn end_assessed(backend: &dyn StateBackend, ws: &Workspace, rec: &Record, why: &str) {
     let event = json!({ "note": why });
     if let Err(e) = put(backend, ws, rec, MigrationState::Aborted, event).await {
@@ -543,10 +575,29 @@ async fn end_assessed(backend: &dyn StateBackend, ws: &Workspace, rec: &Record, 
 /// A bare `apply -take-over`: refused while a record past `assessed` is active (cutover's own
 /// take-over passes).
 pub async fn refuse_take_over(backend: &dyn StateBackend, ws: &Workspace) -> Result<()> {
+    let rec = active(backend, ws).await?;
     if crate::CUTOVER.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(());
+        // Only this process's cutover, still at cutover_verified (an abort meanwhile ends it).
+        let holder = crate::state::lock::process_holder();
+        let ours = rec.as_ref().is_some_and(|r| {
+            r.state == MigrationState::CutoverVerified
+                && (r.verify.take_over_run.as_ref()).is_some_and(|t| t.holder == holder)
+        });
+        return match ours {
+            true => Ok(()),
+            false => Err(precondition(
+                "state",
+                format!(
+                    "Workspace \"{}\"'s migration is no longer this cutover's at \
+                     cutover_verified (aborted or moved meanwhile): the take-over is refused. \
+                     Nothing was changed.",
+                    ws.name
+                ),
+                json!({}),
+            )),
+        };
     }
-    let Some(rec) = active(backend, ws).await? else {
+    let Some(rec) = rec else {
         return Ok(());
     };
     if rec.state == MigrationState::Assessed {
@@ -621,33 +672,47 @@ pub async fn after_sync(backend: &dyn StateBackend, ws: &Workspace, run_id: &str
     let Some(rec) = active(backend, ws).await? else {
         return Ok(());
     };
+    end_handback(backend, ws, &rec, run_id, None)
+        .await
+        .map(|_| ())
+}
+
+/// End `rec` (`-> source_owned`) for the succeeded sync run `run_id`, when it read the
+/// migration's own source without a file (its recorded source has the handback's, else the
+/// cut-over's, label and settings hash): a file or standard input may mirror the workspace
+/// but proves nothing about the backend Terraform writes. Returns whether it ended.
+pub(crate) async fn end_handback(
+    backend: &dyn StateBackend,
+    ws: &Workspace,
+    rec: &Record,
+    run_id: &str,
+    note: Option<&str>,
+) -> Result<bool> {
     // Only `sync_allowed` let an owned workspace be synced: the export was pushed.
     let note = match rec.state {
-        MigrationState::HandBackPending => None,
+        MigrationState::HandBackPending => note,
         MigrationState::OxidOwned | MigrationState::SourceWritten => {
             Some("handed back outside `oxid migration handback`")
         }
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
-    // Only a pathless sync of the migration's own source ends it: a file or standard input
-    // may mirror the workspace but proves nothing about the backend Terraform writes.
     let expected = (rec.fingerprints.get(step::HANDBACK))
         .or_else(|| rec.fingerprints.get(step::OWNED))
         .map(|f| f.source.clone());
     let synced = (backend
-        .provenance_runs(&ws.id, crate::state::source::KEY, 10)
+        .provenance_runs(&ws.id, crate::state::source::KEY, 20)
         .await?)
         .into_iter()
-        .find(|(run, _)| run.id == run_id)
+        .find(|(run, _)| run.id == run_id && run.operation == "sync" && run.status == "succeeded")
         .and_then(|(_, v)| serde_json::from_value::<Source>(v).ok());
     let ours = match (&expected, &synced) {
-        (Some(e), Some(s)) => e.label == s.label && e.hash == s.hash,
+        (Some(e), Some(s)) => s.backend == e.backend && e.label == s.label && e.hash == s.hash,
         _ => false,
     };
     if !ours {
         eprintln!(
-            "{} this sync read {}, not the migration's source{}: workspace migration {} stays \
-             {}. `oxid sync` without a file, from the configured backend, ends it.",
+            "{} sync run {run_id} read {}, not the migration's source{}: workspace migration {} \
+             stays {}. `oxid sync` without a file, from the configured backend, ends it.",
             "warning:".yellow().bold(),
             synced
                 .as_ref()
@@ -658,15 +723,15 @@ pub async fn after_sync(backend: &dyn StateBackend, ws: &Workspace, run_id: &str
             rec.row.id,
             rec.state
         );
-        return Ok(());
+        return Ok(false);
     }
     let event = json!({ "sync_run": run_id, "note": note });
-    let ended = put(backend, ws, &rec, MigrationState::SourceOwned, event).await?;
+    let ended = put(backend, ws, rec, MigrationState::SourceOwned, event).await?;
     println!(
         "  {} Workspace migration {} ended: Terraform owns workspace \"{}\" again (source_owned).",
         "✓".green().bold(),
         ended.row.id,
         ws.name
     );
-    Ok(())
+    Ok(true)
 }

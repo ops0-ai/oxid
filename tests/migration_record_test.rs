@@ -173,6 +173,32 @@ fn older_runners_and_their_window() {
     assert_eq!(old[0].1, now + Duration::days(4));
 }
 
+#[test]
+fn a_partial_configuration_keeps_where_never_a_credential() {
+    let given: oxid::state::backends::Settings = serde_json::from_value(serde_json::json!({
+        "bucket": "b", "key": "k.tfstate", "region": "eu-central-1",
+        "access_key": "AKIA", "secret_key": "s", "token": "t", "profile": "p",
+        "conn_str": "postgres://u:pw@db/x", "password": "pw",
+        "address": "https://user:pw@state.example/s?token=t#f",
+        "endpoints": { "s3": "https://u:p@minio:9000/?sig=1" },
+    }))
+    .unwrap();
+    let kept = serde_json::to_string(&kept(&given)).unwrap();
+    for secret in [
+        "AKIA", "\"s\"", "\"t\"", "pw", "token", "sig", "user", "conn_str", "profile",
+    ] {
+        assert!(!kept.contains(secret), "{secret} in {kept}");
+    }
+    for k in [
+        "\"bucket\":\"b\"",
+        "k.tfstate",
+        "https://state.example/s",
+        "minio:9000",
+    ] {
+        assert!(kept.contains(k), "{k} not in {kept}");
+    }
+}
+
 // ─── Through the binary ─────────────────────────────────────────────────────
 
 fn state(r: &Root) -> String {

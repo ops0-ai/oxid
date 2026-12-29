@@ -68,7 +68,8 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             false => {
                 refuse_pending(cli, backend, &ws).await?;
                 let stored = guard::stored_source(backend, &ws).await?;
-                let located = guard::locate(cli, backend_config, &ws, &stored)
+                let kept = rec.watched_fingerprint().and_then(|f| f.partial.clone());
+                let located = guard::locate(cli, backend_config, &ws, &stored, kept.as_ref())
                     .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
                 let version = located
                     .version()
@@ -160,6 +161,21 @@ async fn cancel_handback(
         .get(step::HANDBACK)
         .cloned()
         .context("the record holds no handback fingerprint")?;
+    // A handback begun in source_written: going back to oxid_owned would trust the cut-over's
+    // fingerprint over the Terraform write it saw. Push the export and sync instead.
+    let owned = rec.fingerprints.get(step::OWNED);
+    if owned.and_then(|o| o.version.same_object(&fp.version)) != Some(true) {
+        return Err(guard::precondition(
+            "fingerprint",
+            format!(
+                "The handback of workspace \"{}\" began after Terraform wrote {} \
+                 (source_written): it cannot be cancelled back to oxid_owned. Push the export \
+                 (`tofu state push FILE`) and run `oxid sync`. Nothing was changed.",
+                ws.name, fp.source.label
+            ),
+            json!({}),
+        ));
+    }
     match guard::compare_source(cli, backend_config, ws, &fp).await {
         Watched::Same => {}
         Watched::Written(now) => {
@@ -175,12 +191,24 @@ async fn cancel_handback(
                 json!({ "then": fp.version, "now": now }),
             ))
         }
-        Watched::Gone | Watched::Unreadable(_) => eprintln!(
-            "{} {} could not be read or holds no state: no push can have landed there; \
-             cancelling.",
+        Watched::Gone => eprintln!(
+            "{} {} holds no state: no push can have landed there; cancelling.",
             "warning:".yellow().bold(),
             fp.source.label
         ),
+        // Fail closed: what cannot be read may hold the pushed export.
+        Watched::Unreadable(why) | Watched::NotLocated(why) => {
+            return Err(guard::precondition(
+                "fingerprint",
+                format!(
+                    "{} could not be checked ({why}): the export may have been pushed there. \
+                     Pass its -backend-config flags, or run `oxid sync` once it is readable. \
+                     Nothing was changed.",
+                    fp.source.label
+                ),
+                json!({}),
+            ))
+        }
     }
     let rec = guard::put(
         backend,

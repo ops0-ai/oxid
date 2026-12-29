@@ -7,6 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::state::backends::Settings;
 use crate::state::models::{MigrationRecordRow, RunnerSeen};
 use crate::state::source::{Source, SourceVersion};
 
@@ -157,6 +158,63 @@ pub struct Fingerprint {
     pub source: Source,
     pub version: SourceVersion,
     pub read_at: String,
+    /// The `-backend-config` settings of a partial source that say where it is ([`kept`]), so
+    /// the watch can read it without the flags; never a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<Settings>,
+}
+
+/// The settings a partial configuration's `-backend-config` gave that name *where* the state
+/// is (bucket, key, address, ...), kept in the fingerprint for the watch: an allow-list, so a
+/// credential (`access_key`, `password`, `conn_str`, a token in a URL) is never kept; a URL
+/// loses its user, password, query and fragment.
+pub fn kept(extra: &Settings) -> Settings {
+    const WHERE: [&str; 20] = [
+        "bucket",
+        "key",
+        "region",
+        "endpoint",
+        "endpoints",
+        "use_path_style",
+        "workspace_key_prefix",
+        "prefix",
+        "storage_custom_endpoint",
+        "address",
+        "schema_name",
+        "hostname",
+        "organization",
+        "workspaces",
+        "storage_account_name",
+        "container_name",
+        "resource_group_name",
+        "environment",
+        "path",
+        "workspace_dir",
+    ];
+    fn clean(v: &serde_json::Value) -> Option<serde_json::Value> {
+        match v {
+            serde_json::Value::String(s) if s.contains("://") => {
+                let mut u = reqwest::Url::parse(s).ok()?;
+                u.set_query(None);
+                u.set_fragment(None);
+                u.set_username("").ok()?;
+                u.set_password(None).ok()?;
+                Some(serde_json::Value::String(u.to_string()))
+            }
+            serde_json::Value::Object(m) => Some(serde_json::Value::Object(
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), clean(v)?)))
+                    .collect(),
+            )),
+            serde_json::Value::Array(_) => None,
+            other => Some(other.clone()),
+        }
+    }
+    extra
+        .iter()
+        .filter(|(k, _)| WHERE.contains(&k.as_str()))
+        .filter_map(|(k, v)| Some((k.clone(), clean(v)?)))
+        .collect()
 }
 
 /// The fingerprint keys of `source_json`, by step.

@@ -31,7 +31,7 @@ fn inventory(base: &Path, broken: &[usize]) -> std::path::PathBuf {
         lines.push(
             serde_json::json!({
                 "name": format!("w{i}"),
-                "dir": match broken.contains(&i) { true => base.join("missing"), false => dir },
+                "dir": match broken.contains(&i) { true => base.join(format!("missing{i}")), false => dir },
                 "workspace": "default",
             })
             .to_string(),
@@ -158,6 +158,25 @@ fn agent_mode_refuses_bulk_cutover_and_a_bad_inventory_is_refused() {
     );
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(v["error"]["code"], "approval_required", "{v}");
+    // One workspace of one root listed twice (under two names) is refused.
+    let dup = base.path().join("dup.jsonl");
+    let dir = base.path().join("w0");
+    std::fs::write(
+        &dup,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({ "name": "a", "dir": dir, "workspace": "default" }),
+            serde_json::json!({ "name": "b", "dir": dir.join("."), "workspace": "default" }),
+        ),
+    )
+    .unwrap();
+    let (o, _) = bulk(
+        base.path(),
+        &["assess", "-inventory", dup.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("listed twice"));
     let bad = base.path().join("bad.jsonl");
     std::fs::write(&bad, "{\"name\":\"x\"}\n").unwrap();
     let (o, _) = bulk(

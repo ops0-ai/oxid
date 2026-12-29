@@ -109,6 +109,9 @@ pub enum MigrationCommands {
         /// Take the source's newer state into the workspace
         #[arg(long)]
         adopt_source: bool,
+        /// With -adopt-source: take it although it lacks or changes resources oxid holds
+        #[arg(long)]
+        accept_source: bool,
         #[command(flatten)]
         reference: verify::ReferenceArgs,
         #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
@@ -172,6 +175,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         } => retire(cli, attest, backend_config).await,
         MigrationCommands::Reconfirm {
             adopt_source,
+            accept_source,
             reference,
             backend_config,
             ..
@@ -181,7 +185,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
                 keep: false,
                 backend_config: backend_config.clone(),
             };
-            reconfirm(cli, *adopt_source, &options).await
+            reconfirm(cli, *adopt_source, *accept_source, &options).await
         }
         MigrationCommands::Abort { .. } => abort(cli).await,
     }
@@ -316,9 +320,11 @@ async fn verify_recorded(cli: &Cli, args: &verify::VerifyArgs) -> Result<()> {
         keep: args.keep,
         backend_config: args.backend_config.clone(),
     };
+    let started = chrono::Utc::now();
     let report = verify::verify(cli, &options, &ws, StateCopy::Export).await?;
     print!("{}", report.text());
-    if let Err(e) = record_verify(cli, &ws, before, &report, &args.backend_config).await {
+    let recorded = record_verify(cli, &ws, before, &report, &args.backend_config, started);
+    if let Err(e) = recorded.await {
         eprintln!(
             "{} the verify was not recorded in the migration record: {e:#}",
             "warning:".yellow().bold()
@@ -338,6 +344,7 @@ async fn record_verify(
     before: Option<Record>,
     report: &VerifyReport,
     backend_config: &[String],
+    started: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     // Shadow mode needs no record, and a verify without one changes nothing in oxid's database.
     let Some(rec) = before else {
@@ -345,6 +352,26 @@ async fn record_verify(
     };
     let backend = crate::open_backend_as(&cli.working_dir, false, false).await?;
     backend.initialize().await?;
+    // What was verified must still be the workspace: a sync or apply that committed during
+    // the verify is not covered by it, and must not be stamped current.
+    let now = backend
+        .get_workspace(&ws.name)
+        .await?
+        .context("the workspace is gone")?;
+    let written = guard::last_write(&*backend, ws).await?.is_some_and(|r| {
+        let at = r.completed_at.as_deref().unwrap_or(&r.started_at);
+        crate::migration::record::parse_time(at).is_none_or(|t| t >= started)
+    });
+    // `ws` was read before the verify began (its export is written one serial above).
+    if written || now.serial != ws.serial {
+        anyhow::bail!(
+            "workspace \"{}\" was written during this verify (serial {} when it began, {} \
+             now): run `oxid migration verify` again",
+            ws.name,
+            ws.serial,
+            now.serial
+        );
+    }
     let passed = report.exit_code() == 0;
     let entry = json!({
         "migration": rec.row.id,
@@ -476,7 +503,7 @@ async fn snapshot(
     ws: &Workspace,
 ) -> Option<crate::migration::record::Fingerprint> {
     let stored = guard::stored_source(backend, ws).await.ok()?;
-    let located = guard::locate(cli, backend_config, ws, &stored).ok()?;
+    let located = guard::locate(cli, backend_config, ws, &stored, None).ok()?;
     let version = located.version().await.ok().flatten()?;
     let read = crate::state::backends::Read {
         source: stored.label.clone(),
@@ -525,7 +552,8 @@ async fn freeze(
     }
     guard::refuse_old_runner(backend, &ws).await?;
     let stored = guard::stored_source(backend, &ws).await?;
-    let located = guard::locate(cli, backend_config, &ws, &stored)
+    let kept = rec.watched_fingerprint().and_then(|f| f.partial.clone());
+    let located = guard::locate(cli, backend_config, &ws, &stored, kept.as_ref())
         .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
     let read = located
         .read()
@@ -589,17 +617,54 @@ async fn abort(cli: &Cli) -> Result<()> {
             "`oxid migration abort`",
         ));
     };
-    if let Some(owned) = cutover::resume_owned(backend, &ws, &rec).await? {
-        show(
-            &owned,
+    // Under the workspace lock, as handback: no take-over is running, and none commits
+    // between the checks and the put.
+    let all = [crate::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+    let locks = crate::acquire_run_locks(backend, &ws.id, &all, cli.lock_timeout).await?;
+    let work = async {
+        let rec = guard::active(backend, &ws)
+            .await?
+            .filter(|r| r.row.id == rec.row.id)
+            .context("the migration record changed meanwhile: run the command again")?;
+        if let Some(owned) = cutover::resume_owned(backend, &ws, &rec).await? {
+            return Ok((owned, true));
+        }
+        // Past the final sync the workspace must still be the mirror it synced: any other
+        // write since (an owned class) means it is not abortable as it stands.
+        if matches!(
+            rec.state,
+            MigrationState::FinalSync | MigrationState::CutoverVerified
+        ) {
+            let origin = backend.workspace_origin(&ws.id).await?;
+            if let Some((run, op)) = origin.last_write.filter(|(_, op)| op != "sync") {
+                return Err(guard::precondition(
+                    "state",
+                    format!(
+                        "Workspace \"{}\" was written by run {run} ({op}) after the final sync, \
+                         which is not this migration's take-over: oxid may own it now. Check \
+                         `oxid migration status` and `oxid history` before ending the \
+                         migration. Nothing was changed.",
+                        ws.name
+                    ),
+                    json!({ "run": run, "operation": op }),
+                ));
+            }
+        }
+        let aborted = guard::put(backend, &ws, &rec, MigrationState::Aborted, json!({})).await?;
+        Ok((aborted, false))
+    };
+    let done = crate::hold_run_locks(backend, &locks, work).await;
+    crate::release_run_locks(backend, &locks).await;
+    let (rec, owned) = done?;
+    match owned {
+        true => show(
+            &rec,
             false,
             "The take-over had already committed; recorded instead of aborting",
             json!({}),
-        );
-        return Ok(());
+        ),
+        false => show(&rec, false, "Aborted", json!({})),
     }
-    let rec = guard::put(backend, &ws, &rec, MigrationState::Aborted, json!({})).await?;
-    show(&rec, false, "Aborted", json!({}));
     Ok(())
 }
 
@@ -625,13 +690,16 @@ async fn retire(cli: &Cli, attest: &str, backend_config: &[String]) -> Result<()
             Some(fp) => guard::compare_source(cli, backend_config, &ws, fp).await,
             None => Watched::Gone,
         };
-        if matches!(found, Watched::Same | Watched::Written(_)) {
+        // A decommissioned backend: no state there, or a reader error (credentials revoked).
+        // Not knowing where it is (another configuration) proves nothing: refused.
+        if !matches!(found, Watched::Gone | Watched::Unreadable(_)) {
             return Err(guard::precondition(
                 "state",
                 format!(
-                    "The source of workspace \"{}\" is still readable: a source written after \
-                     the cut-over is resolved by `oxid migration reconfirm` or `oxid migration \
-                     handback`, not retired. Nothing was changed.",
+                    "The source of workspace \"{}\" is still readable, or this configuration \
+                     cannot say where it is (pass its -backend-config flags): a source written \
+                     after the cut-over is resolved by `oxid migration reconfirm` or `oxid \
+                     migration handback`, not retired. Nothing was changed.",
                     ws.name
                 ),
                 json!({ "watch": found.json() }),
@@ -660,7 +728,10 @@ async fn retire(cli: &Cli, attest: &str, backend_config: &[String]) -> Result<()
 
 /// `oxid migration reconfirm [-adopt-source]`: `source_written -> oxid_owned` after a fresh
 /// verify against the source's new state.
-async fn reconfirm(cli: &Cli, adopt: bool, options: &VerifyOptions) -> Result<()> {
+async fn reconfirm(cli: &Cli, adopt: bool, accept: bool, options: &VerifyOptions) -> Result<()> {
+    if accept && !adopt {
+        anyhow::bail!("-accept-source goes with -adopt-source");
+    }
     let (backend, ws) = open(cli).await?;
     let Some(rec) =
         (guard::active(&*backend, &ws).await?).filter(|r| r.state == MigrationState::SourceWritten)
@@ -678,8 +749,14 @@ async fn reconfirm(cli: &Cli, adopt: bool, options: &VerifyOptions) -> Result<()
         .cloned()
         .context("the record holds no cut-over fingerprint")?;
     let stored = guard::stored_source(&*backend, &ws).await?;
-    let located = guard::locate(cli, &options.backend_config, &ws, &stored)
-        .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
+    let located = guard::locate(
+        cli,
+        &options.backend_config,
+        &ws,
+        &stored,
+        owned.partial.as_ref(),
+    )
+    .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
     let read = located
         .read()
         .await
@@ -717,7 +794,7 @@ async fn reconfirm(cli: &Cli, adopt: bool, options: &VerifyOptions) -> Result<()
             }
             report
         }
-        true => adopt_source(cli, &*backend, &ws, &owned, &fp, json, options).await?,
+        true => adopt_source(cli, &*backend, &ws, &owned, &fp, json, accept, options).await?,
     };
     let run = verify_run(&*backend, &ws, verify_event(&report)["verify"].clone()).await?;
     let mut rec = with_verify(rec, &report, Some(run));
@@ -736,6 +813,7 @@ async fn reconfirm(cli: &Cli, adopt: bool, options: &VerifyOptions) -> Result<()
 /// `-adopt-source` (5.7, steps 1 to 3): the source's newer state written into the workspace as
 /// a sync writes a mirror, the take-over recorded again so the workspace stays oxid's, then
 /// verified.
+#[allow(clippy::too_many_arguments)] // the reconfirm's inputs
 async fn adopt_source(
     cli: &Cli,
     backend: &dyn StateBackend,
@@ -743,6 +821,7 @@ async fn adopt_source(
     owned: &crate::migration::record::Fingerprint,
     fp: &crate::migration::record::Fingerprint,
     json: String,
+    accept: bool,
     options: &VerifyOptions,
 ) -> Result<VerifyReport> {
     let (lineage, serial) = (fp.version.lineage.as_deref(), fp.version.serial);
@@ -764,6 +843,24 @@ async fn adopt_source(
                     .map_or("(none)".into(), |s| s.to_string()),
             ),
             json!({}),
+        ));
+    }
+    // What the source would replace: resources oxid holds that it lacks or holds otherwise
+    // (oxid may have created or changed them since the cut-over).
+    let ours = String::from_utf8(crate::export_tfstate(cli, backend, ws).await?)?;
+    let (lacks, differs) = source_changes(&ours, &json);
+    if !accept && !(lacks.is_empty() && differs.is_empty()) {
+        return Err(guard::precondition(
+            "source_differs",
+            format!(
+                "{} lacks resources oxid holds ({}) or holds them otherwise ({}): adopting it \
+                 replaces oxid's state of them. Compare (`tofu state pull`, `oxid state list`); \
+                 to take the source's anyway, pass -accept-source. Nothing was changed.",
+                fp.source.label,
+                none_or(&lacks),
+                none_or(&differs)
+            ),
+            json!({ "missing": lacks, "differs": differs }),
         ));
     }
     let source = fp.source.clone();
@@ -809,4 +906,39 @@ async fn adopt_source(
         return Err(not_verified(&ws, &report));
     }
     Ok(report)
+}
+
+/// The resources of `ours` that `theirs` lacks, and those it holds otherwise, as addresses.
+fn source_changes(ours: &str, theirs: &str) -> (Vec<String>, Vec<String>) {
+    let content = crate::migration::fidelity::content_of;
+    let (Some((ours, _)), Some((theirs, _))) = (content(ours), content(theirs)) else {
+        return (vec!["(the states could not be read)".into()], Vec::new());
+    };
+    let address = |key: &str| {
+        let parts: Vec<&str> = key.split('|').collect();
+        let [module, mode, kind, name] = parts[..] else {
+            return key.to_string();
+        };
+        let data = if mode == "data" { "data." } else { "" };
+        match module {
+            "" => format!("{data}{kind}.{name}"),
+            m => format!("{m}.{data}{kind}.{name}"),
+        }
+    };
+    let (mut lacks, mut differs) = (Vec::new(), Vec::new());
+    for (k, v) in ours.as_object().into_iter().flatten() {
+        match theirs.get(k) {
+            None => lacks.push(address(k)),
+            Some(t) if t != v => differs.push(address(k)),
+            Some(_) => {}
+        }
+    }
+    (lacks, differs)
+}
+
+fn none_or(v: &[String]) -> String {
+    match v.is_empty() {
+        true => "none".into(),
+        false => v.join(", "),
+    }
 }

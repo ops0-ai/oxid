@@ -80,6 +80,20 @@ fn inventory(args: &BulkArgs) -> Result<Vec<Entry>> {
             args.inventory.display(),
             e.name
         );
+        // One workspace of one root twice would run two migrations of it at once.
+        let same_dir = |o: &Entry| {
+            let canonical = |d: &std::path::Path| std::fs::canonicalize(d).unwrap_or(d.into());
+            canonical(&o.dir) == canonical(&e.dir)
+        };
+        anyhow::ensure!(
+            !entries
+                .iter()
+                .any(|o| o.workspace == e.workspace && same_dir(o)),
+            "{}: workspace {:?} of {} is listed twice",
+            args.inventory.display(),
+            e.workspace,
+            e.dir.display()
+        );
         entries.push(e);
     }
     anyhow::ensure!(
@@ -217,7 +231,8 @@ async fn child(exe: &std::path::Path, step: &str, e: &Entry) -> Value {
         "document": document, "started_at": started_at, "finished_at": finished_at,
     });
     if step == "cutover" {
-        r["moved"] = (exit == 0).into();
+        // Moved when the record says so, not when the child exited 0.
+        r["moved"] = (r["document"]["migration"]["state"] == "oxid_owned").into();
     }
     if let Some(err) = error.filter(|s| !s.is_empty()) {
         // The last lines: the child's error, not its progress.

@@ -1,12 +1,14 @@
 //! `oxid migration status` (design 0010, 5.7): the record, the source watch's result and the
-//! recent events.
+//! recent events. The event history is what oxid runs recorded in their provenance: a login
+//! that may start runs can write any provenance, so it is a log, not evidence (the record's
+//! own state is the server's compare and set).
 
 use anyhow::Result;
 use colored::Colorize;
 use serde_json::{json, Value};
 
 use super::guard;
-use super::migration::{open, MigrationCommands};
+use super::migration::MigrationCommands;
 use crate::migration::record::MigrationState;
 use crate::Cli;
 
@@ -20,8 +22,12 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     else {
         unreachable!("status::run runs `oxid migration status`")
     };
-    let (backend, ws) = open(cli).await?;
+    // Opened to read: a read-only login sees the record; its puts below are best effort.
+    crate::refuse_uninitialized(&cli.working_dir)?;
+    let backend = crate::open_backend_as(&cli.working_dir, true, true).await?;
+    backend.initialize_read().await?;
     let backend = &*backend;
+    let ws = crate::selected_workspace(cli, backend).await?;
     let mut notes: Vec<String> = Vec::new();
     let mut rec = guard::active(backend, &ws).await?;
     let mut watch = Value::Null;
@@ -44,14 +50,20 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
                 matches!((started, changed), (Some(s), Some(c)) if s > c)
             });
         if let (true, Some(l)) = (mirrored, last) {
-            let event =
-                json!({ "sync_run": l.id, "note": "a sync by an older oxid mirrored the export" });
-            let ended = guard::put(backend, &ws, r, MigrationState::SourceOwned, event).await?;
-            notes.push(format!(
-                "the pushed export was mirrored by sync run {}: migration {} ended (source_owned)",
-                l.id, ended.row.id
-            ));
-            rec = None;
+            // The same rule as `oxid sync`'s: a succeeded pathless sync of the source only.
+            let note = Some("a sync by an older oxid mirrored the export");
+            match guard::end_handback(backend, &ws, r, &l.id, note).await {
+                Ok(true) => {
+                    notes.push(format!(
+                        "the pushed export was mirrored by sync run {}: migration {} ended \
+                         (source_owned)",
+                        l.id, r.row.id
+                    ));
+                    rec = None;
+                }
+                Ok(false) => {}
+                Err(e) => notes.push(format!("the record could not be ended here: {e:#}")),
+            }
         }
     }
     let invalidated = match &rec {

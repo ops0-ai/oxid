@@ -128,6 +128,20 @@ fn flow(db: bool) {
     assert_eq!(code, 0, "{v}");
     assert_eq!(state(&r), "oxid_owned");
     r.set("OXID_SOURCE_WATCH_TIMEOUT", "2s");
+    // A source that does not answer may hold the pushed export: -cancel fails closed.
+    hand_back(&r);
+    store.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_, v) = doc(&r, &["handback", "-cancel"]);
+    store.hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(precondition(&v), "fingerprint", "{v}");
+    assert_eq!(state(&r), "hand_back_pending");
+    // A source with no state at all: no push landed; -cancel proceeds.
+    let held = store.get();
+    *store.object.lock().unwrap() = None;
+    let (code, v) = doc(&r, &["handback", "-cancel"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state(&r), "oxid_owned");
+    store.set(&held);
 
     // Handed back and pushed: -cancel refused; the sync ends the record.
     hand_back(&r);
@@ -252,5 +266,40 @@ fn a_0113_runner_refuses_the_handback_and_is_refused_after_it() {
     };
     for db in dbs() {
         older_runner(db, &bin);
+    }
+}
+
+/// A handback begun in source_written cannot be cancelled back to oxid_owned; a sync that read
+/// a file (crafted: 0.11.4 refuses one into an owned workspace) never ends the record, at sync
+/// or at status.
+fn from_source_written(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = owned(base.path(), &store, db);
+    let mut v: Value = serde_json::from_str(&store.get()).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    store.set(&v.to_string());
+    r.fails(&["apply", "-auto-approve"]);
+    assert_eq!(state(&r), "source_written");
+    hand_back(&r);
+    let (_, v) = doc(&r, &["handback", "-cancel"]);
+    assert_eq!(precondition(&v), "fingerprint", "{v}");
+    assert_eq!(state(&r), "hand_back_pending");
+    // The newest state-writing run made a sync of a file.
+    r.ok(&["state", "export", "-force", "-out", "pushed.tfstate"]);
+    r.exec(
+        "UPDATE runs SET operation = 'sync', provenance_json = \
+         '{\"state_source\":{\"label\":\"pushed.tfstate\",\"backend\":false}}' \
+         WHERE operation = 'state export'",
+    );
+    let (_, v) = doc(&r, &["status"]);
+    assert_eq!(v["migration"]["state"], "hand_back_pending", "{v}");
+    assert_eq!(state(&r), "hand_back_pending");
+}
+
+#[test]
+fn a_handback_from_source_written_and_a_file_sync() {
+    for db in dbs() {
+        from_source_written(db);
     }
 }
