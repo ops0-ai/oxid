@@ -271,14 +271,12 @@ pub struct LastVerify {
 }
 
 impl LastVerify {
-    /// Whether run `run_id` of `holder` is one of this migration's own state-writing runs (a
-    /// stored run without an id matches its holder).
+    /// Whether run `run_id` of `holder` is one of this migration's own state-writing runs: the
+    /// id it stored, run by the holder it stored.
     pub fn owns(&self, run_id: &str, holder: Option<&str>) -> bool {
         [&self.final_sync_run, &self.take_over_run].iter().any(|r| {
-            r.as_ref().is_some_and(|r| match r.id.is_empty() {
-                true => holder == Some(r.holder.as_str()),
-                false => r.id == run_id,
-            })
+            r.as_ref()
+                .is_some_and(|r| !r.id.is_empty() && r.id == run_id && holder == Some(&*r.holder))
         })
     }
 }

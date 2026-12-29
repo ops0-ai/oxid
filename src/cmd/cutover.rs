@@ -8,8 +8,7 @@ use serde_json::json;
 
 use super::guard;
 use super::migration::{
-    fingerprint_error, not_noop, not_verified, open, plan_is_noop, show, verify_run, with_verify,
-    MigrationCommands,
+    fingerprint_error, not_verified, open, show, verify_run, with_verify, MigrationCommands,
 };
 use super::verify::{StateCopy, VerifyOptions};
 use crate::migration::record::{step, Fingerprint, MigrationState, Record, StoredRun};
@@ -161,20 +160,13 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let event = json!({ "verify": { "result": report.result, "serial": report.serial } });
     let rec = guard::put(backend, &ws, &rec, MigrationState::CutoverVerified, event).await?;
 
-    // Step 6: the source once more, a no-op plan, then the take-over.
+    // Step 6: the source once more, then the take-over (whose own plan must be no-op and
+    // whose read of the source must be the final sync's object: `cmd_apply`'s checks).
     read_unchanged(&located, &ws, &synced, "the final sync").await?;
-    if !plan_is_noop(cli).await? {
-        return Err(not_noop(
-            &ws,
-            "the take-over would change infrastructure; apply nothing \
-                                  during a cut-over (`oxid migration abort` to stop)",
-        ));
-    }
+    let take_over_id = uuid::Uuid::new_v4().to_string();
     let mut rec = rec;
     rec.verify.take_over_run = Some(StoredRun {
-        // shortcut: the apply makes its own run id until `cmd_apply` takes one (E's hook);
-        // until then step 0 matches the holder and a take-over run alone.
-        id: String::new(),
+        id: take_over_id.clone(),
         holder: crate::state::lock::process_holder().to_string(),
     });
     let rec = guard::put(
@@ -198,9 +190,16 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             json!({}),
         ));
     }
+    crate::set_cutover_run(Some(crate::CutoverRun {
+        run_id: Some(take_over_id),
+        migration_id: rec.row.id.clone(),
+        backend_config: backend_config.clone(),
+        source_version: Some(synced.version.clone()),
+    }));
     crate::CUTOVER.store(true, Ordering::Relaxed);
     let applied = crate::cmd_apply(cli, &Default::default(), true, None).await;
     crate::CUTOVER.store(false, Ordering::Relaxed);
+    crate::set_cutover_run(None);
     applied?;
     let rec = owned(backend, &ws, rec, synced).await?;
     show(
@@ -254,7 +253,7 @@ pub(crate) async fn own_run(
             (crate::migration::record::parse_time(&r.started_at), event),
             (Some(run), Some(event)) if run > event
         );
-        (stored.id.is_empty() || stored.id == r.id)
+        stored.id == r.id
             && r.holder.as_deref() == Some(stored.holder.as_str())
             && r.operation == operation
             && r.status == "succeeded"
@@ -373,9 +372,9 @@ async fn final_sync(
     rec.fingerprints.insert(step::FINAL_SYNC.into(), fp.clone());
     // A rerun after a failed take-over: that take-over is not this one's.
     rec.verify.take_over_run = None;
+    let sync_id = uuid::Uuid::new_v4().to_string();
     rec.verify.final_sync_run = Some(StoredRun {
-        // shortcut: the sync makes its own run id until `cmd_sync_into` takes one (E's hook).
-        id: String::new(),
+        id: sync_id.clone(),
         holder: crate::state::lock::process_holder().to_string(),
     });
     let state = rec.state;
@@ -391,6 +390,7 @@ async fn final_sync(
         pathless: true,
         backend_config,
         rollback: None,
+        run_id: Some(&sync_id),
     };
     crate::cmd_sync_into(cli, backend, &ws.name, source, json, sync).await?;
     let event = json!({ "serial": fp.version.serial, "source_version": fp.version });

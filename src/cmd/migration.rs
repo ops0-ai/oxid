@@ -629,6 +629,31 @@ async fn abort(cli: &Cli) -> Result<()> {
         if let Some(owned) = cutover::resume_owned(backend, &ws, &rec).await? {
             return Ok((owned, true));
         }
+        // A cutover that stored its take-over may be between its last check and the take-over's
+        // commit: refused while that process may be alive (on another host it cannot be told)
+        // and the lock time has not passed since.
+        if let Some(t) = (rec.verify.take_over_run.as_ref())
+            .filter(|_| rec.state == MigrationState::CutoverVerified)
+        {
+            let ttl = chrono::Duration::seconds(crate::state::lock::run_lock_ttl_secs() as i64);
+            let until = crate::migration::record::parse_time(&rec.row.updated_at)
+                .map_or(chrono::Utc::now() + ttl, |t| t + ttl);
+            let dead = crate::state::lock::holder_is_dead_here(&t.holder);
+            if !dead && until > chrono::Utc::now() {
+                return Err(guard::precondition(
+                    "state",
+                    format!(
+                        "A cutover of workspace \"{}\" ({}) may be taking it over now: wait for \
+                         it, or until {} if it died on another host, then run `oxid migration \
+                         abort` (or `cutover`) again. Nothing was changed.",
+                        ws.name,
+                        crate::provenance::sanitize(&t.holder, 128).unwrap_or_default(),
+                        until.to_rfc3339()
+                    ),
+                    json!({ "holder": t.holder, "until": until.to_rfc3339() }),
+                ));
+            }
+        }
         // Past the final sync the workspace must still be the mirror it synced: any other
         // write since (an owned class) means it is not abortable as it stands.
         if matches!(

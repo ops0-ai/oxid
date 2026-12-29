@@ -119,12 +119,15 @@ fn a_newer_write_invalidates_the_states_before_the_cut_over_and_a_handback() {
         assert!(!record(s, at, None).invalidated(Some(("run", later, None))));
     }
     assert!(record("hand_back_pending", at, None).invalidated(Some(("run", later, None))));
-    // The record's own runs do not: by id, or a stored run without one by its holder.
+    // The record's own runs do not: the id it stored, run by the holder it stored.
     let own = r#"{"final_sync_run":{"id":"sync-1","holder":"h1"},"take_over_run":{"id":"","holder":"h2"}}"#;
     let r = record("cutover_verified", at, Some(own));
-    assert!(!r.invalidated(Some(("sync-1", later, Some("x")))));
-    assert!(!r.invalidated(Some(("apply-9", later, Some("h2")))));
-    assert!(r.invalidated(Some(("apply-9", later, Some("h3")))));
+    assert!(!r.invalidated(Some(("sync-1", later, Some("h1")))));
+    assert!(r.invalidated(Some(("sync-1", later, Some("x")))));
+    assert!(
+        r.invalidated(Some(("apply-9", later, Some("h2")))),
+        "no id: never own"
+    );
     // A time that does not parse fails closed.
     assert!(record("snapshotted", "yesterday", None).invalidated(Some(("run", later, None))));
     // A state a newer oxid wrote is an error, not a guess.

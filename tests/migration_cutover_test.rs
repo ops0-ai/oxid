@@ -245,6 +245,15 @@ fn preconditions(db: bool) {
     let (code, _) = doc(&r, &["verify"]);
     assert_eq!(code, 0);
     assert_eq!(state(&r), "source_frozen");
+    // A take-over whose plan has changes stops before any provider call (noop_plan); the
+    // record is left at cutover_verified for a rerun or an abort.
+    let tf = r.read("main.tf");
+    r.write("main.tf", &format!("{tf}{}", config(&["b"])));
+    let (_, v) = doc(&r, &["cutover"]);
+    assert_eq!(refused(&v).1, "noop_plan", "{v}");
+    assert_eq!(state(&r), "cutover_verified");
+    assert_eq!(r.addresses("default"), ["terraform_data.a"]);
+    r.write("main.tf", &tf);
     // SQLite under CI: refused as a bare take-over is.
     if !r.is_pg() {
         let o = r.run(&["migration", "cutover", "-json"], &[("CI", "true")]);
@@ -379,5 +388,188 @@ fn concurrent(db: bool) {
 fn two_concurrent_cutovers_take_over_once() {
     for db in dbs() {
         concurrent(db);
+    }
+}
+
+/// Kill points (`OXID_TEST_FAULT=kill-at:...`, debug builds): a cutover killed after the final
+/// sync committed resumes without syncing again; one killed after the take-over committed
+/// records oxid_owned on the next run, without a sync or a second take-over.
+fn killed(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = mirrored(base.path(), "app", &store, db);
+    frozen(&r);
+    let count = |op: &str| {
+        r.query(&format!(
+            "SELECT id FROM runs WHERE operation = '{op}' AND status = 'succeeded'"
+        ))
+        .len()
+    };
+    let syncs = count("sync");
+    let o = r.run(
+        &["migration", "cutover"],
+        &[("OXID_TEST_FAULT", "kill-at:sync:finished")],
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    assert_eq!(state(&r), "source_frozen");
+    assert_eq!(count("sync"), syncs + 1);
+    r.ok(&["state", "unlock", "__workspace__"]);
+    let o = r.run(
+        &["migration", "cutover"],
+        &[("OXID_TEST_FAULT", "kill-at:apply:finished")],
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    assert_eq!(state(&r), "cutover_verified");
+    assert_eq!(
+        count("sync"),
+        syncs + 1,
+        "the resumed cutover did not sync again"
+    );
+    assert_eq!(count("apply"), 1);
+    let _ = r.run(&["state", "unlock", "__workspace__"], &[]);
+    let (code, v) = doc(&r, &["cutover"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state(&r), "oxid_owned");
+    assert_eq!((count("sync"), count("apply")), (syncs + 1, 1));
+    // The take-over run is the one the record stored, and names the migration.
+    let stored = r.query("SELECT CAST(verify_json AS TEXT) FROM migration_records");
+    let id = r
+        .query("SELECT id FROM runs WHERE operation = 'apply'")
+        .remove(0);
+    assert!(stored[0].contains(&id), "{stored:?}");
+    let p = r.query("SELECT CAST(provenance_json AS TEXT) FROM runs WHERE operation = 'apply'");
+    let mid = r.query("SELECT id FROM migration_records").remove(0);
+    assert!(p[0].contains(&mid), "{p:?}");
+}
+
+#[test]
+fn a_killed_cutover_resumes() {
+    for db in dbs() {
+        killed(db);
+    }
+}
+
+/// A partial configuration (`backend "http" {}` and `-backend-config address=...`): cutover with
+/// the flags, then the watch, without them, sees a Terraform write.
+fn partial(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let mut r = Root::new(
+        base.path(),
+        "partial",
+        &format!(
+            "terraform {{\n  backend \"http\" {{}}\n}}\n{}",
+            config(&["a"])
+        ),
+        db,
+    );
+    reference(&mut r);
+    let flag = format!("-backend-config=address={}/state", store.stub.url());
+    r.ok(&["init", &flag]);
+    doc(&r, &["assess", &flag]);
+    assert_eq!(doc(&r, &["verify", &flag]).0, 0);
+    assert_eq!(doc(&r, &["freeze", "-paused", "off", &flag]).0, 0);
+    let (code, v) = doc(&r, &["cutover", &flag]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state(&r), "oxid_owned");
+    r.ok(&["apply", "-auto-approve"]);
+    assert_eq!(state(&r), "oxid_owned");
+    store.set(&bumped(&store.get()));
+    let t = r.fails(&["apply", "-auto-approve"]);
+    assert!(t.contains("was written by Terraform"), "{t}");
+    let (code, v) = doc(&r, &["status"]);
+    assert_eq!(
+        (code, v["watch"]["result"].as_str()),
+        (2, Some("written")),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_partial_source_is_cut_over_and_watched() {
+    for db in dbs() {
+        partial(db);
+    }
+}
+
+/// Abort waits for no run: refused (`lock_held`) while another process holds a lock.
+fn abort_locked(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = mirrored(base.path(), "app", &store, db);
+    frozen(&r);
+    let ws = r
+        .query("SELECT id FROM workspaces WHERE name = 'default'")
+        .remove(0);
+    r.exec(&format!(
+        "INSERT INTO resource_locks (resource_address, workspace_id, locked_at, locked_by, \
+         lock_id, operation, expires_at) VALUES ('terraform_data.a', '{ws}', \
+         '2026-12-01T00:00:00+00:00', 'someone pid=1 host=elsewhere id=1', 'l-1', 'apply', \
+         '2099-01-01T00:00:00+00:00')"
+    ));
+    let (code, v) = doc(&r, &["abort"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (1, Some("lock_held")),
+        "{v}"
+    );
+    assert_eq!(state(&r), "source_frozen");
+    r.exec("DELETE FROM resource_locks WHERE lock_id = 'l-1'");
+    assert_eq!(doc(&r, &["abort"]).0, 0);
+}
+
+#[test]
+fn abort_is_refused_while_a_lock_is_held() {
+    for db in dbs() {
+        abort_locked(db);
+    }
+}
+
+/// A sync that commits while verify runs (the reference, a wrapper, runs it before its first
+/// plan): the verify is reported but not recorded, so the record stays where it was.
+fn written_during_verify(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let mut r = mirrored(base.path(), "app", &store, db);
+    doc(&r, &["assess"]);
+    store.set(&bumped(&store.get()));
+    let tofu = common::require("tofu", "verify's reference").expect("tofu on PATH");
+    let wrapper = base.path().join("tofu-wrap");
+    let mark = base.path().join("synced");
+    let mut env = String::new();
+    for (k, v) in &r.env {
+        env.push_str(&format!("export {k}='{v}'\n"));
+    }
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = plan ] && [ ! -e '{m}' ]; then touch '{m}'; ({env}cd '{d}' && \
+             NO_COLOR=1 OXID_AGENT_DETECT=0 OXID_TEST_PLAIN_HTTP=1 '{oxid}' -c . -w '{w}' sync \
+             >/dev/null 2>&1); fi\nexec '{t}' \"$@\"\n",
+            m = mark.display(),
+            d = r.dir.display(),
+            w = r.state.display(),
+            oxid = env!("CARGO_BIN_EXE_oxid"),
+            t = tofu.display(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.set("OXID_REFERENCE_BIN", wrapper.to_str().unwrap());
+    let o = r.run(&["migration", "verify"], &[]);
+    assert!(mark.exists(), "{}", text(&o));
+    assert!(
+        text(&o).contains("was written during this verify"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(state(&r), "assessed");
+}
+
+#[test]
+fn a_write_during_verify_is_not_recorded() {
+    for db in dbs() {
+        written_during_verify(db);
     }
 }

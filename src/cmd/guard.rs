@@ -583,7 +583,9 @@ pub async fn refuse_take_over(backend: &dyn StateBackend, ws: &Workspace) -> Res
             r.state == MigrationState::CutoverVerified
                 && (r.verify.take_over_run.as_ref()).is_some_and(|t| t.holder == holder)
         });
-        return match ours {
+        // Debug builds: a take-over driven without a record (`OXID_TEST_FAULT=cutover:apply`).
+        let simulated = rec.is_none() && crate::executor::test_fault("cutover", "apply");
+        return match ours || simulated {
             true => Ok(()),
             false => Err(precondition(
                 "state",
@@ -707,6 +709,9 @@ pub(crate) async fn end_handback(
         .and_then(|(_, v)| serde_json::from_value::<Source>(v).ok());
     let ours = match (&expected, &synced) {
         (Some(e), Some(s)) => s.backend == e.backend && e.label == s.label && e.hash == s.hash,
+        // A record without fingerprints (written by hand): a backend read at least; `oxid
+        // sync` itself refuses a file or standard input in hand_back_pending.
+        (None, Some(s)) => s.backend,
         _ => false,
     };
     if !ours {

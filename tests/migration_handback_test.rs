@@ -64,10 +64,20 @@ fn owned(base: &std::path::Path, store: &Store, db: bool) -> Root {
 }
 
 /// `handback -out FILE`: the record moves to hand_back_pending before the export.
-fn hand_back(r: &Root) -> std::process::Output {
-    let o = r.run(&["migration", "handback", "-out", "back.tfstate"], &[]);
-    assert_eq!(state(r), "hand_back_pending", "{}", text(&o));
-    o
+/// `handback -out back.tfstate -json`: it succeeds, the record is hand_back_pending, and the
+/// export written is current. Returns the export.
+fn hand_back(r: &Root) -> String {
+    // An export never replaces a file (it may be the state oxid imported from).
+    let _ = std::fs::remove_file(r.dir.join("back.tfstate"));
+    let (code, v) = doc(r, &["handback", "-out", "back.tfstate"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state(r), "hand_back_pending");
+    assert_eq!(v["migration"]["state"], "hand_back_pending", "{v}");
+    let export = r.read("back.tfstate");
+    let e: Value = serde_json::from_str(&export).unwrap();
+    assert_eq!(v["export"]["serial"], e["serial"], "{v}");
+    assert_eq!(v["export"]["lineage"], e["lineage"], "{v}");
+    export
 }
 
 fn flow(db: bool) {
@@ -123,6 +133,20 @@ fn flow(db: bool) {
     assert!(t.contains("hand_back_pending"), "{t}");
     // Run again: exports again, no edge.
     hand_back(&r);
+    // An export killed midway leaves hand_back_pending; the next handback exports.
+    for step in ["begun", "written"] {
+        let fault = format!("kill-at:state export:{step}");
+        let _ = std::fs::remove_file(r.dir.join("back.tfstate"));
+        let o = r.run(
+            &["migration", "handback", "-out", "back.tfstate"],
+            &[("OXID_TEST_FAULT", &fault)],
+        );
+        assert!(!o.status.success(), "{}", text(&o));
+        assert_eq!(state(&r), "hand_back_pending");
+        // The killed process's lock, as its refusal says.
+        r.ok(&["state", "unlock", "__workspace__"]);
+        hand_back(&r);
+    }
     // -cancel with the source unchanged: back to oxid_owned.
     let (code, v) = doc(&r, &["handback", "-cancel"]);
     assert_eq!(code, 0, "{v}");
@@ -143,12 +167,18 @@ fn flow(db: bool) {
     assert_eq!(state(&r), "oxid_owned");
     store.set(&held);
 
-    // Handed back and pushed: -cancel refused; the sync ends the record.
-    hand_back(&r);
-    let export = r.stdout(&["state", "export"]);
+    // Handed back and pushed: -cancel refused; a file sync refused; the sync ends the record.
+    // The export is current: it holds what oxid applied after the cut-over.
+    let export = hand_back(&r);
+    assert!(
+        export.contains("\"name\":\"b\"") || export.contains("\"name\": \"b\""),
+        "{export}"
+    );
     store.set(&export);
     let (_, v) = doc(&r, &["handback", "-cancel"]);
     assert_eq!(precondition(&v), "fingerprint", "{v}");
+    r.fails(&["sync", "back.tfstate"]);
+    assert_eq!(state(&r), "hand_back_pending");
     r.ok(&["sync"]);
     assert_eq!(state(&r), "none");
     assert_eq!(
@@ -301,5 +331,46 @@ fn from_source_written(db: bool) {
 fn a_handback_from_source_written_and_a_file_sync() {
     for db in dbs() {
         from_source_written(db);
+    }
+}
+
+/// Ending a handback (design 0010, 9.2): Terraform writing on top of the push is accepted, but
+/// a differing address stops the sync until `-accept-source`; Terraform writing instead of
+/// pushing (the same serial, other content) is refused, naming `handback -force`.
+fn ending(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = owned(base.path(), &store, db);
+    let export = hand_back(&r);
+    // Instead of the push: Terraform's own write at the export's serial.
+    let mut instead: Value = serde_json::from_str(&export).unwrap();
+    instead["resources"][0]["instances"][0]["attributes"]["input"] =
+        serde_json::json!({ "value": "terraform's", "type": "string" });
+    store.set(&instead.to_string());
+    let t = r.fails(&["sync"]);
+    assert!(t.contains("handback -force"), "{t}");
+    assert_eq!(state(&r), "hand_back_pending");
+    // The push, then a Terraform apply on top that changed terraform_data.a.
+    let mut on_top: Value = serde_json::from_str(&export).unwrap();
+    on_top["serial"] = (on_top["serial"].as_u64().unwrap() + 1).into();
+    on_top["resources"][0]["instances"][0]["attributes"]["input"] =
+        serde_json::json!({ "value": "changed on top", "type": "string" });
+    store.set(&on_top.to_string());
+    let o = r.run(&["sync", "-json"], &[]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(precondition(&v), "source_differs", "{v}");
+    assert_eq!(state(&r), "hand_back_pending");
+    let o = r.run(&["sync", "-accept-source", "-json"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(state(&r), "none");
+    let attrs = r.query("SELECT attributes_json FROM resources");
+    assert!(attrs[0].contains("changed on top"), "{attrs:?}");
+}
+
+#[test]
+fn ending_a_handback_after_terraform_wrote() {
+    for db in dbs() {
+        ending(db);
     }
 }
