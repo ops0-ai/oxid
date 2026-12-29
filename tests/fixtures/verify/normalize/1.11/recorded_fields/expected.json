@@ -1,0 +1,27 @@
+{
+  "errored": false,
+  "output_changes": {},
+  "resource_changes": {
+    "null_resource.a": {
+      "address": "null_resource.a",
+      "change": {
+        "actions": [
+          "no-op"
+        ],
+        "after": {
+          "id": "1",
+          "triggers": null
+        },
+        "before": {
+          "id": "1",
+          "triggers": null
+        }
+      },
+      "mode": "managed",
+      "provider_name": "hashicorp/null",
+      "type": "null_resource"
+    }
+  },
+  "resource_drift": {},
+  "schema_versions": {}
+}

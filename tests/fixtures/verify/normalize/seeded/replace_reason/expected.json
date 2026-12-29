@@ -1,0 +1,25 @@
+[
+  {
+    "actions": {
+      "oxid": [
+        "delete",
+        "create"
+      ],
+      "reference": [
+        "delete",
+        "create"
+      ]
+    },
+    "address": "terraform_data.t",
+    "destructive": false,
+    "paths": [
+      {
+        "oxid": "replace_because_cannot_update",
+        "path": [],
+        "reference": "replace_by_triggers",
+        "what": "action_reason"
+      }
+    ],
+    "status": "differs"
+  }
+]

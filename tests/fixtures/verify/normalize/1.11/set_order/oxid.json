@@ -1,0 +1,92 @@
+{
+ "errored": false,
+ "format_version": "1.2",
+ "planned_values": {
+  "root_module": {
+   "resources": []
+  }
+ },
+ "prior_state": {
+  "values": {
+   "root_module": {
+    "resources": []
+   }
+  }
+ },
+ "resource_changes": [
+  {
+   "address": "fake_thing.s",
+   "change": {
+    "actions": [
+     "update"
+    ],
+    "after": {
+     "id": "x",
+     "rule": [
+      {
+       "cidrs": [
+        "z",
+        "y"
+       ],
+       "port": 2
+      },
+      {
+       "cidrs": [
+        "q"
+       ],
+       "port": 1
+      }
+     ],
+     "tags": [
+      "b",
+      "a",
+      "c"
+     ]
+    },
+    "after_sensitive": {
+     "tags": [
+      false,
+      true,
+      false
+     ]
+    },
+    "after_unknown": {
+     "rule": [
+      {},
+      {}
+     ]
+    },
+    "before": {
+     "id": "x",
+     "rule": [
+      {
+       "cidrs": [
+        "z",
+        "y"
+       ],
+       "port": 2
+      },
+      {
+       "cidrs": [
+        "q"
+       ],
+       "port": 1
+      }
+     ],
+     "tags": [
+      "b",
+      "a",
+      "c"
+     ]
+    },
+    "before_sensitive": {}
+   },
+   "mode": "managed",
+   "name": "s",
+   "provider_name": "registry.opentofu.org/hashicorp/null",
+   "type": "fake_thing"
+  }
+ ],
+ "terraform_version": "1.11.5",
+ "timestamp": "2026-12-29T10:00:00Z"
+}
