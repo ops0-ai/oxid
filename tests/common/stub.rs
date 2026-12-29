@@ -28,6 +28,9 @@ impl Request {
 /// A response: status, content type, body.
 pub type Response = (u16, &'static str, String);
 
+/// A response with headers of its own (an ETag, `x-amz-version-id`, `x-goog-generation`).
+pub type HeadersResponse = (u16, &'static str, String, Vec<(String, String)>);
+
 /// An HTTP/1.1 stub on 127.0.0.1 answering each request with `handler`, logging every one.
 pub struct Stub {
     pub port: u16,
@@ -36,6 +39,16 @@ pub struct Stub {
 
 impl Stub {
     pub fn start(handler: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Stub {
+        Stub::start_with_headers(move |req| {
+            let (status, ctype, body) = handler(req);
+            (status, ctype, body, Vec::new())
+        })
+    }
+
+    /// [`Stub::start`] whose `handler` also gives response headers.
+    pub fn start_with_headers(
+        handler: impl Fn(&Request) -> HeadersResponse + Send + Sync + 'static,
+    ) -> Stub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -98,12 +111,15 @@ impl Stub {
                             headers,
                             body: String::from_utf8_lossy(&body).into_owned(),
                         };
-                        let (status, ctype, body) = handler(&req);
+                        let (status, ctype, body, extra) = handler(&req);
                         log.lock().unwrap().push(req);
                         let mut out = stream.try_clone().unwrap();
+                        let extra: String = (extra.iter())
+                            .map(|(k, v)| format!("{k}: {v}\r\n"))
+                            .collect();
                         let _ = write!(
                             out,
-                            "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}",
+                            "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = out.flush();
