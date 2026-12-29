@@ -307,8 +307,15 @@ CREATE TABLE IF NOT EXISTS enforcement (
 /// (design 0010, 4.5), which ends with its own grants.
 pub const PG_FUNCTIONS_SQL: &str = concat!(
     include_str!("postgres_functions.sql"),
-    include_str!("postgres_functions_v4.sql")
+    include_str!("postgres_functions_v4.sql"),
+    include_str!("postgres_functions_v4_grants.sql")
 );
+
+/// Version 4's grants alone (the end of [`PG_FUNCTIONS_SQL`]), with `@S@` for oxid's schema:
+/// `migrate` runs them again before `setup-roles` when a role that may write `resources` lacks
+/// them (a login granted after the install), so `oxid state migrate` is the remedy the commit
+/// guard names. Idempotent.
+pub const PG_V4_GRANTS_SQL: &str = include_str!("postgres_functions_v4_grants.sql");
 
 /// The version of [`PG_FUNCTIONS_SQL`], apart from the migrations: raised whenever a body
 /// changes, so `migrate` installs the bodies again under the migration lock. No migration

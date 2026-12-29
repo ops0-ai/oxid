@@ -428,7 +428,7 @@ async fn v4_keeps_every_v3_signature() {
         "oxid_delete_workspace_v4(text)",
         "oxid_migration_record(text)",
         "oxid_older_client_seen(text,double precision)",
-        "oxid_plan_key(text,bytea)",
+        "oxid_plan_key(text,boolean)",
         "oxid_put_migration_record(text,jsonb,bigint)",
     ];
     let mut new = new;
@@ -801,6 +801,53 @@ async fn guard_refuses_writes_that_began_after_the_move() {
     env.drop().await;
 }
 
+/// A commit racing a put (design 0010, 5.3): while a put moving the record to
+/// `source_written` is in flight, a commit whose locks came after the put's clock waits for it
+/// (the guard's FOR KEY SHARE against the put's FOR UPDATE) and is refused once it commits,
+/// instead of passing on the old state.
+#[tokio::test]
+async fn guard_waits_for_a_put_in_flight() {
+    let Some(env) = Env::new().await else { return };
+    let ws = env.workspace("prod").await;
+    env.exec(&format!(
+        "INSERT INTO migration_records (id, workspace_id, state, active, source_json,
+            last_event_at, created_at, updated_at, state_changed_at)
+         VALUES ('m1', '{ws}', 'oxid_owned', true, '{{}}', now(), now(), now(), now())"
+    ))
+    .await;
+    let late = env.run(&env.su, &ws, "late", "apply").await;
+    let other = pool(&with_path(&env.url, &env.schema)).await;
+    let mut put = other.begin().await.unwrap();
+    let rec = json!({"id": "m1", "workspace_id": ws, "state": "source_written",
+                     "active": true, "source_json": {}});
+    sqlx::raw_sql(&format!(
+        "SELECT {}('{ws}', {}, 1)",
+        env.f("oxid_put_migration_record"),
+        lit(&rec)
+    ))
+    .execute(&mut *put)
+    .await
+    .unwrap();
+    env.lock(&env.su, &ws, "late", "terraform_data.a").await;
+    let q = format!(
+        "SELECT {}('{ws}', '{late}', 'late', false, {})",
+        env.f("oxid_commit"),
+        lit(&json!([journal(&ws, &late, "terraform_data.a")]))
+    );
+    let su = env.su.clone();
+    let commit = tokio::spawn(async move { sql(&su, &q).await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!commit.is_finished(), "the commit did not wait for the put");
+    put.commit().await.unwrap();
+    let refused = commit.await.unwrap();
+    assert!(
+        refused.starts_with("OXW10") && refused.contains("source_written"),
+        "{refused}"
+    );
+    other.close().await;
+    env.drop().await;
+}
+
 /// A login granted table rights after the version 4 install has no copied grant on
 /// migration_records: its writes are refused with a message naming the grant.
 #[tokio::test]
@@ -834,6 +881,10 @@ async fn guard_names_a_missing_grant() {
             && refused.contains("oxid state migrate"),
         "{refused}"
     );
+    // The remedy named: the owner's `oxid state migrate`, with nothing pending, copies them.
+    assert!(env.admin.migrate(false).await.unwrap().is_empty());
+    let ops = json!([journal(&ws, &run, "terraform_data.a")]);
+    assert_eq!(env.commit(&p, &ws, Some(&run), "h", ops).await, "ok");
     p.close().await;
     env.drop().await;
 }
@@ -948,12 +999,9 @@ async fn plan_keys_are_made_once_and_read_anywhere() {
         .unwrap();
     other.initialize().await.unwrap();
     assert_eq!(other.plan_key(&ws).await.unwrap().unwrap(), k);
-    // A short key sent by hand is refused.
-    let q = format!(
-        "SELECT {}('{none}', '\\x00'::bytea)",
-        env.f("oxid_plan_key")
-    );
-    assert!(sql(&env.su, &q).await.starts_with("OXW04"));
+    // Without `may_create`, none is made.
+    let q = format!("SELECT {}('{none}', false)", env.f("oxid_plan_key"));
+    assert_eq!(scalar(&env.su, &q[7..]).await, Value::Null);
     // A writer login whose transactions are read-only.
     let (role, url) = env
         .login(
@@ -1090,7 +1138,7 @@ async fn grants_before_and_after_setup_roles() {
     );
     for f in [
         "oxid_migration_record(text)",
-        "oxid_plan_key(text, bytea)",
+        "oxid_plan_key(text, boolean)",
         "oxid__note_client(text)",
     ] {
         assert_eq!(scalar(&env.su, &fp("public", f)).await, json!(false), "{f}");
@@ -1184,11 +1232,13 @@ async fn grants_before_and_after_setup_roles() {
         .unwrap();
     for f in [
         "oxid_migration_record(text)",
-        "oxid_plan_key(text, bytea)",
-        "oxid_older_client_seen(text, double precision)",
+        "oxid_plan_key(text, boolean)",
     ] {
         assert_eq!(scalar(&env.su, &fp(&planners, f)).await, json!(true), "{f}");
     }
+    // Older clients' sightings are for writers (freeze, cutover, handback) only.
+    let f = "oxid_older_client_seen(text, double precision)";
+    assert_eq!(scalar(&env.su, &fp(&planners, f)).await, json!(false));
     let pb = PostgresBackend::connect(&pl_url, &s).await.unwrap();
     pb.initialize_read().await.unwrap();
     assert_eq!(pb.migration_record(&ws).await.unwrap().unwrap().id, "m1");
@@ -1220,7 +1270,7 @@ async fn grants_before_and_after_setup_roles() {
         json!(true)
     );
     assert_eq!(
-        scalar(&env.su, &fp(&rep, "oxid_plan_key(text, bytea)")).await,
+        scalar(&env.su, &fp(&rep, "oxid_plan_key(text, boolean)")).await,
         json!(false)
     );
     // The owner role owns the side tables, and migrates again (the regression of 3982f0f).
@@ -1266,7 +1316,7 @@ async fn old_planners_group_is_warned() {
         oxid::state::postgres::roles::planners_role_name(database.as_str().unwrap(), &env.schema);
     env.exec(&format!(
         "REVOKE EXECUTE ON FUNCTION {} FROM {planners}",
-        env.f("oxid_plan_key(text, bytea)")
+        env.f("oxid_plan_key(text, boolean)")
     ))
     .await;
     let warned = project::text(&p.run(&["state", "list"], &[]));

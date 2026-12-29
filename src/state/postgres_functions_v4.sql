@@ -177,10 +177,12 @@ $f$;
 -- in source_written, a state recover or pending reconcile), or `holder`'s earliest unexpired
 -- lock in the workspace predates the record's move there (both the database's clock). The run
 -- is `run_id`, else the holder's single running run; none, an unknown one, or no holder (a pin
--- change): refused. Otherwise one index probe and back.
+-- change): refused. Otherwise one index probe and back. The active record is read FOR KEY
+-- SHARE, which waits for a put in flight (its FOR UPDATE), so a record's move and a commit are
+-- ordered: a commit never passes on the state a concurrent put is replacing.
 CREATE OR REPLACE FUNCTION @S@.oxid__migration_guard(ws text, run_id text, holder text)
 RETURNS void
-LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $f$
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 #variable_conflict error
 DECLARE
   rec record;
@@ -192,19 +194,22 @@ BEGIN
   IF NOT has_table_privilege('@S@.migration_records', 'SELECT') THEN
     RAISE EXCEPTION USING ERRCODE = '42501',
       MESSAGE = format('database login %s needs SELECT on @S@.migration_records: grant it as '
-                       'on resources, or run `oxid state migrate` again, which copies the '
-                       'grants', session_user);
+                       'on resources, or have the owner of oxid''s tables run `oxid state '
+                       'migrate` with this oxid, which copies the grants', session_user);
   END IF;
+  -- Any active record, not only a guarded one: a row a put is moving into a guarded state
+  -- matches only once that put commits, and is then read as it committed.
   SELECT m.id, m.state, m.state_changed_at INTO rec FROM @S@.migration_records m
-  WHERE m.workspace_id = ws AND m.active AND m.state IN ('hand_back_pending', 'source_written');
-  IF NOT FOUND THEN
+  WHERE m.workspace_id = ws AND m.active FOR KEY SHARE;
+  IF NOT FOUND OR NOT rec.state IN ('hand_back_pending', 'source_written') THEN
     RETURN;
   END IF;
   IF holder IS NOT NULL THEN
     IF run IS NULL THEN
       run := @S@.oxid__run(ws, NULL::text, holder, false);
     END IF;
-    SELECT r.operation INTO op FROM @S@.runs r WHERE r.id = run AND r.workspace_id = ws;
+    SELECT r.operation INTO op FROM @S@.runs r
+    WHERE r.id = run AND r.workspace_id = ws AND r.status = 'running';
     IF op IN ('sync', 'state export')
        OR (rec.state = 'source_written' AND op IN ('state recover', 'state pending reconcile')) THEN
       RETURN;
@@ -233,11 +238,13 @@ BEGIN
 END $f$;
 
 -- The workspace's plan commitment key when encryption is off (design 0010, 12.4): the stored
--- one, or, with `new_key` (32 bytes from the client's random source), that one stored first
--- when there is none (two first calls agree on one). NULL when there is none and `new_key` is
--- NULL (a read-only database makes none) or the transaction is read-only. Scoped logins
--- (planners included) need a scope naming the workspace.
-CREATE OR REPLACE FUNCTION @S@.oxid_plan_key(ws text, new_key bytea) RETURNS bytea
+-- one, or, with `may_create`, a new one stored first when there is none (two first calls
+-- agree on one). Made here, never sent by the client, so a key is never a statement parameter
+-- a server log could show: 32 bytes of two gen_random_uuid() (PostgreSQL 13+ core, the
+-- server's strong random source), 244 random bits. NULL when there is none and `may_create`
+-- is false (a read-only database) or the transaction is read-only. Scoped logins (planners
+-- included) need a scope naming the workspace.
+CREATE OR REPLACE FUNCTION @S@.oxid_plan_key(ws text, may_create boolean) RETURNS bytea
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $f$
 #variable_conflict error
 DECLARE
@@ -248,15 +255,12 @@ BEGIN
     PERFORM @S@.oxid__refuse_scope(ws, NULL::text);
   END IF;
   SELECT p.key INTO k FROM @S@.plan_keys p WHERE p.workspace_id = ws;
-  -- A read-only transaction (a read-only login or standby) makes none either.
-  IF FOUND OR new_key IS NULL OR current_setting('transaction_read_only') = 'on' THEN
+  IF FOUND OR NOT COALESCE(may_create, false)
+     OR current_setting('transaction_read_only') = 'on' THEN
     RETURN k;
   END IF;
-  IF octet_length(new_key) <> 32 THEN
-    RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = 'a plan key is 32 bytes';
-  END IF;
   INSERT INTO @S@.plan_keys AS p (workspace_id, key, created_at)
-  VALUES (ws, new_key, clock_timestamp())
+  VALUES (ws, uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()), clock_timestamp())
   ON CONFLICT (workspace_id) DO NOTHING;
   RETURN (SELECT p.key FROM @S@.plan_keys p WHERE p.workspace_id = ws);
 END $f$;
@@ -282,6 +286,8 @@ BEGIN
   IF NOT FOUND THEN
     RETURN;
   END IF;
+  -- Locked, so no put moves a record past `assessed` between this check and the delete.
+  PERFORM 1 FROM @S@.migration_records m WHERE m.workspace_id = wid FOR UPDATE;
   SELECT m.state INTO st FROM @S@.migration_records m
   WHERE m.workspace_id = wid AND m.active AND m.state <> 'assessed';
   IF FOUND THEN
@@ -293,50 +299,3 @@ BEGIN
   DELETE FROM @S@.migration_records m WHERE m.workspace_id = wid;
   DELETE FROM @S@.workspaces w WHERE w.id = wid;
 END $f$;
-
--- Grants for version 4 (the block above ran before these functions existed), as there:
--- EXECUTE for the roles that hold DML on resources, never PUBLIC; the record and sightings
--- reads also for every role that may read resources (a read-only login's `plan`). The side
--- tables get the rights each role holds on resources, so their INVOKER functions work for
--- every login before setup-roles; plan_keys and client_sightings only for roles that write.
-DO $do$
-DECLARE
-  f regprocedure;
-  fname name;
-  g name;
-  p text;
-  t text;
-BEGIN
-  FOR f, fname IN SELECT x.oid::regprocedure, x.proname FROM pg_proc x
-           WHERE x.pronamespace = '@S@'::regnamespace
-             AND x.proname IN ('oxid__migration_edge', 'oxid_migration_record',
-               'oxid_put_migration_record', 'oxid__client_current', 'oxid__note_client',
-               'oxid_older_client_seen', 'oxid__migration_guard', 'oxid_plan_key',
-               'oxid_delete_workspace_v4') LOOP
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', f);
-    FOR g IN SELECT DISTINCT r.rolname FROM pg_class c
-             CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
-             WHERE c.oid = '@S@.resources'::regclass
-               AND (a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')
-                    OR (a.privilege_type = 'SELECT'
-                        AND fname IN ('oxid_migration_record', 'oxid_older_client_seen'))) LOOP
-      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', f, g);
-    END LOOP;
-  END LOOP;
-  FOR g, p IN SELECT DISTINCT r.rolname, a.privilege_type FROM pg_class c
-           CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
-           WHERE c.oid = '@S@.resources'::regclass
-             AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE') LOOP
-    EXECUTE format('GRANT %s ON @S@.migration_records TO %I', p, g);
-  END LOOP;
-  FOREACH t IN ARRAY ARRAY['plan_keys', 'client_sightings'] LOOP
-    FOR g, p IN SELECT DISTINCT r.rolname, a.privilege_type FROM pg_class c
-             CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee
-             WHERE c.oid = '@S@.resources'::regclass
-               AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
-               AND EXISTS (SELECT 1 FROM aclexplode(c.relacl) w WHERE w.grantee = a.grantee
-                           AND w.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')) LOOP
-      EXECUTE format('GRANT %s ON @S@.%I TO %I', p, t, g);
-    END LOOP;
-  END LOOP;
-END $do$;

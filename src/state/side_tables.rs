@@ -799,7 +799,9 @@ impl PostgresBackend {
             Err(e) if sqlstate(&e).as_deref() == Some("42501") => Err(e).context(format!(
                 "This database login may not read the migration record: it needs EXECUTE on \
                  {} (and SELECT on {}.migration_records before `oxid state setup-roles`), \
-                 granted as on resources; `oxid state migrate` with this oxid copies the grants",
+                 granted as on resources. Before setup-roles, `oxid state migrate` with this oxid, \
+                 run by the owner of oxid's tables, copies them; after it, `oxid state \
+                 grant-writer` does",
                 self.function("oxid_migration_record(text)"),
                 self.schema
             )),
@@ -937,22 +939,16 @@ impl PostgresBackend {
     pub(super) async fn side_plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>> {
         // An existing key is read on any database; making one is a write (design 0010, 4.2),
         // so a read-only schema asks for none (and the function makes none in a read-only
-        // transaction): refused only when none exists. Planners make one (`may_write` is false
+        // transaction): refused only when none exists. The function makes the key itself, so
+        // no key is ever a statement parameter. Planners make one (`may_write` is false
         // for them), so the server decides for logins.
         let access = super::backend::StateBackend::schema_access(self);
-        let writable = access == SchemaAccess::ReadWrite;
-        let new_key = writable.then(|| {
-            use aes_gcm::aead::rand_core::RngCore;
-            let mut k = vec![0u8; 32];
-            aes_gcm::aead::OsRng.fill_bytes(&mut k);
-            k
-        });
         let key = sqlx::query_scalar::<_, Option<Vec<u8>>>(&format!(
             "SELECT {}($1, $2)",
             self.function("oxid_plan_key")
         ))
         .bind(workspace_id)
-        .bind(new_key)
+        .bind(access == SchemaAccess::ReadWrite)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| pg_side_error(e, workspace_id, None))?;

@@ -598,8 +598,8 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = 'ops must be a JSON array';
   END IF;
   PERFORM @S@.oxid__note_client(ws);
-  IF EXISTS (SELECT 1 FROM jsonb_array_elements(ops) e
-             WHERE e.value->>'op' IS DISTINCT FROM 'journal_clear') THEN -- clears always pass
+  IF jsonb_array_length(ops) = 0 OR EXISTS (SELECT 1 FROM jsonb_array_elements(ops) e
+      WHERE e.value->>'op' IS DISTINCT FROM 'journal_clear') THEN -- clears alone always pass
     PERFORM @S@.oxid__migration_guard(ws, run_id, holder); END IF;
   IF NOT EXISTS (SELECT 1 FROM @S@.workspaces w WHERE w.id = ws) THEN
     IF scoped THEN

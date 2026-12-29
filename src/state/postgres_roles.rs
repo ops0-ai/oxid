@@ -47,21 +47,21 @@ pub fn planners_role_name(database: &str, schema: &str) -> String {
     role_name("planners", database, schema)
 }
 
-/// What `plan -out` writes (its run row and results) and reads (the plan key, the migration
-/// record and older clients' sightings; design 0010, 4.5). Every other write function refuses
+/// What `plan -out` writes (its run row and results) and reads (the plan key and the
+/// migration record; design 0010, 4.5). Every other write function refuses
 /// a plan-only login (no EXECUTE).
-const PLAN_FUNCTIONS: [&str; 6] = [
+const PLAN_FUNCTIONS: [&str; 5] = [
     "oxid_begin_run",
     "oxid_finish_run",
     "oxid_run_results",
     "oxid_migration_record",
     "oxid_plan_key",
-    "oxid_older_client_seen",
 ];
 
 /// The reads every login that may read `resources` may also make, planners and read-only
-/// logins included (design 0010, 4.5): never PUBLIC.
-const READ_FUNCTIONS: [&str; 2] = ["oxid_migration_record", "oxid_older_client_seen"];
+/// logins included (design 0010, 4.5): never PUBLIC. (Older clients' sightings are read by
+/// `freeze`, `cutover` and `handback`, writes: writers only.)
+const READ_FUNCTIONS: [&str; 1] = ["oxid_migration_record"];
 
 /// The plan-only group, if it exists and is oxid's: NOLOGIN, no attributes, a member of no
 /// role, and administered only by the owner role and its members (a group someone else made
