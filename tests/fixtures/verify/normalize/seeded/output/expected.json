@@ -1,0 +1,14 @@
+[
+  {
+    "output": "pet",
+    "paths": [
+      {
+        "oxid": "a",
+        "path": [],
+        "reference": "b",
+        "what": "after"
+      }
+    ],
+    "status": "differs"
+  }
+]

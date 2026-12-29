@@ -1,0 +1,71 @@
+{
+  "errored": false,
+  "output_changes": {},
+  "resource_changes": {
+    "fake_thing.s": {
+      "address": "fake_thing.s",
+      "change": {
+        "actions": [
+          "update"
+        ],
+        "after": {
+          "id": "x",
+          "rule": [
+            {
+              "cidrs": [
+                "q"
+              ],
+              "port": 1
+            },
+            {
+              "cidrs": [
+                "y",
+                "z"
+              ],
+              "port": 2
+            }
+          ],
+          "tags": [
+            "a",
+            "b",
+            "c"
+          ]
+        },
+        "after_sensitive": [
+          [
+            "tags",
+            "*"
+          ]
+        ],
+        "before": {
+          "id": "x",
+          "rule": [
+            {
+              "cidrs": [
+                "q"
+              ],
+              "port": 1
+            },
+            {
+              "cidrs": [
+                "y",
+                "z"
+              ],
+              "port": 2
+            }
+          ],
+          "tags": [
+            "a",
+            "b",
+            "c"
+          ]
+        }
+      },
+      "mode": "managed",
+      "provider_name": "hashicorp/null",
+      "type": "fake_thing"
+    }
+  },
+  "resource_drift": {},
+  "schema_versions": {}
+}

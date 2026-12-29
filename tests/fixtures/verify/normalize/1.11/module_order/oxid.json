@@ -1,0 +1,114 @@
+{
+ "errored": false,
+ "format_version": "1.2",
+ "planned_values": {
+  "root_module": {
+   "child_modules": [
+    {
+     "address": "module.b",
+     "resources": [
+      {
+       "address": "module.b.null_resource.x",
+       "mode": "managed",
+       "schema_version": 0,
+       "type": "null_resource",
+       "values": {}
+      }
+     ]
+    },
+    {
+     "address": "module.a",
+     "resources": [
+      {
+       "address": "module.a.null_resource.x",
+       "mode": "managed",
+       "schema_version": 0,
+       "type": "null_resource",
+       "values": {}
+      }
+     ]
+    }
+   ],
+   "resources": []
+  }
+ },
+ "prior_state": {
+  "values": {
+   "root_module": {
+    "child_modules": [
+     {
+      "address": "module.b",
+      "resources": [
+       {
+        "address": "module.b.null_resource.x",
+        "mode": "managed",
+        "schema_version": 0,
+        "type": "null_resource",
+        "values": {}
+       }
+      ]
+     },
+     {
+      "address": "module.a",
+      "resources": [
+       {
+        "address": "module.a.null_resource.x",
+        "mode": "managed",
+        "schema_version": 0,
+        "type": "null_resource",
+        "values": {}
+       }
+      ]
+     }
+    ],
+    "resources": []
+   }
+  }
+ },
+ "resource_changes": [
+  {
+   "address": "module.a.null_resource.x",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "id": "a"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "id": "a"
+    },
+    "before_sensitive": {}
+   },
+   "mode": "managed",
+   "name": "x",
+   "provider_name": "registry.opentofu.org/hashicorp/null",
+   "type": "null_resource"
+  },
+  {
+   "address": "module.b.null_resource.x",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "id": "b"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "id": "b"
+    },
+    "before_sensitive": {}
+   },
+   "mode": "managed",
+   "name": "x",
+   "provider_name": "registry.opentofu.org/hashicorp/null",
+   "type": "null_resource"
+  }
+ ],
+ "terraform_version": "1.11.5",
+ "timestamp": "2026-12-29T10:00:00Z"
+}

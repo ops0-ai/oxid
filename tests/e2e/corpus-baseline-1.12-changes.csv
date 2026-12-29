@@ -1,0 +1,14 @@
+case,bucket_1_11_5,bucket_1_12_16,why
+ephemeral-as-null,same plan,planned with differences,"OpenTofu 1.12 no longer lists ephemeral resources in planned_values and resource_changes (actions open/close); oxid does, as 1.11"
+ephemeral-count,same plan,planned with differences,"OpenTofu 1.12 no longer lists ephemeral resources in planned_values and resource_changes (actions open/close); oxid does, as 1.11"
+ephemeral-module-output,same plan,planned with differences,"OpenTofu 1.12 no longer lists ephemeral resources in planned_values and resource_changes (actions open/close); oxid does, as 1.11"
+ephemeral-random-password,same plan,planned with differences,"OpenTofu 1.12 no longer lists ephemeral resources in planned_values and resource_changes (actions open/close); oxid does, as 1.11"
+import-for-each,same plan,planned with differences,"OpenTofu 1.12's human plan adds '# (imported from ""<id>"")' under an imported resource; oxid prints 1.11's text"
+import-id-expression,same plan,planned with differences,"OpenTofu 1.12's human plan adds '# (imported from ""<id>"")' under an imported resource; oxid prints 1.11's text"
+import-into-module,same plan,planned with differences,"OpenTofu 1.12's human plan adds '# (imported from ""<id>"")' under an imported resource; oxid prints 1.11's text"
+import-random-id,same plan,planned with differences,"OpenTofu 1.12's human plan adds '# (imported from ""<id>"")' under an imported resource; oxid prints 1.11's text"
+import-random-integer,same plan,planned with differences,"OpenTofu 1.12's human plan adds '# (imported from ""<id>"")' under an imported resource; oxid prints 1.11's text"
+import-random-string,same plan,planned with differences,"OpenTofu 1.12's human plan adds '# (imported from ""<id>"")' under an imported resource; oxid prints 1.11's text"
+import-random-uuid,same plan,planned with differences,"OpenTofu 1.12's human plan adds '# (imported from ""<id>"")' under an imported resource; oxid prints 1.11's text"
+secrets-complete,refused by oxid (tofu plans),planned with differences,no longer refused by oxid (fixed since the 1.11.5 baseline); differs by the ephemeral listing as above
+terraform-data-replace,same plan,planned with differences,OpenTofu 1.12 names action_reason replace_by_triggers; oxid names none

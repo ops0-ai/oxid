@@ -1,0 +1,41 @@
+{
+ "errored": false,
+ "format_version": "1.2",
+ "planned_values": {
+  "root_module": {
+   "resources": []
+  }
+ },
+ "prior_state": {
+  "values": {
+   "root_module": {
+    "resources": []
+   }
+  }
+ },
+ "resource_changes": [
+  {
+   "address": "null_resource.p",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "id": "1"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "id": "1"
+    },
+    "before_sensitive": {}
+   },
+   "mode": "managed",
+   "name": "p",
+   "provider_name": "registry.opentofu.org/hashicorp/null",
+   "type": "null_resource"
+  }
+ ],
+ "terraform_version": "1.11.5",
+ "timestamp": "2026-12-29T10:00:00Z"
+}

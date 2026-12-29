@@ -1,0 +1,26 @@
+[
+  {
+    "actions": {
+      "oxid": [
+        "update"
+      ],
+      "reference": [
+        "update"
+      ]
+    },
+    "address": "terraform_data.t",
+    "destructive": false,
+    "paths": [
+      {
+        "oxid": "team-a",
+        "path": [
+          "tags",
+          "Owner"
+        ],
+        "reference": "team-b",
+        "what": "after"
+      }
+    ],
+    "status": "differs"
+  }
+]

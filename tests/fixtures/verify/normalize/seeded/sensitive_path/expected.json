@@ -1,0 +1,25 @@
+[
+  {
+    "actions": {
+      "oxid": [
+        "update"
+      ],
+      "reference": [
+        "update"
+      ]
+    },
+    "address": "terraform_data.t",
+    "destructive": false,
+    "paths": [
+      {
+        "oxid": false,
+        "path": [
+          "input"
+        ],
+        "reference": true,
+        "what": "after_sensitive"
+      }
+    ],
+    "status": "differs"
+  }
+]
