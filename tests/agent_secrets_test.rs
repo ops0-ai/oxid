@@ -462,12 +462,20 @@ fn nothing_secret_derived_is_recorded() {
 }
 
 /// `args` run by the released 0.11.2 binary (`OXID_PREV_BIN`) on `r`'s state; `None`, said,
-/// without it.
+/// without it or for another version (0.11.3 records the remote read, so it is no old writer).
 fn old(r: &Root, args: &[&str]) -> Option<std::process::Output> {
     let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
         eprintln!("skipped: OXID_PREV_BIN unset (the released 0.11.2 binary)");
         return None;
     };
+    let version = std::process::Command::new(&prev)
+        .arg("version")
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&version.stdout).starts_with("oxid v0.11.2") {
+        eprintln!("skipped: OXID_PREV_BIN is not oxid 0.11.2 (it records nothing of the read)");
+        return None;
+    }
     let mut cmd = std::process::Command::new(&prev);
     cmd.current_dir(&r.dir)
         .args(["-c", ".", "-w", r.state.to_str().unwrap()])
