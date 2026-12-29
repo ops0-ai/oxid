@@ -4745,7 +4745,10 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
     if let Some(current) = revision::current() {
         p.revision = current.revision;
     }
-    if TAKE_OVER.load(std::sync::atomic::Ordering::Relaxed) {
+    // CUTOVER is set after startup stored TAKE_OVER, so a cutover's apply reads it here.
+    if TAKE_OVER.load(std::sync::atomic::Ordering::Relaxed)
+        || CUTOVER.load(std::sync::atomic::Ordering::Relaxed)
+    {
         if let Some(d) = details.as_object_mut() {
             d.insert("take_over".into(), true.into());
         }
