@@ -1172,6 +1172,44 @@ fn parse_lock_timeout(s: &str) -> std::result::Result<std::time::Duration, Strin
     state::lock::parse_duration(s).map_err(|e| e.to_string())
 }
 
+/// Clap suggests hidden commands on a typo (`oxid migrate`: `migration`): drop those, so a
+/// typo reads as before they were added, `unrecognized subcommand` and the usage.
+fn hide_hidden_suggestions(
+    command: &clap::Command,
+    args: &[std::ffi::OsString],
+    e: &mut clap::Error,
+) {
+    use clap::error::{ContextKind, ContextValue};
+    if e.kind() != clap::error::ErrorKind::InvalidSubcommand {
+        return;
+    }
+    let mut current = command;
+    for word in args.iter().skip(1) {
+        if let Some(sub) = current.find_subcommand(word) {
+            current = sub;
+        }
+    }
+    let Some(ContextValue::Strings(names)) = e.get(ContextKind::SuggestedSubcommand) else {
+        return;
+    };
+    let shown: Vec<String> = (names.iter())
+        .filter(|n| current.find_subcommand(n).is_none_or(|s| !s.is_hide_set()))
+        .cloned()
+        .collect();
+    if !shown.is_empty() {
+        e.insert(
+            ContextKind::SuggestedSubcommand,
+            ContextValue::Strings(shown),
+        );
+        return;
+    }
+    e.remove(ContextKind::SuggestedSubcommand);
+    // An empty tip list still renders a blank line.
+    if matches!(e.get(ContextKind::Suggested), Some(ContextValue::StyledStrs(t)) if t.is_empty()) {
+        e.remove(ContextKind::Suggested);
+    }
+}
+
 /// Exit status 2 means "changes present" under `-detailed-exitcode`: usage errors exit 1, as
 /// in OpenTofu (help and version still exit 0).
 fn usage_error(e: clap::Error) -> ! {
@@ -1191,7 +1229,7 @@ fn tf_style_args(
     command: &clap::Command,
     args: Vec<std::ffi::OsString>,
 ) -> std::result::Result<Vec<std::ffi::OsString>, String> {
-    fn long_names(c: &clap::Command, out: &mut std::collections::HashSet<String>, hidden: bool) {
+    fn long_names(c: &clap::Command, out: &mut std::collections::HashSet<String>) {
         for a in c.get_arguments() {
             out.extend(a.get_long().map(str::to_string));
             out.extend(
@@ -1201,16 +1239,12 @@ fn tf_style_args(
                     .map(str::to_string),
             );
         }
-        for sub in c.get_subcommands().filter(|s| hidden || !s.is_hide_set()) {
-            long_names(sub, out, hidden);
+        for sub in c.get_subcommands().filter(|s| !s.is_hide_set()) {
+            long_names(sub, out);
         }
     }
     let mut known = std::collections::HashSet::new();
-    long_names(command, &mut known, false);
-    // A hidden command's flags only after its name: they change no other command's errors.
-    let mut with_hidden = std::collections::HashSet::new();
-    long_names(command, &mut with_hidden, true);
-    let mut in_hidden = false;
+    long_names(command, &mut known);
     let has_long = |c: &clap::Command, name: &str| {
         c.get_arguments().any(|a| {
             a.get_long() == Some(name) || a.get_all_aliases().is_some_and(|v| v.contains(&name))
@@ -1249,7 +1283,6 @@ fn tf_style_args(
                     .flatten()
                 {
                     current = sub;
-                    in_hidden |= sub.is_hide_set();
                 }
                 return Ok(a);
             };
@@ -1261,9 +1294,9 @@ fn tf_style_args(
                 _ if s == "-json" && has_long(current, "ui-json") => Ok("--ui-json".into()),
                 _ if s == "-json" && has_long(current, "json") => Ok("--json".into()),
                 _ if s == "-json" => Err("flag provided but not defined: -json".to_string()),
-                _ if known.contains(name) || (in_hidden && with_hidden.contains(name)) => {
-                    Ok(format!("-{s}").into())
-                }
+                // A hidden command's flags count only on that command: they change no other
+                // command's errors.
+                _ if known.contains(name) || has_long(current, name) => Ok(format!("-{s}").into()),
                 _ => Err(format!("flag provided but not defined: -{name}")),
             }
         })
@@ -1362,7 +1395,8 @@ async fn main() -> Result<()> {
             telemetry::exit(1)
         });
     // A usage error (not `--help`) as `-json` asks for it too, then clap's text.
-    let usage = |e: clap::Error| -> ! {
+    let usage = |mut e: clap::Error| -> ! {
+        hide_hidden_suggestions(&command, &args, &mut e);
         if e.use_stderr() {
             let message = e.render().to_string();
             report_usage_error(
@@ -1373,7 +1407,7 @@ async fn main() -> Result<()> {
         }
         usage_error(e)
     };
-    let matches = match command.clone().try_get_matches_from(args) {
+    let matches = match command.clone().try_get_matches_from(args.clone()) {
         Ok(matches) => matches,
         Err(e) => usage(e),
     };
