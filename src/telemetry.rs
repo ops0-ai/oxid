@@ -115,6 +115,20 @@ pub fn init(cli: &Options) {
         file = Some((file_layer, file_filter));
     }
 
+    // `oxid migration assess -bundle`: this run's log at debug level, in memory (design 0010,
+    // 6.3); its argument is not parsed yet, hence the look at the raw arguments.
+    let bundle = std::env::args().skip(1).any(|a| {
+        let a = a.trim_start_matches('-');
+        a == "bundle" || a.starts_with("bundle=")
+    });
+    let capture = bundle.then(|| {
+        let layer = fmt::layer()
+            .with_ansi(false)
+            .with_writer(Masking(|| Captured))
+            .boxed();
+        (layer, EnvFilter::new("debug,run_span=off,run_audit=off"))
+    });
+
     let mut otel_layers = Vec::new();
     if cli.otel {
         // The SDK panics if it cannot start its export thread: run without export then.
@@ -131,6 +145,10 @@ pub fn init(cli: &Options) {
     }
     if let Some((file_layer, file_filter)) = file {
         layers.push(local(file_layer, file_filter, exporting));
+    }
+    if let Some((layer, filter)) = capture {
+        *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) = Some(String::new());
+        layers.push(local(layer, filter, exporting));
     }
     layers.extend(otel_layers);
     tracing_subscriber::registry().with(layers).init();
@@ -163,6 +181,32 @@ impl<W: std::io::Write> std::io::Write for Masked<W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.0.flush()
     }
+}
+
+/// This run's log for `-bundle` (see [`captured_log`]); `None` when not captured.
+static CAPTURED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A writer appending to [`CAPTURED`] (each event already masked by [`Masking`]).
+struct Captured;
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut log = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(log) = log.as_mut() {
+            log.push_str(&String::from_utf8_lossy(buf));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// This run's log so far at debug level, each line masked with the run's secrets, when the
+/// command line asked for a `-bundle`; `None` otherwise. The caller masks the rest of what a
+/// bundle must not hold.
+pub fn captured_log() -> Option<String> {
+    CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The level `var` (`TF_LOG` or `TF_LOG_PROVIDER`) asks for, and whether it asks for JSON

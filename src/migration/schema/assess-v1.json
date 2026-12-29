@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oxid.sh/schema/migration-assess-v1.json",
+  "title": "oxid migration assess report, version 1",
+  "type": "object",
+  "required": ["format_version", "report", "report_version", "oxid_version", "generated_at",
+               "config", "dynamic", "workspaces", "summary"],
+  "properties": {
+    "format_version": {"type": "string"},
+    "report": {"type": "string", "const": "oxid-migration-assess"},
+    "report_version": {"type": "integer", "const": 1},
+    "oxid_version": {"type": "string"},
+    "generated_at": {"type": "string"},
+    "config": {"type": "string"},
+    "dynamic": {"type": "boolean"},
+    "workspaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "terraform_workspace", "status", "findings", "backend",
+                     "providers", "modules", "encryption", "hcp", "record"],
+        "properties": {
+          "name": {"type": "string"},
+          "terraform_workspace": {"type": "string"},
+          "status": {"type": "string", "enum": ["ready", "degraded", "blocked"]},
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["check", "severity", "code", "address", "message"],
+              "properties": {
+                "check": {"type": "string"},
+                "severity": {"type": "string", "enum": ["ready", "degraded", "blocked"]},
+                "code": {"type": "string"},
+                "address": {"type": ["string", "null"]},
+                "message": {"type": "string"}
+              }
+            }
+          },
+          "backend": {
+            "type": "object",
+            "required": ["type", "label", "partial", "credentials"],
+            "properties": {
+              "type": {"type": "string"},
+              "label": {"type": "string"},
+              "partial": {"type": "boolean"},
+              "credentials": {"type": ["string", "null"], "enum": ["ready", "denied", "unchecked", null]}
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["source", "constraint", "locked", "lock", "hashes"],
+              "properties": {
+                "source": {"type": "string"},
+                "constraint": {"type": ["string", "null"]},
+                "locked": {"type": ["string", "null"]},
+                "lock": {"type": "string", "enum": ["present", "missing", "unmet"]},
+                "hashes": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["key", "source", "version", "installed"],
+              "properties": {
+                "key": {"type": "string"},
+                "source": {"type": "string"},
+                "version": {"type": ["string", "null"]},
+                "installed": {"type": "boolean"}
+              }
+            }
+          },
+          "encryption": {
+            "type": "object",
+            "required": ["configured", "method", "key_provider", "enforced", "supported"],
+            "properties": {
+              "configured": {"type": "boolean"},
+              "method": {"type": ["string", "null"]},
+              "key_provider": {"type": ["string", "null"]},
+              "enforced": {"type": "boolean"},
+              "supported": {"type": "boolean"}
+            }
+          },
+          "hcp": {
+            "type": ["object", "null"],
+            "required": ["organization", "workspace", "execution_mode", "agent_pool",
+                         "variables", "variable_sets", "run_triggers"],
+            "properties": {
+              "organization": {"type": "string"},
+              "workspace": {"type": "string"},
+              "execution_mode": {"type": ["string", "null"]},
+              "agent_pool": {"type": ["string", "null"]},
+              "variables": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "category", "hcl", "sensitive"],
+                  "properties": {
+                    "name": {"type": "string"},
+                    "category": {"type": "string"},
+                    "hcl": {"type": "boolean"},
+                    "sensitive": {"type": "boolean"}
+                  }
+                }
+              },
+              "variable_sets": {"type": "array", "items": {"type": "string"}},
+              "run_triggers": {"type": "array", "items": {"type": "string"}}
+            }
+          },
+          "record": {
+            "type": ["object", "null"],
+            "required": ["id", "state"],
+            "properties": {
+              "id": {"type": "string"},
+              "state": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["ready", "degraded", "blocked"],
+      "properties": {
+        "ready": {"type": "integer"},
+        "degraded": {"type": "integer"},
+        "blocked": {"type": "integer"}
+      }
+    }
+  }
+}
