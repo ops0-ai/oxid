@@ -350,10 +350,10 @@ fn kill_9_after_an_update_is_reported() {
     let plan = ok(oxid_ttl(dir.path(), &["plan"]));
     assert!(
         plan.contains("time_sleep.s (update, run")
-            && plan.contains("oxid state pending clear time_sleep.s"),
+            && plan.contains("oxid state pending reconcile time_sleep.s"),
         "{plan}"
     );
-    // Cleared as the report says, the update is applied again.
+    // Cleared by hand (`pending clear` skips the read-back), the update is applied again.
     ok(oxid_ttl(
         dir.path(),
         &["state", "pending", "clear", "time_sleep.s"],
@@ -415,7 +415,7 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
         plan.contains("may exist in reality but is not in state")
             && plan.contains("null_resource.a")
             && plan.contains("oxid import resource null_resource.a")
-            && plan.contains("oxid state pending clear null_resource.a"),
+            && plan.contains("oxid state pending reconcile null_resource.a -absent"),
         "{plan}"
     );
     let out = fails(oxid_ttl(dir.path(), &["apply", "--auto-approve"]));
@@ -643,7 +643,8 @@ resource "null_resource" "a" {{
 }
 
 /// A journaled create hidden behind another run's lock when apply planned is still caught
-/// once apply holds the lock itself (the other run died and its lock was released).
+/// once apply holds the lock itself (the other run died and its lock was released): the
+/// address is quarantined (0.11.4) and nothing is created.
 #[test]
 fn pending_creates_are_rechecked_under_the_locks() {
     let dir = project(&format!(
@@ -691,7 +692,11 @@ resource "null_resource" "a" {{}}
         backend.release_locks(&ids).await.unwrap();
     });
     let out = fails(waiter.join().unwrap());
-    assert!(out.contains("Refusing to create null_resource.a"), "{out}");
+    assert!(
+        out.contains("Refusing to change null_resource.a")
+            && out.contains("oxid state pending reconcile null_resource.a"),
+        "{out}"
+    );
     assert!(state_addresses(dir.path()).is_empty());
 }
 

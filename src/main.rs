@@ -5190,11 +5190,7 @@ async fn stale_guard(
     if !outcome.warned.is_empty() {
         warn(
             "Changing resources whose last writer cannot be checked (they keep that writer)",
-            format!(
-                "{}\n{}",
-                revision::describe(&current, &outcome.warned),
-                revision::UNCHECKED_WRITER_HINT
-            ),
+            revision::warned_text(&current, &outcome.warned),
         );
     }
     // Also without a commit when git failed inside a repository: the guard is not on there,
@@ -6945,9 +6941,8 @@ fn confirm_apply(cli: &Cli, workspace: &str) -> Result<bool> {
 }
 
 /// Report operations journaled by a run that died before saving their outcome (and errored
-/// files not yet recovered). With `plan`, refuse any change at the address of one whose run is
-/// still marked running (it may be in flight), and to create anything at their addresses: the
-/// object may already exist.
+/// files not yet recovered). With `plan`, refuse any change at their addresses: one whose run
+/// may still be in flight (`refuse_in_flight`), or quarantined (`recovery::quarantine`).
 async fn check_pending(
     cli: &Cli,
     backend: &dyn StateBackend,
@@ -6986,40 +6981,8 @@ async fn check_pending(
         .chain(plan.deposed.iter().map(|d| d.address.as_str()))
         .collect();
     refuse_in_flight(backend, workspace_id, &pending, &changing).await?;
-    recovery::quarantine::refuse(backend, workspace_id, &pending, &changing).await?;
-    let blocked: Vec<&str> = plan
-        .changes
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.action,
-                executor::engine::ResourceAction::Create
-                    | executor::engine::ResourceAction::Replace
-            )
-        })
-        .filter(|c| {
-            pending.iter().any(|p| {
-                p.address == c.address && matches!(p.action.as_str(), "create" | "replace-create")
-            })
-        })
-        .map(|c| c.address.as_str())
-        .collect();
-    if !blocked.is_empty() {
-        let clear: Vec<String> = (blocked.iter())
-            .map(|a| format!("`oxid state pending clear {a}`"))
-            .collect();
-        return Err(state::error::Refused::with_details(
-            "pending_operations",
-            format!(
-                "Refusing to create {}: an earlier run may already have created it (see `oxid plan` \
-                 for what to do). Once it is imported or removed, or if it does not exist, run {}.",
-                blocked.join(", "),
-                clear.join(", ")
-            ),
-            serde_json::json!({ "pending": blocked }),
-        ));
-    }
-    Ok(())
+    // Every row left at a changed address is refused by one of the two: a create's too.
+    recovery::quarantine::refuse(backend, workspace_id, &pending, &changing).await
 }
 
 /// Whether run `r` may still have operations in flight: marked `running`, or crashed because its
@@ -7034,8 +6997,8 @@ fn possibly_in_flight(r: &state::models::RunRecord) -> bool {
 /// `list_pending_ops`) has an operation of a run that may still be in flight: one marked
 /// `running`, or crashed because its locks expired (`lease_expired`: its process may be asleep
 /// or stopped, with the provider call still going). `oxid state unlock --run` (the process is
-/// gone) or `oxid state pending clear` resolves it; then its rows are handled as any crashed
-/// run's.
+/// gone) resolves it; then its rows are quarantined as any crashed run's, until `oxid state
+/// pending reconcile`.
 async fn refuse_in_flight(
     backend: &dyn StateBackend,
     workspace_id: &str,
@@ -7099,8 +7062,8 @@ async fn refuse_in_flight(
             format!("run {} {state}", r.id)
         })
         .collect();
-    let clear: Vec<String> = (addresses.iter())
-        .map(|a| format!("`oxid state pending clear {a}`"))
+    let reconcile: Vec<String> = (addresses.iter())
+        .map(|a| format!("`oxid state pending reconcile {a}`"))
         .collect();
     Err(state::error::Refused::with_details(
         "pending_operations",
@@ -7108,13 +7071,13 @@ async fn refuse_in_flight(
             "Refusing to change {}: another run's operation there is unfinished, and that run \
              may still be going (if its locks expired, it may be asleep or stopped, with the \
              provider call still in flight): {} ({}). Wait for it to finish. Once its process \
-             is known to be gone, run {} (then `oxid plan` says what to do about each \
-             operation), or resolve the operation by hand and run {}.",
+             is known to be gone, run {}, then {} to read each object back and record what \
+             is true.",
             addresses.join(", "),
             ops.join(", "),
             states.join("; "),
             unlock.join(", "),
-            clear.join(", ")
+            reconcile.join(", ")
         ),
         serde_json::json!({ "pending": addresses, "runs": runs }),
     ))
@@ -7155,21 +7118,21 @@ fn report_pending(cli: &Cli, pending: &[state::models::PendingOp]) {
         if p.action == "delete" {
             eprintln!(
                 "  - {} (delete, run {run}, {}): it may already be destroyed while still in state; \
-                 the next refresh shows which. Then run `oxid state pending clear {}`.",
+                 changes there are refused until `oxid state pending reconcile {}` reads it back.",
                 p.address, p.created_at, p.address
             );
         } else if p.action == "update" {
             eprintln!(
                 "  - {} (update, run {run}, {}): it may have been changed while state still holds \
-                 its old attributes; the next refresh (`oxid plan`) shows it as it is. Then run \
-                 `oxid state pending clear {}`.",
+                 its old attributes; changes there are refused until `oxid state pending reconcile \
+                 {}` reads it back.",
                 p.address, p.created_at, p.address
             );
         } else if p.action == "replace-destroy" {
             eprintln!(
                 "  - {} (replace-destroy, run {run}, {}): the old object (id {old_id}) of a \
                  create_before_destroy replacement may still exist; the object in state is its \
-                 replacement. Remove the old one if it exists, then run `oxid state pending clear {}`.",
+                 replacement. `oxid state pending reconcile {}` reads it back.",
                 p.address, p.created_at, p.address
             );
         } else if p.action == "replace-create" {
@@ -7177,15 +7140,15 @@ fn report_pending(cli: &Cli, pending: &[state::models::PendingOp]) {
                 "  - {} (replace-create, run {run}, {}): a replacement object may exist in reality \
                  but is not in state. If the address is still in state (create_before_destroy), \
                  remove the extra object by hand; otherwise `oxid import resource {} <id>` it (or \
-                 `oxid state recover` the errored file that has it). Then, or if it does not exist, \
-                 run `oxid state pending clear {}`.",
+                 `oxid state recover` the errored file that has it); if it does not exist, run \
+                 `oxid state pending reconcile {} -absent`.",
                 p.address, p.created_at, p.address, p.address
             );
         } else {
             eprintln!(
                 "  - {} ({}, run {run}, {}): it may exist in reality but is not in state.\n      \
                  If it exists: `oxid import resource {} <id>` (or `oxid state recover` the errored \
-                 file that has it). If not: `oxid state pending clear {}`.",
+                 file that has it). If not: `oxid state pending reconcile {} -absent`.",
                 p.address, p.action, p.created_at, p.address, p.address
             );
         }
@@ -8599,8 +8562,18 @@ async fn cmd_destroy(
             .collect();
         // With the stored addresses of the moved ones, as it locks them.
         let listed = to_destroy.iter().chain(&forgotten);
+        // And the unfinished creates in its scope, which have no row: destroying the rest would
+        // leave an object they may have made behind (design 0010, 10.2).
+        let creates = (pending.iter())
+            .filter(|p| matches!(p.action.as_str(), "create" | "replace-create"))
+            .filter(|p| {
+                targets.is_empty()
+                    || (targets.iter()).any(|t| executor::engine::target_selects(t, &p.address))
+            })
+            .map(|p| &p.address);
         let changing: Vec<&str> = (listed.clone())
             .chain(listed.filter_map(|a| moves.get(a)))
+            .chain(creates)
             .map(String::as_str)
             .collect();
         let refused = match refuse_in_flight(&*backend, &ws.id, &pending, &changing).await {
