@@ -927,6 +927,8 @@ impl StateWriter {
             self.ops()
                 .insert(address.to_string(), (pending.id, pending.action, None));
         }
+        // Journaled, not yet sent (design 0010, 18.1 M5.2).
+        kill_fault("kill-before-apply", address);
         let result = op.await;
         if result.is_ok() {
             kill_fault("kill-after-apply", address);

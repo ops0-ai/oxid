@@ -505,7 +505,9 @@ fn apply_deadline_follows_the_resource_timeouts() {
 }
 
 /// P0-9: an apply that outlives oxid's deadline is not lost: its journal row stays, the next
-/// plan reports it and the next apply refuses to create the object a second time.
+/// plan reports it and the next apply refuses to create the object a second time: the address
+/// is quarantined (0.11.4) until `oxid state pending reconcile`, which cannot read a create back
+/// and records the person's `-absent`.
 #[test]
 fn apply_past_its_deadline_stays_journaled() {
     let dir = project(&format!(
@@ -528,9 +530,21 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     assert!(plan.contains("time_sleep.slow (create, run"), "{plan}");
     let again = fails(oxid(dir.path(), &["apply", "--auto-approve"]));
     assert!(
-        again.contains("Refusing to create time_sleep.slow"),
+        again.contains("Refusing to change time_sleep.slow")
+            && again.contains("oxid state pending reconcile time_sleep.slow"),
         "{again}"
     );
+    let human = [("OXID_AGENT_DETECT", "0")];
+    let reconcile = [
+        "state",
+        "pending",
+        "reconcile",
+        "time_sleep.slow",
+        "-absent",
+    ];
+    let out = ok(oxid_env(dir.path(), &reconcile, &human));
+    assert!(out.contains("Reconciled time_sleep.slow"), "{out}");
+    ok(oxid(dir.path(), &["apply", "--auto-approve"]));
 }
 
 /// P1-5: a create_before_destroy replacement (set or propagated) is shown as Terraform shows

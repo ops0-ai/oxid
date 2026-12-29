@@ -109,6 +109,9 @@ struct Process {
     allow_stale_writers: Vec<(String, Option<String>)>,
     /// What this run let through: (address, writer's run), for a saved plan to carry.
     overridden_writers: Vec<(String, Option<String>)>,
+    /// Updates warned over a writer this clone cannot check: (address, reason), for the run
+    /// row (design 0010, 10.4).
+    warned: Vec<(String, &'static str)>,
 }
 
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
@@ -174,6 +177,43 @@ pub fn set_overridden(overridden: Vec<(String, Option<String>)>) {
         p.overridden = overridden.iter().map(|(a, _)| a.clone()).collect();
         p.overridden_writers = overridden;
     });
+}
+
+/// The warning's describe text, with what a shallow or partial clone's warning adds (design
+/// 0010, 10.4; each line already names the fetch): the strict setting and the 0.12.0 default.
+pub fn warned_text(current: &Current, warned: &[Finding]) -> String {
+    let text = describe(current, warned);
+    match warned
+        .iter()
+        .any(|f| matches!(f.reason, "shallow" | "partial_clone"))
+    {
+        true => format!(
+            "{text}\nSet OXID_STALE_GUARD=strict to refuse such updates now: from oxid 0.12.0 \
+             they are refused by default."
+        ),
+        false => text,
+    }
+}
+
+/// The updates this run warned over a writer it could not check.
+pub fn set_warned(findings: &[Finding]) {
+    with(|p| {
+        p.warned = findings
+            .iter()
+            .map(|f| (f.address.clone(), f.reason))
+            .collect()
+    });
+}
+
+/// `provenance.details.stale_guard_warning` (design 0010, 10.4): the warned updates, `None`
+/// when there were none.
+pub fn stale_guard_warning() -> Option<serde_json::Value> {
+    with(|p| {
+        let warned: Vec<serde_json::Value> = (p.warned.iter())
+            .map(|(a, r)| serde_json::json!({"address": a, "reason": r}))
+            .collect();
+        (!warned.is_empty()).then(|| serde_json::json!(warned))
+    })
 }
 
 pub fn overridden() -> Vec<String> {

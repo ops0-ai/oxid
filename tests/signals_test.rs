@@ -404,8 +404,8 @@ async fn a_dropped_yaml_terraform_run_takes_its_process_group() {
 /// process may be asleep, with the provider call in flight) blocks any change at that address,
 /// in apply and destroy, with `pending_operations` naming the run, also after an unrelated
 /// command took locks (which marks that run crashed with `lease_expired`). A plan reports it.
-/// `oxid state unlock --run` (its process is gone) resolves it: an update is then reported,
-/// not refused. Before, only creates were refused, and (with the lease-expiry marking) not
+/// `oxid state unlock --run` (its process is gone) ends it: an update is then quarantined
+/// (0.11.4), no longer refused as in flight, until `oxid state pending reconcile`. Before, only creates were refused, and (with the lease-expiry marking) not
 /// even those once any other command had taken a lock.
 #[tokio::test]
 async fn unfinished_operations_of_an_expired_run_block_changes() {
@@ -463,7 +463,7 @@ async fn unfinished_operations_of_an_expired_run_block_changes() {
             assert!(out.contains("Refusing to change terraform_data.a"), "{out}");
             assert!(out.contains("oxid state unlock --run r-asleep"), "{out}");
             assert!(
-                out.contains("oxid state pending clear terraform_data.a"),
+                out.contains("oxid state pending reconcile terraform_data.a"),
                 "{out}"
             );
         }
@@ -479,10 +479,10 @@ async fn unfinished_operations_of_an_expired_run_block_changes() {
             "{refused:?}"
         );
         if action == "update" {
-            // Its process is gone: unlocked, then resolved as any crashed run's (reported).
+            // Its process is gone: unlocked, then quarantined as any crashed run's, and
+            // reconciled.
             ok(oxid(dir.path(), &["state", "unlock", "--run", "r-asleep"]));
-            let out = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
-            assert!(out.contains("update, run r-asleep"), "{out}");
+            assert_quarantined_then_reconciled(dir.path(), "r-asleep");
         }
     }
 }
@@ -828,6 +828,30 @@ async fn pg_frozen_database_stops_fast() {
 }
 
 /// Insert an unfinished `update` of run `run` at `terraform_data.a` (SQLite project `dir`).
+/// The next apply refuses `terraform_data.a`'s unfinished update of `run` as quarantined (not
+/// as in flight, naming `oxid state unlock --run`); reconcile reads it back and the apply goes.
+fn assert_quarantined_then_reconciled(dir: &Path, run: &str) {
+    let o = oxid(dir, &["apply", "-auto-approve"]);
+    let out = text(&o);
+    assert!(
+        !o.status.success()
+            && out.contains("never saved its outcome")
+            && out.contains(&format!("update, run {run}"))
+            && !out.contains("oxid state unlock --run"),
+        "{out}"
+    );
+    let human = [("OXID_AGENT_DETECT", "0")];
+    let reconcile = [
+        "state",
+        "pending",
+        "reconcile",
+        "terraform_data.a",
+        "-accept-read",
+    ];
+    ok(oxid_cmd(dir, &reconcile, &human).output().unwrap());
+    ok(oxid(dir, &["apply", "-auto-approve"]));
+}
+
 fn pending_update_of(dir: &Path, run: &str) {
     let db = rusqlite::Connection::open(dir.join(".oxid/oxid.db")).unwrap();
     db.execute(
@@ -877,11 +901,10 @@ fn a_second_interrupt_still_finishes_the_run() {
     assert_eq!(runs[0]["status"], "failed", "{runs:?}");
     assert_eq!(runs[0]["error_code"], "interrupted", "{runs:?}");
     assert_eq!(lock_count(dir.path()), 0);
-    // Its leftover operation is reported to the next apply, not refused.
+    // Its leftover operation is quarantined (0.11.4), not refused as in flight.
     pending_update_of(dir.path(), runs[0]["id"].as_str().unwrap());
     std::fs::write(dir.path().join("main.tf"), config.replace("\"1\"", "\"2\"")).unwrap();
-    let out = ok(oxid(dir.path(), &["apply", "-auto-approve"]));
-    assert!(out.contains("update, run"), "{out}");
+    assert_quarantined_then_reconciled(dir.path(), runs[0]["id"].as_str().unwrap());
 }
 
 /// This machine slept past its lease: another command marked its run crashed (`lease_expired`)
@@ -1038,7 +1061,7 @@ fn slept_run(pg: Option<(&str, &str)>) {
             "SELECT error_code FROM runs WHERE operation = 'apply'",
         );
         assert_ne!(now[0][0].as_deref(), Some("lease_expired"), "{end}: {err}");
-        // Its leftover operation is reported, not refused.
+        // Its leftover operation is quarantined, not refused as in flight.
         let ws = rows_of(dir.path(), pg, "SELECT id FROM workspaces")[0][0]
             .clone()
             .unwrap();
@@ -1070,7 +1093,29 @@ fn slept_run(pg: Option<(&str, &str)>) {
             .output()
             .unwrap();
         let out = text(&o);
-        assert!(!out.contains("Refusing to change"), "{end}: {out}");
+        // Quarantined (0.11.4), not refused as in flight naming `oxid state unlock --run`.
+        assert!(
+            !o.status.success()
+                && out.contains("never saved its outcome")
+                && !out.contains("oxid state unlock --run"),
+            "{end}: {out}"
+        );
+        let human: Vec<(&str, &str)> = env
+            .iter()
+            .copied()
+            .chain([("OXID_AGENT_DETECT", "0")])
+            .collect();
+        let reconcile = [
+            "state",
+            "pending",
+            "reconcile",
+            "terraform_data.a",
+            "-accept-read",
+        ];
+        ok(oxid_cmd(dir.path(), &reconcile, &human).output().unwrap());
+        ok(oxid_cmd(dir.path(), &["apply", "-auto-approve"], &env)
+            .output()
+            .unwrap());
         assert!(
             eventually(10, || !alive(&m)),
             "{end}: local-exec left running"
