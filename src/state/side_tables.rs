@@ -20,7 +20,7 @@ pub const SIDE_TABLES: &[&str] = &["migration_records", "plan_keys", "client_sig
 
 /// Create the side tables SQLite lacks, in the migration transaction after the numbered
 /// migrations (design 0010, 5.1).
-pub fn create_sqlite(_tx: &Connection) -> Result<()> {
+pub(super) fn create_sqlite(_tx: &Connection) -> Result<()> {
     Ok(())
 }
 
@@ -34,7 +34,7 @@ pub(super) async fn create_postgres(_tx: &mut sqlx::PgConnection, _schema: &str)
 /// SQLite's commit guard (design 0010, 5.3), called inside each state write's transaction next
 /// to its fence: refuses a write while the workspace's record is `hand_back_pending` or
 /// `source_written` and `holder`'s locks were taken after it moved there.
-pub fn sqlite_guard(
+pub(super) fn sqlite_guard(
     _tx: &Connection,
     _workspace_id: &str,
     _run_id: Option<&str>,

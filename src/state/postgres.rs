@@ -904,7 +904,7 @@ impl PostgresBackend {
 
     /// `<schema>.<name>`: oxid's functions are called qualified, so no other schema on the
     /// search path can offer one of the same name.
-    fn function(&self, name: &str) -> String {
+    pub(super) fn function(&self, name: &str) -> String {
         format!("{}.{name}", self.schema)
     }
 
@@ -1008,7 +1008,7 @@ impl PostgresBackend {
         outputs
     }
 
-    fn now() -> String {
+    pub(super) fn now() -> String {
         Utc::now().to_rfc3339()
     }
 
