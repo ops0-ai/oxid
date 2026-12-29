@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 
-use super::{Read, Settings};
+use super::{Probe, Read, Settings};
 
 /// OpenTofu's default `schema_name`.
 pub const DEFAULT_SCHEMA: &str = "terraform_remote_state";
@@ -41,12 +41,51 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
         }
     };
     let _ = conn.close().await;
+    let state = data.filter(|d| !d.trim().is_empty());
     Ok(Read {
-        state: data.filter(|d| !d.trim().is_empty()),
+        version: super::version_of(state.as_deref(), Default::default()),
+        state,
         source: format!("pg {source} {schema}.states name={workspace}"),
         notes: Vec::new(),
-        version: None,
     })
+}
+
+/// `SELECT 1` on the configured connection (design 0010, 6.1): a refused login is denied.
+#[cfg(feature = "postgres")]
+pub(super) async fn probe(settings: &Settings) -> Result<Probe> {
+    use sqlx::{ConnectOptions, Connection};
+    let (options, source) = connect_options(settings)?;
+    let denied = |e: &sqlx::Error| match failure(e).as_str() {
+        "authentication failed" => Some(Probe::Denied(format!(
+            "backend \"pg\": {source} refused the login (authentication failed)"
+        ))),
+        _ => None,
+    };
+    let mut conn = match options.clone().disable_statement_logging().connect().await {
+        Ok(c) => c,
+        Err(e) => {
+            return match denied(&e) {
+                Some(p) => Ok(p),
+                None => Err(cannot_connect(&e, &source, &options)),
+            }
+        }
+    };
+    let one = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&mut conn)
+        .await;
+    let _ = conn.close().await;
+    match one {
+        Ok(_) => Ok(Probe::Ready),
+        Err(e) => anyhow::bail!(
+            "backend \"pg\": SELECT 1 on {source} failed ({})",
+            failure(&e)
+        ),
+    }
+}
+
+#[cfg(not(feature = "postgres"))]
+pub(super) async fn probe(settings: &Settings) -> Result<Probe> {
+    read(settings, "default").await.map(|_| Probe::Ready)
 }
 
 /// The Terraform workspaces other than `default` with state: the other `name`s.
