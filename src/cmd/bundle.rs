@@ -5,52 +5,91 @@
 //! files and of GCP credentials files, and any `Authorization` header or bearer token. The
 //! environment itself is never written.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::migration::report::Report;
 use crate::Cli;
 
-/// Write the bundle of `report` to `path`, owner-only; refuses a file that exists. `secrets`:
-/// more values to mask (the backend settings' credentials).
-pub async fn write(cli: &Cli, path: &Path, report: &Report, secrets: &[String]) -> Result<()> {
-    let report_json = serde_json::to_string_pretty(&crate::cli_json::Document::new(report))?;
-    let mut providers = std::collections::BTreeMap::new();
-    for p in report.workspaces.iter().flat_map(|w| &w.providers) {
-        providers.insert(p.source.clone(), p.locked.clone());
+/// A bundle file made owner-only before the assessment runs (so a file that exists fails
+/// first, exit 1, never after a report); removed again unless [`Bundle::write`] finished.
+pub struct Bundle {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl Bundle {
+    /// Create `path`, owner-only; refuses a file that exists.
+    pub fn create(path: &Path) -> Result<Bundle> {
+        let file = crate::private_fs::create_new(path)
+            .with_context(|| format!("Cannot create the bundle {}", path.display()))?;
+        Ok(Bundle {
+            path: path.to_path_buf(),
+            file: Some(file),
+        })
     }
-    let versions = serde_json::json!({
-        "oxid": env!("CARGO_PKG_VERSION"),
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "providers": providers,
-        "opentofu": opentofu_version().await,
-    });
-    let log = mask(
-        cli,
-        &crate::telemetry::captured_log().unwrap_or_default(),
-        secrets,
-    );
-    let files = [
-        ("report.json", report_json),
-        ("versions.json", serde_json::to_string_pretty(&versions)?),
-        ("log.txt", log),
-    ];
-    let file = crate::private_fs::create_new(path)
-        .with_context(|| format!("Cannot create the bundle {}", path.display()))?;
-    let mut tar = tar::Builder::new(file);
-    for (name, text) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(text.len() as u64);
-        header.set_mode(0o600);
-        header.set_mtime(chrono::Utc::now().timestamp().max(0) as u64);
-        header.set_cksum();
-        tar.append_data(&mut header, name, text.as_bytes())?;
+
+    /// Write the bundle of `report`. `secrets`: more values to mask (the backend settings'
+    /// credentials).
+    pub async fn write(mut self, cli: &Cli, report: &Report, secrets: &[String]) -> Result<()> {
+        let report_json = serde_json::to_string_pretty(&crate::cli_json::Document::new(report))?;
+        let mut providers = std::collections::BTreeMap::new();
+        for p in report.workspaces.iter().flat_map(|w| &w.providers) {
+            providers.insert(p.source.clone(), p.locked.clone());
+        }
+        let versions = serde_json::json!({
+            "oxid": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "providers": providers,
+            "opentofu": opentofu_version().await,
+        });
+        let log = crate::telemetry::captured_log().unwrap_or_default();
+        let files = [
+            ("report.json", report_json),
+            ("versions.json", serde_json::to_string_pretty(&versions)?),
+            ("log.txt", log),
+        ];
+        let file = self.file.take().context("the bundle was written already")?;
+        let mut tar = tar::Builder::new(file);
+        for (name, text) in files {
+            let text = mask(cli, &text, secrets);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(text.len() as u64);
+            header.set_mode(0o600);
+            header.set_mtime(chrono::Utc::now().timestamp().max(0) as u64);
+            header.set_cksum();
+            if let Err(e) = tar.append_data(&mut header, name, text.as_bytes()) {
+                return Err(self.failed(e.into()));
+            }
+        }
+        match tar.into_inner().and_then(|f| f.sync_all()) {
+            Ok(()) => {
+                eprintln!("Bundle written to {}", self.path.display());
+                self.path = PathBuf::new();
+                Ok(())
+            }
+            Err(e) => Err(self.failed(e.into())),
+        }
     }
-    tar.into_inner()?.sync_all()?;
-    eprintln!("Bundle written to {}", path.display());
-    Ok(())
+
+    /// `e`, the partial bundle removed.
+    fn failed(&mut self, e: anyhow::Error) -> anyhow::Error {
+        let _ = std::fs::remove_file(&self.path);
+        self.path = PathBuf::new();
+        e.context("The bundle could not be written; nothing was kept")
+    }
+}
+
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        // Not written (the assessment failed): no empty bundle is left behind.
+        if !self.path.as_os_str().is_empty() {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// `tofu version` of the OpenTofu on `PATH` (its first line), if any; within 10 s, outside the
@@ -82,7 +121,6 @@ pub(super) fn credential_name(name: &str) -> bool {
             "PASSW",
             "PASSPHRASE",
             "CREDENTIAL",
-            "KEY",
             "AUTH",
             "SESSION",
             "CONN_STR",
@@ -91,21 +129,26 @@ pub(super) fn credential_name(name: &str) -> bool {
         ]
         .iter()
         .any(|p| n.contains(p))
+        // `access_key`, `AWS_SECRET_ACCESS_KEY`, `ARM_CLIENT_KEY`; not s3's `key` (a path).
+        || n.ends_with("_KEY")
 }
 
 /// `text` with every secret of this run (see the module's comment) replaced.
-fn mask(cli: &Cli, text: &str, more: &[String]) -> String {
+pub(super) fn mask(cli: &Cli, text: &str, more: &[String]) -> String {
     let mut secrets = crate::executor::eval::run_secrets();
     secrets.extend_from_slice(more);
+    // Variables' values (TF_VAR_*, -var) only from 8 characters: any value may be one, and
+    // shorter ones (`true`, a region) would mask what the log is for.
+    let variable = |name: &str| name.to_ascii_uppercase().starts_with("TF_VAR_");
     secrets.extend(
         std::env::vars()
-            .filter(|(k, _)| credential_name(k))
+            .filter(|(k, v)| credential_name(k) && (!variable(k) || v.len() >= 8))
             .map(|(_, v)| v),
     );
     secrets.extend(
-        cli.var
-            .iter()
-            .filter_map(|v| Some(v.split_once('=')?.1.to_string())),
+        (cli.var.iter())
+            .filter_map(|v| Some(v.split_once('=')?.1.to_string()))
+            .filter(|v| v.len() >= 8),
     );
     let mut files = crate::svchost::cli_config_files();
     files.extend(std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").map(Into::into));

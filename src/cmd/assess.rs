@@ -96,11 +96,9 @@ async fn resolve_with(
         [] => vec![crate::selected_workspace_name(cli)?],
         names => names.to_vec(),
     };
-    // TF_WORKSPACE names the Terraform workspace of one oxid workspace, as for `init`.
-    let tf_env = (names.len() == 1)
-        .then(|| std::env::var("TF_WORKSPACE").ok())
-        .flatten()
-        .filter(|v| !v.is_empty());
+    // TF_WORKSPACE names the Terraform workspace of one oxid workspace (as `init`, `sync` and
+    // the source check read it), not of each of several.
+    let one = names.len() == 1;
     let dir = crate::config_dir(Path::new(&cli.config));
     let mut out = Vec::new();
     for name in names {
@@ -113,9 +111,11 @@ async fn resolve_with(
             (Some(db), Some(ws)) => crate::stored_source(db, ws).await?.1,
             _ => None,
         };
-        let terraform_workspace = (tf_env.clone())
-            .or_else(|| stored.and_then(|s| s.workspace))
-            .unwrap_or_else(|| name.clone());
+        let terraform_workspace = match &ws {
+            Some(ws) if one => crate::guard_tf_workspace(ws, stored.as_ref()),
+            None if one => crate::tf_workspace(&name),
+            _ => (stored.and_then(|s| s.workspace)).unwrap_or_else(|| name.clone()),
+        };
         let source = configured.map(|c| Source {
             label: label(c, &terraform_workspace, dir),
             hash: c.hash(&terraform_workspace),
@@ -201,6 +201,12 @@ fn label(c: &Configured, tf_ws: &str, dir: &Path) -> String {
 }
 
 pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
+    // Made first: a bundle file that exists fails before any check (exit 1, not after a report).
+    let bundle = args
+        .bundle
+        .as_deref()
+        .map(bundle::Bundle::create)
+        .transpose()?;
     let config_path = Path::new(&cli.config);
     let dir = crate::config_dir(config_path);
     let db = open_existing(cli).await?;
@@ -229,6 +235,9 @@ pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
         false => args.workspaces.clone(),
         true => all_workspaces(&configured, dir, db, dynamic).await?,
     };
+    // A name oxid cannot hold (a backend's listing may have one) is a finding, not a failure.
+    let (names, odd): (Vec<String>, Vec<String>) =
+        (names.into_iter()).partition(|n| crate::check_workspace_name(n).is_ok());
     let resolved = resolve_with(cli, &names, &args.backend_config, Some(&configured), db).await?;
 
     let config = Config::read(cli, dir);
@@ -285,14 +294,43 @@ pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
             .settle(),
         );
     }
+    for name in odd {
+        let message = "oxid cannot hold a workspace of this name (letters, digits and \
+                       -_.~$&+:=@ only)";
+        workspaces.push(
+            report::Workspace {
+                name: name.clone(),
+                terraform_workspace: name,
+                status: Status::Blocked,
+                findings: vec![Finding::new(
+                    "backend",
+                    Status::Blocked,
+                    "workspace_name",
+                    message,
+                )],
+                backend: report::Backend {
+                    kind: String::new(),
+                    label: String::new(),
+                    partial: !args.backend_config.is_empty(),
+                    credentials: None,
+                },
+                providers: Vec::new(),
+                modules: Vec::new(),
+                encryption: config.encryption.clone(),
+                hcp: None,
+                record: None,
+            }
+            .settle(),
+        );
+    }
     let report = report::Report::new(cli.config.clone(), dynamic, workspaces);
     print!("{}", report.text());
     crate::cli_json::emit(&report);
-    if let Some(path) = &args.bundle {
+    if let Some(bundle) = bundle {
         let (Configured::Backend(_, s) | Configured::Local(s)) = &configured;
         let mut secrets = Vec::new();
         credentials_in(s, &mut secrets);
-        bundle::write(cli, path, &report, &secrets).await?;
+        bundle.write(cli, &report, &secrets).await?;
     }
     match report.ready() {
         true => Ok(()),
@@ -300,11 +338,24 @@ pub async fn run(cli: &Cli, args: &AssessArgs) -> Result<()> {
     }
 }
 
-/// The string values of `settings` (nested blocks too) whose key names a credential.
+/// The string values of `settings` (nested blocks too) whose key names a credential, and the
+/// user name, password and query of each URL-valued one (an http `address` can hold them).
 fn credentials_in(settings: &Settings, out: &mut Vec<String>) {
     for (k, v) in settings {
         match v {
             serde_json::Value::String(s) if bundle::credential_name(k) => out.push(s.clone()),
+            serde_json::Value::String(s) => {
+                let Ok(url) = reqwest::Url::parse(s) else {
+                    continue;
+                };
+                out.extend(
+                    [url.username(), url.password().unwrap_or_default()].map(str::to_string),
+                );
+                if let Some(q) = url.query() {
+                    out.push(q.to_string());
+                    out.extend(url.query_pairs().map(|(_, v)| v.into_owned()));
+                }
+            }
             serde_json::Value::Object(o) => credentials_in(o, out),
             _ => {}
         }
@@ -659,7 +710,10 @@ fn providers(
             LockFile::default()
         }
     };
-    let (installation, _) = crate::provider::install::Installation::load(&[]);
+    let (installation, problems) = crate::provider::install::Installation::load(&[]);
+    for p in problems {
+        findings.push(found(Status::Degraded, "cli_config", p));
+    }
     for m in installation.methods() {
         if let crate::provider::install::Location::Unsupported(what) = m.location {
             findings.push(found(

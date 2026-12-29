@@ -323,13 +323,80 @@ fn s3_static_makes_no_request_and_check_credentials_only_head() {
     assert!(versions.get("opentofu").is_some());
     // The log is this run's, at debug level.
     assert!(files[2].2.contains("DEBUG"), "{}", files[2].2);
-    // An existing bundle is never overwritten.
+    // An existing bundle is never overwritten, and is refused before any check: no report.
     let again = oxid(
         &dir,
         &["migration", "assess", "-bundle", path.to_str().unwrap()],
         &AWS,
     );
     assert_eq!(again.status.code(), Some(1), "{}", text(&again));
+    assert!(!text(&again).contains("default  "), "{}", text(&again));
+    assert_eq!(bundle(&path).len(), 3);
+}
+
+/// An assessment that fails (exit 1) leaves no bundle behind.
+#[test]
+fn a_failed_assessment_leaves_no_bundle() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = fixture("ready", root.path());
+    let path = root.path().join("b.tar");
+    let out = oxid(
+        &dir,
+        &["migration", "assess", "-bundle", path.to_str().unwrap()],
+        &[("OXID_DATABASE_URL", "postgres://u:p@127.0.0.1:1/db")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!path.exists());
+}
+
+/// A workspace name oxid cannot hold is a blocked finding, not a failure.
+#[test]
+fn an_odd_workspace_name_is_a_finding() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = fixture("ready", root.path());
+    let (code, doc, _) = report(&dir, &["-workspace", "a/b", "-workspace", "default"], &[]);
+    assert_eq!(code, 2, "{doc}");
+    let names: Vec<&str> = (doc["workspaces"].as_array().unwrap().iter())
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default", "a/b"]);
+    assert_eq!(
+        doc["workspaces"][1]["findings"][0]["code"],
+        "workspace_name"
+    );
+    assert_eq!(doc["summary"]["blocked"], 1);
+}
+
+/// The http address's password and query values are masked in the bundle.
+#[test]
+fn url_credentials_are_masked_in_the_bundle() {
+    let stub = Stub::start(|_| (200, "application/json", String::new()));
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("h");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.tf"),
+        format!(
+            "terraform {{\n  backend \"http\" {{\n    address = \"http://u:PASSWORD-0XID-47@127.0.0.1:{}/state?token=QTOKEN-0XID-48\"\n  }}\n}}\n",
+            stub.port
+        ),
+    )
+    .unwrap();
+    let path = root.path().join("h.tar");
+    let (code, doc, _) = report(
+        &dir,
+        &["-check-credentials", "-bundle", path.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(code, 0, "{doc}");
+    assert!(
+        !doc.to_string().contains("PASSWORD-0XID-47")
+            && !doc.to_string().contains("QTOKEN-0XID-48")
+    );
+    for (name, _, body) in bundle(&path) {
+        assert!(!body.contains("PASSWORD-0XID-47"), "{name}: {body}");
+        assert!(!body.contains("QTOKEN-0XID-48"), "{name}: {body}");
+    }
 }
 
 #[test]
