@@ -561,6 +561,8 @@ fn test_refresh_off_reads_data_sources_as_tofu() {
     };
     let dir = tempfile::tempdir().unwrap();
     let ours = refresh_off_reads_data(dir.path(), &|args| output(oxid(dir.path(), args)));
+    // What `tofu plan -refresh=false -detailed-exitcode` 1.11.5 exits with on these steps (the
+    // run below, recorded on darwin_arm64): 0 while the remote output is unchanged, 2 after.
     assert_eq!(ours, [0, 2]);
     let Some(tofu) = common::require("tofu", "compares #199 with `tofu plan`") else {
         return;

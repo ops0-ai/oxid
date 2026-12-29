@@ -385,8 +385,8 @@ fn no_sensitive_remote_output_or_no_remote_state_is_not_refused() {
     }
 }
 
-/// A plan made with `-refresh=false` (which reads the `terraform_remote_state`, #199), and its
-/// apply from the plan file kept what the plan recorded. Before, the apply rebuilt the plan's
+/// A plan made with `-refresh=false` reads the `terraform_remote_state` (#199), and the apply
+/// of its plan file keeps what the plan recorded. Before, the apply rebuilt the plan's
 /// options with refresh on, recorded that nothing sensitive was read, and an imported copy of
 /// a secret was printed to the agent.
 #[test]
@@ -407,8 +407,7 @@ fn a_refresh_off_plan_file_does_not_record_false() {
     r.ok(&["init", "-backend=false"]);
     r.ok(&["import", "tfstate", "src.tfstate"]);
     r.ok(&["plan", "-refresh=false", "-out=p.tfplan"]);
-    // The apply may fail on the skipped read; what it recorded is what matters.
-    let _ = r.run(&["apply", "p.tfplan"], &[]);
+    r.ok(&["apply", "p.tfplan"]);
     refused_by_rule(&r, &["output", "-raw", "leak"]);
     refused_by_rule(&r, &["show", "-json"]);
 }
