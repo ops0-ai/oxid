@@ -328,6 +328,8 @@ pub struct ImportTfstate {
     pub imported: usize,
     pub skipped: usize,
     pub warnings: Vec<String>,
+    /// What the import kept of the state it read (design 0010, 7).
+    pub fidelity: crate::migration::fidelity::FidelityReport,
 }
 
 /// `import resource ADDRESS ID`.
@@ -362,6 +364,8 @@ pub struct InitImport {
     pub source: String,
     pub imported: usize,
     pub skipped: usize,
+    /// What the import kept of the state it read (design 0010, 7).
+    pub fidelity: crate::migration::fidelity::FidelityReport,
 }
 
 /// `refresh`: the instances the refresh read again and kept, and those the providers reported
