@@ -2180,7 +2180,11 @@ async fn check_query_schema(b: &dyn StateBackend) {
     let schema = b.query_schema().await.unwrap();
     let columns = |t: &str| &schema.iter().find(|(n, _)| n == t).unwrap().1;
     // The same tables on SQLite and PostgreSQL.
-    let tables: Vec<&str> = schema.iter().map(|(t, _)| t.as_str()).collect();
+    // Side tables (design 0010, 5.1) are there once a 0.11.4 writer made them.
+    let tables: Vec<&str> = (schema.iter())
+        .map(|(t, _)| t.as_str())
+        .filter(|t| !oxid::state::side_tables::SIDE_TABLES.contains(t))
+        .collect();
     assert_eq!(
         tables,
         [
@@ -3524,6 +3528,8 @@ fn sqlite_columns(conn: &rusqlite::Connection) -> std::collections::BTreeMap<Str
         .unwrap();
     tables
         .into_iter()
+        // Side tables (design 0010, 5.1): every 0.11.4 writer's open makes them, no migration.
+        .filter(|t: &String| !oxid::state::side_tables::SIDE_TABLES.contains(&t.as_str()))
         .map(|t| {
             let cols = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{t}')"))

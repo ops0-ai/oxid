@@ -1326,7 +1326,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
-            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
+            // No migration guard: journal clears are exempt (design 0010, 5.3).
             let n = tx.execute(
                 "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2
                    AND (?3 OR action NOT IN ('deposed', 'replace-destroy'))",
@@ -1353,7 +1353,7 @@ impl StateBackend for SqliteBackend {
             // Gone: nothing to remove.
             if let Some((ws, address)) = target {
                 check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
-                side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
+                // No migration guard: journal clears are exempt (design 0010, 5.3).
                 tx.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
             }
             tx.commit()?;
@@ -2788,7 +2788,8 @@ impl StateBackend for SqliteBackend {
                             // `oxid_reseal`: a lease lost between batches writes nothing more.
                             let holder = super::lock::process_holder();
                             check_fence(&tx, holder, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
-                            side_tables::sqlite_guard(&tx, ws.as_str(), None, holder)?;
+                            // No migration guard, as `oxid_reseal` has none (design 0010,
+                            // 4.5): a reseal changes how values are sealed, not the values.
                             tx.commit()?;
                         }
                         Ok((last, done))
