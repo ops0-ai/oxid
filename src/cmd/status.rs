@@ -67,7 +67,10 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     if let Some(r) = &rec {
         if let Some(id) = &r.row.last_event_run_id {
             if !events.iter().any(|(run, _)| &run.id == id)
-                && backend.get_runs(&ws.id, &[id.clone()]).await?.is_empty()
+                && backend
+                    .get_runs(&ws.id, std::slice::from_ref(id))
+                    .await?
+                    .is_empty()
             {
                 notes.push(format!(
                     "the record's last event names run {id}, which was not recorded"

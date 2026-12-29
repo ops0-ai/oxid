@@ -339,20 +339,21 @@ async fn record_verify(
     report: &VerifyReport,
     backend_config: &[String],
 ) -> Result<()> {
+    // Shadow mode needs no record, and a verify without one changes nothing in oxid's database.
+    let Some(rec) = before else {
+        return Ok(());
+    };
     let backend = crate::open_backend_as(&cli.working_dir, false, false).await?;
     backend.initialize().await?;
     let passed = report.exit_code() == 0;
     let entry = json!({
-        "migration": before.as_ref().map(|r| r.row.id.clone()),
+        "migration": rec.row.id,
         "result": report.result,
         "serial": report.serial,
         "report_sha256": report_sha256(report),
         "summary": report.summary,
     });
     let run = verify_run(&*backend, ws, entry).await?;
-    let Some(rec) = before else {
-        return Ok(());
-    };
     let rec = with_verify(rec, report, Some(run));
     let from = rec.state;
     let moved = match (from, passed) {

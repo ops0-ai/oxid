@@ -123,23 +123,28 @@ pub async fn run(_cli: &Cli, command: &BulkCommands) -> Result<()> {
     } else {
         let mut tasks = tokio::task::JoinSet::new();
         for (i, e) in rest.iter().enumerate() {
-            let (gate, stop, exe, e) = (gate.clone(), stop.clone(), exe.clone(), e.clone());
+            // Started in the inventory's order: the permit is taken here, not in the task.
+            let permit = gate
+                .clone()
+                .acquire_owned()
+                .await
+                .context("bulk gate closed")?;
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let (stop, exe, e) = (stop.clone(), exe.clone(), e.clone());
             tasks.spawn(async move {
-                let _permit = gate.acquire_owned().await.ok()?;
-                if stop.load(Ordering::SeqCst) {
-                    return None;
-                }
+                let _permit = permit;
                 let r = child(&exe, step, &e).await;
                 if failed(r["exit"].as_i64().map(|c| c as i32)) {
                     stop.store(true, Ordering::SeqCst);
                 }
-                Some((i + 1, r))
+                (i + 1, r)
             });
         }
         while let Some(done) = tasks.join_next().await {
-            if let Some((i, r)) = done.context("a bulk child task panicked")? {
-                results[i] = Some(r);
-            }
+            let (i, r) = done.context("a bulk child task panicked")?;
+            results[i] = Some(r);
         }
         // The first to fail, by finishing time.
         (results.iter().flatten())
