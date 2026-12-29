@@ -233,7 +233,7 @@ pub(crate) fn merge(
                     *old.expect("found above") = attr;
                 }
             }
-            ("terraform", []) => merge_terraform(files, path, o, &at)?,
+            ("terraform", []) => merge_terraform(files, path, o),
             ("moved", _) => bail!(
                 "{at}: Cannot override 'moved' blocks: Records of moved objects can appear only \
                  in normal files, not in override files."
@@ -567,9 +567,10 @@ fn refuse_conditions(body: &Body, output: bool, at: &str) -> Result<()> {
 
 /// The `terraform` settings of an override: `required_version` (the module's were removed by
 /// [`merge`]: each of the file's is added) and the backend (`backend` or `cloud`, either replacing
-/// both) replace the base's; each `required_providers` entry replaces the entry of that name.
-/// OpenTofu takes nothing else from an override file's `terraform` block.
-fn merge_terraform(files: &mut Vec<File>, path: &Path, o: Block, at: &str) -> Result<()> {
+/// both) replace the base's; each `required_providers` entry replaces the entry of that name;
+/// an `encryption` block merges into the module's ([`merge_encryption`], #37). OpenTofu takes
+/// nothing else from an override file's `terraform` block.
+fn merge_terraform(files: &mut Vec<File>, path: &Path, o: Block) {
     let is = |id: &'static str| move |b: &Block| b.identifier() == id;
     // The first `terraform` block, added when the module has none.
     let target = |files: &mut Vec<File>| match find(files, is("terraform")) {
@@ -618,14 +619,86 @@ fn merge_terraform(files: &mut Vec<File>, path: &Path, o: Block, at: &str) -> Re
                     rp.expect("found or added above").body.0.push(entry);
                 }
             }
-            Structure::Block(b) if b.identifier() == "encryption" => bail!(
-                "{at}: an `encryption` block in an override file is not supported yet: move it \
-                 into the module's primary files."
-            ),
+            Structure::Block(b) if b.identifier() == "encryption" => {
+                let base = terraform_blocks(files)
+                    .flat_map(|t| t.body.blocks_mut())
+                    .find(|e| e.identifier() == "encryption");
+                match base {
+                    Some(e) => merge_encryption(e, b),
+                    None => {
+                        let t = target(files);
+                        block_mut(files, t).body.0.push(b.into());
+                    }
+                }
+            }
             _ => {}
         }
     }
-    Ok(())
+}
+
+/// An override's `encryption` block merged into the module's, as OpenTofu's `MergeConfigs`
+/// (the rules [`crate::state::tofu_encryption::merge`] applies to `TF_ENCRYPTION`): a
+/// `key_provider` or `method` of the same type and name takes the override's arguments (but
+/// `encrypted_metadata_alias`), others are added; `state`, `plan` and the remote state data
+/// sources' targets merge by [`merge_target`]. Anything else is added for the parser to refuse.
+fn merge_encryption(base: &mut Block, o: Block) {
+    let same = |a: &Block, b: &Block| {
+        a.identifier() == b.identifier()
+            && a.labels
+                .iter()
+                .map(|l| l.as_str())
+                .eq(b.labels.iter().map(|l| l.as_str()))
+    };
+    for s in o.body.into_inner() {
+        let Structure::Block(o) = s else {
+            base.body.0.push(s);
+            continue;
+        };
+        let found = base.body.blocks_mut().find(|b| same(b, &o));
+        match (o.identifier(), found) {
+            ("key_provider" | "method", Some(b)) => {
+                let items = (o.body.into_inner().into_iter())
+                    .filter(|s| name(s) != "encrypted_metadata_alias")
+                    .collect();
+                replace(&mut b.body, items);
+            }
+            ("state" | "plan", Some(b)) => merge_target(b, o),
+            ("remote_state_data_sources", Some(b)) => {
+                for inner in o.body.into_inner() {
+                    let found = match &inner {
+                        Structure::Block(i) => b.body.blocks_mut().find(|b| same(b, i)),
+                        Structure::Attribute(_) => None,
+                    };
+                    match (found, inner) {
+                        (Some(b), Structure::Block(i)) => merge_target(b, i),
+                        (_, inner) => b.body.0.push(inner),
+                    }
+                }
+            }
+            _ => base.body.0.push(o.into()),
+        }
+    }
+}
+
+/// A target in both: the override's `method` (none when it sets none, which the parser then
+/// refuses as OpenTofu does), `enforced` when either is, and the override's `fallback`, else
+/// the base's.
+fn merge_target(base: &mut Block, o: Block) {
+    let is_true = |b: &Block| {
+        b.body
+            .attributes()
+            .any(|a| a.key.as_str() == "enforced" && matches!(a.expr, Expression::Bool(true)))
+    };
+    let keep_enforced = is_true(base);
+    let has_fallback = o.body.blocks().any(|b| b.identifier() == "fallback");
+    base.body.0.retain(|s| match name(s) {
+        "enforced" => keep_enforced,
+        "fallback" => !has_fallback,
+        _ => false,
+    });
+    let items =
+        (o.body.into_inner().into_iter()).filter(|s| !(keep_enforced && name(s) == "enforced"));
+    base.body.0.extend(items);
 }
 
 fn terraform_blocks(files: &mut [File]) -> impl Iterator<Item = &mut Block> {
