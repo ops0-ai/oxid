@@ -486,6 +486,19 @@ fn search_path_starts_with(search_path: &str, schema: &str) -> bool {
 /// The oldest PostgreSQL oxid runs on (`server_version_num`): 13.
 const MIN_SERVER_VERSION: i32 = 130000;
 
+/// Refuses a server older than [`MIN_SERVER_VERSION`] (`server_version_num`).
+fn refuse_old_server(version: i32) -> Result<()> {
+    if version < MIN_SERVER_VERSION {
+        anyhow::bail!(
+            "PostgreSQL {} is too old for this oxid: PostgreSQL 13 or later is required from \
+             oxid 0.11.2 (0.11.1 still runs on 12). Upgrade the server, or keep using \
+             0.11.1 until then. Nothing was changed.",
+            server_version_text(version)
+        );
+    }
+    Ok(())
+}
+
 /// `server_version_num` as people write it (`120022` is 12.22).
 fn server_version_text(num: i32) -> String {
     format!("{}.{}", num / 10000, num % 10000)
@@ -583,14 +596,7 @@ impl PostgresBackend {
         let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
             .fetch_one(&pool)
             .await?;
-        if version < MIN_SERVER_VERSION {
-            anyhow::bail!(
-                "PostgreSQL {} is too old for this oxid: PostgreSQL 13 or later is required from \
-                 oxid 0.11.2 (0.11.1 still runs on 12). Upgrade the server, or keep using \
-                 0.11.1 until then. Nothing was changed.",
-                server_version_text(version)
-            );
-        }
+        refuse_old_server(version)?;
 
         // Tables are named unqualified: on another schema (a pooler that drops the `options`
         // startup parameter) oxid would read and write that one's state.
@@ -5066,5 +5072,23 @@ pub(super) fn run_from_row(row: &sqlx::postgres::PgRow) -> RunRecord {
         holder: row.try_get("holder").unwrap_or_default(),
         agent_id: row.try_get("agent_id").unwrap_or_default(),
         error_code: row.try_get("error_code").unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.11.2: a PostgreSQL 12 server is refused when oxid connects, naming 13 and that nothing
+    /// changed (the check runs before anything is read, created, migrated or installed).
+    #[test]
+    fn postgres_12_is_refused_before_anything_changes() {
+        let e = refuse_old_server(120022).unwrap_err().to_string();
+        assert!(e.contains("PostgreSQL 12.22 is too old"), "{e}");
+        assert!(e.contains("PostgreSQL 13 or later is required"), "{e}");
+        assert!(e.contains("Nothing was changed"), "{e}");
+        assert!(refuse_old_server(129999).is_err());
+        assert!(refuse_old_server(130000).is_ok());
+        assert!(refuse_old_server(160004).is_ok());
     }
 }
