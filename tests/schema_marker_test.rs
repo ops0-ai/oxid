@@ -539,6 +539,33 @@ impl Drop for Login {
     }
 }
 
+/// A read-only login's open reads and says it may not write; oxid's own login may.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn read_only_login_may_not_write() {
+    use oxid::state::postgres::PostgresBackend;
+    let Some(url) = common::pg_url() else { return };
+    let schema = format!("oxid_l_{}", uuid::Uuid::new_v4().simple());
+    let b = PostgresBackend::connect(&url, &schema).await.unwrap();
+    b.initialize().await.unwrap();
+    assert!(b.may_write());
+    let login = {
+        let (url, schema) = (url.clone(), schema.clone());
+        std::thread::spawn(move || Login::read_only(&url, &schema))
+            .join()
+            .unwrap()
+    };
+    let ro = PostgresBackend::connect_with(&login.url, &schema, false)
+        .await
+        .unwrap();
+    ro.initialize_read().await.unwrap();
+    assert!(!ro.may_write());
+    assert_eq!(ro.schema_access(), SchemaAccess::ReadWrite);
+    drop(ro);
+    std::thread::spawn(move || drop(login)).join().unwrap();
+    sql(&url, None, &format!("DROP SCHEMA {schema} CASCADE")).unwrap();
+}
+
 /// Read-only commands of a read-only PostgreSQL login work (design 0010, 4.4); a pending
 /// migration is refused `migration_required` and nothing is migrated; a missing schema is
 /// `not_initialized` and is not made.
@@ -566,12 +593,21 @@ fn read_commands_run_no_ddl() {
     for args in reads {
         project::ok(p.run(args, &[("OXID_DATABASE_URL", login.url.as_str())]));
     }
-    // A pending migration (crafted): refused, naming the command, and not applied.
+    // A pending migration (crafted): refused, naming the command; nothing applied or made.
     p.exec("DELETE FROM schema_migrations WHERE version = 13");
+    let objects = || {
+        p.query(&format!(
+            "SELECT (SELECT count(*) FROM pg_class WHERE relnamespace = '{schema}'::regnamespace) \
+             || ' ' || (SELECT string_agg(p.proname || coalesce(obj_description(p.oid, 'pg_proc'), ''), \
+             ',' ORDER BY p.oid) FROM pg_proc p WHERE pronamespace = '{schema}'::regnamespace)"
+        ))
+    };
+    let before = objects();
     for args in reads {
         let t = project::fails(p.run(args, &[]));
         assert!(t.contains("oxid state migrate"), "{args:?}: {t}");
     }
+    assert_eq!(objects(), before);
     assert_eq!(
         p.query("SELECT count(*) FROM schema_migrations WHERE version = 13"),
         [Some("0".into())]

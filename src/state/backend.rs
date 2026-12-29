@@ -34,7 +34,8 @@ pub trait StateBackend: Send + Sync {
     /// migrators, and return their versions in order (empty when the schema is current).
     /// `dry_run` returns the same versions and only reads (opening the backend may still
     /// create an empty SQLite file or PostgreSQL schema). Refuses a database written by a newer
-    /// oxid (`StateError::SchemaTooNew`).
+    /// oxid (`StateError::SchemaTooNew`) unless its marker rows let this one read it; it then
+    /// applies nothing and [`schema_access`](Self::schema_access) says whether it may write.
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>>;
 
     /// Open for a command that changes no state: never migrates, never makes views or a schema

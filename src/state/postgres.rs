@@ -653,23 +653,28 @@ impl PostgresBackend {
             .refuse_write()
     }
 
-    /// The applied versions and the marker rows (design 0010, 4.1), read in one transaction;
-    /// `access` is then what this oxid may do, remembered with whether this login may write.
+    /// The applied versions and the marker rows (design 0010, 4.1), read in one transaction.
     async fn read_versions(&self) -> Result<(Vec<i64>, BTreeMap<i64, Option<String>>)> {
         let mut tx = self.pool.begin().await?;
         let applied = applied_versions(&mut tx).await?;
         let marks = schema_marks(&mut tx).await?;
+        tx.commit().await?;
+        Ok((applied, marks))
+    }
+
+    /// Remember whether this login may write state: not in a read-only transaction or on a
+    /// standby, and granted the tables (before `setup-roles`) or the write functions (after).
+    async fn note_login(&self) -> Result<()> {
         let writes: bool = sqlx::query_scalar(
             "SELECT current_setting('transaction_read_only') = 'off' AND NOT pg_is_in_recovery()
                AND (COALESCE(has_table_privilege(to_regclass('resources'), 'INSERT'), false)
                  OR COALESCE(has_function_privilege(to_regprocedure($1), 'EXECUTE'), false))",
         )
         .bind(format!("{}.{OXID_COMMIT_SIGNATURE}", self.schema))
-        .fetch_one(&mut *tx)
+        .fetch_one(&self.pool)
         .await?;
-        tx.commit().await?;
         self.login_writes.store(writes, Ordering::Relaxed);
-        Ok((applied, marks))
+        Ok(())
     }
 
     /// Remember what [`migration::ensure_known`] found for `applied`.
@@ -1918,6 +1923,11 @@ fn read_jsonb_as_string(row: &sqlx::postgres::PgRow, col: &str, default: &str) -
 impl StateBackend for PostgresBackend {
     // ─── Initialization ─────────────────────────────────────────────────────
 
+    async fn initialize(&self) -> Result<()> {
+        self.migrate(false).await?;
+        self.note_login().await
+    }
+
     async fn initialize_read(&self) -> Result<()> {
         let not_initialized = || {
             Refused::error(
@@ -1941,6 +1951,7 @@ impl StateBackend for PostgresBackend {
             return Err(not_initialized());
         }
         self.know(&applied, &marks)?;
+        self.note_login().await?;
         if migration::is_newer(&applied) {
             return Ok(());
         }
