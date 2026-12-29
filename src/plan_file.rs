@@ -12,7 +12,11 @@ use crate::{
     revision, shell_word, state, Cli, PlanOrigin,
 };
 
-pub(crate) const PLAN_FILE_FORMAT: &str = "oxid-plan-v1";
+/// v2 (design 0010, 12.4): the configuration and variable digests are keyed commitments
+/// (HMAC-SHA-256 with the workspace's [`CommitKey`](state::commit_key::CommitKey)), so the file
+/// holds no unkeyed hash of a variable's value. 0.11.3 refuses it as an unknown format, and this
+/// oxid refuses a v1 file likewise: plans never crossed versions.
+pub(crate) const PLAN_FILE_FORMAT: &str = "oxid-plan-v2";
 
 /// A plan file: `body` (a [`SavedPlan`] as JSON) kept as the exact bytes `sha256` covers.
 /// Integrity only: anyone who can write the file can also recompute the hash.
@@ -21,6 +25,10 @@ pub(crate) struct PlanFile {
     pub(crate) format: String,
     pub(crate) sha256: String,
     pub(crate) body: String,
+    /// The key row the commitments' key was derived from (none: the workspace's plan key).
+    /// Only selects the key: a changed one fails the commitments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commit_kid: Option<String>,
 }
 
 /// What `oxid apply <file>` checks before applying `plan` (besides each row's version, in
@@ -30,6 +38,8 @@ pub(crate) struct SavedPlan<P> {
     pub(crate) oxid_version: String,
     pub(crate) workspace: String,
     pub(crate) workspace_id: String,
+    /// [`config_digest`] when made; in the file, its commitment ([`commit_config`]).
+    #[serde(rename = "config_commitment")]
     pub(crate) config_sha256: String,
     pub(crate) lock_sha256: Option<String>,
     pub(crate) destroy: bool,
@@ -47,8 +57,8 @@ pub(crate) struct SavedPlan<P> {
     /// without a default must be set again at apply.
     #[serde(default)]
     pub(crate) ephemeral_variables: Vec<String>,
-    /// [`variable_digests`] at plan time, and the `-var`/`-var-file` options (no values): an
-    /// apply without the same values is told which.
+    /// Each variable's commitment ([`commit_variables`]) at plan time, and the `-var`/
+    /// `-var-file` options (no values): an apply without the same values is told which.
     #[serde(default)]
     pub(crate) variables: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -191,6 +201,27 @@ pub(crate) fn variable_digests(
         .collect())
 }
 
+/// The commitment to a configuration digest: keyed, so it says nothing about the inputs to
+/// whoever lacks the key. Over the digest made when the configuration was loaded (an edit
+/// during the plan is not bound to it), not a second read of the files.
+pub(crate) fn commit_config(key: &[u8; 32], digest: &str) -> String {
+    state::commit_key::commit(key, &[digest.as_bytes()])
+}
+
+/// Each root variable's commitment: HMAC-SHA-256 of its name, a zero byte and its cty JSON.
+pub(crate) fn commit_variables(
+    key: &[u8; 32],
+    workspace: &config::types::WorkspaceConfig,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(variable_values(workspace)?
+        .into_iter()
+        .map(|(k, json)| {
+            let tag = state::commit_key::commit(key, &[k.as_bytes(), &[0], json.as_bytes()]);
+            (k, tag)
+        })
+        .collect())
+}
+
 /// The names of the root module's ephemeral variables, sorted.
 pub(crate) fn ephemeral_variables(workspace: &config::types::WorkspaceConfig) -> Vec<String> {
     let mut names: Vec<String> = (workspace.variables.iter())
@@ -281,6 +312,15 @@ pub(crate) fn read_plan_bytes(
     data: Vec<u8>,
     origin: &mut Option<PlanOrigin>,
 ) -> Result<SavedPlan<executor::engine::PlanSummary>> {
+    Ok(read_plan_envelope(path, data, origin)?.0)
+}
+
+/// [`read_plan_bytes`], with the kid its commitments were made with.
+fn read_plan_envelope(
+    path: &str,
+    data: Vec<u8>,
+    origin: &mut Option<PlanOrigin>,
+) -> Result<(SavedPlan<executor::engine::PlanSummary>, Option<String>)> {
     let data = state::crypto::open_file(state::crypto::FileKind::Plan, data)?;
     // Parse errors are not shown: serde's messages can quote values, which may be secrets.
     let file: PlanFile = serde_json::from_slice(&data).map_err(|_| {
@@ -352,7 +392,7 @@ pub(crate) fn read_plan_bytes(
     if let Some(origin) = origin {
         origin.made_by = saved.made_by.clone();
     }
-    Ok(saved)
+    Ok((saved, file.commit_kid))
 }
 
 /// The plan in `path` and the options it was made with (`origin`: the plan, once read), if it
@@ -365,16 +405,32 @@ pub(crate) fn saved_plan_for(
     data: Vec<u8>,
     // `digests` of the configuration loaded for this apply
     (config_sha256, lock_sha256): (String, Option<String>),
-    // The workspace's commitment key (design 0010, 12.4; none yet)
-    _key: Option<&state::commit_key::CommitKey>,
+    // The workspace's commitment key (design 0010, 12.4)
+    key: Option<&state::commit_key::CommitKey>,
     ws: &state::models::Workspace,
     workspace: &config::types::WorkspaceConfig,
     origin: &mut Option<PlanOrigin>,
 ) -> Result<(executor::engine::PlanSummary, PlanOptions)> {
     // Sealed with the workspace's key: authenticated, so what it says can be trusted. A plain
     // file's own SHA-256 can be recomputed by whoever edits it.
-    let sealed = state::crypto::file_envelope(&data).is_some();
-    let saved = read_plan_bytes(path, data, origin)?;
+    let envelope = state::crypto::file_envelope(&data);
+    let sealed = envelope.is_some();
+    // Sealed with another data key than the workspace's current one: made before a rekey (or
+    // a lost-key disable), whose new key encryption key does not open it.
+    if let (Some(e), Some(current)) = (&envelope, key.and_then(|k| k.kid.as_deref())) {
+        if e.kid != current {
+            return Err(state::error::Refused::error(
+                "saved_plan_mismatch",
+                format!(
+                    "Saved plan is stale: {path} is sealed with data key {}, and workspace \"{}\" \
+                     now uses key {current} (a rekey since it was made). Plan again: `oxid plan \
+                     -out={path}`.",
+                    e.kid, ws.name
+                ),
+            ));
+        }
+    }
+    let (saved, commit_kid) = read_plan_envelope(path, data, origin)?;
     revision::allow_stale_writers(saved.allow_stale_for.clone());
     // An agent may not apply a human's override (a plan file is whoever wrote it's word).
     refuse_agent_override()?;
@@ -415,10 +471,29 @@ pub(crate) fn saved_plan_for(
     if saved.destroy {
         bail!("{path} is a destroy plan: applying saved destroy plans is not supported yet. Run `oxid destroy`.");
     }
-    if saved.config_sha256 != config_sha256 {
-        let now = variable_digests(workspace)?;
+    // The key it was made with: gone after a finished rekey, or encryption enabled or
+    // disabled since.
+    if key.is_some_and(|k| k.made) {
+        return Err(stale(
+            "the workspace's plan key (none was kept beside the database: restored without its \
+             .plan-keys directory?)",
+        ));
+    }
+    let Some(key) = key.filter(|k| k.kid == commit_kid).map(|k| &k.key) else {
+        return Err(stale(
+            "the workspace's plan key (a rekey, or encryption enabled or disabled)",
+        ));
+    };
+    if !state::commit_key::verify(key, &[config_sha256.as_bytes()], &saved.config_sha256) {
+        let now = variable_values(workspace)?;
+        let same = |k: &str| match (saved.variables.get(k), now.get(k)) {
+            (Some(tag), Some(json)) => {
+                state::commit_key::verify(key, &[k.as_bytes(), &[0], json.as_bytes()], tag)
+            }
+            _ => false,
+        };
         let differ: Vec<&str> = (saved.variables.keys().chain(now.keys()))
-            .filter(|k| saved.variables.get(*k) != now.get(*k))
+            .filter(|k| !same(k))
             .map(String::as_str)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -469,15 +544,19 @@ pub(crate) fn saved_plan_for(
 }
 
 /// Write `saved` to `path` (owner-only, replacing it), sealed with the workspace's `keys` when
-/// it is encrypted; refused unencrypted where the configuration enforces encryption. `_key`
-/// is the workspace's commitment key (design 0010, 12.4; none yet). Returns the file's SHA-256.
+/// it is encrypted; refused unencrypted where the configuration enforces encryption. `key` is
+/// the workspace's commitment key (design 0010, 12.4): `saved`'s configuration digest and
+/// variables are replaced by their commitments. Returns the file's SHA-256.
 pub(crate) fn write(
     path: &str,
     saved: &mut SavedPlan<&executor::engine::PlanSummary>,
     keys: Option<&state::crypto::WorkspaceKeys>,
-    _key: Option<&state::commit_key::CommitKey>,
+    key: Option<&state::commit_key::CommitKey>,
     workspace: &config::types::WorkspaceConfig,
 ) -> Result<String> {
+    let key = key.context("no plan commitment key for this workspace")?;
+    saved.config_sha256 = commit_config(&key.key, &saved.config_sha256);
+    saved.variables = commit_variables(&key.key, workspace)?;
     let mut body = serde_json::to_string(&saved).context("Failed to serialize plan")?;
     if keys.is_some() {
         // Only secrets the plan already holds: adds nothing at rest, and lets apply seal
@@ -495,6 +574,7 @@ pub(crate) fn write(
         format: PLAN_FILE_FORMAT.to_string(),
         sha256: sha256_hex(body.as_bytes()),
         body,
+        commit_kid: key.kid.clone(),
     };
     if keys.is_none() {
         // `plan { enforced = true }` and a workspace not encrypted (yet).
