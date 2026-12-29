@@ -181,6 +181,11 @@ struct Cli {
     #[arg(long, global = true)]
     take_over: bool,
 
+    /// `init`, `import tfstate`, `sync`: refuse (exit 1) a state with fields oxid does not
+    /// keep, and fail when what oxid wrote differs from the state it read (the rows stay)
+    #[arg(long, global = true)]
+    strict_fidelity: bool,
+
     /// Set a variable, as `NAME=VALUE` (repeatable; overrides .tfvars files and TF_VAR_*)
     #[arg(long = "var", global = true, value_name = "NAME=VALUE")]
     var: Vec<String>,
@@ -2994,6 +2999,7 @@ async fn cmd_init(
                 source: source.label.clone(),
                 imported: result.imported,
                 skipped: result.skipped,
+                fidelity: migration::fidelity::compare(&state_json, &result.written),
             });
         }
         // A new configuration (its backend holds no state yet): safe to plan.
@@ -4621,10 +4627,9 @@ fn refuse_unknown_fields(cli: &Cli, state_json: &str) -> Result<()> {
     ))
 }
 
-/// `-strict-fidelity` on `init`, `import tfstate` and `sync` (design 0010, 14): added with the
-/// fidelity report (track E); until then off.
-fn strict_fidelity(_cli: &Cli) -> bool {
-    false
+/// `-strict-fidelity` on `init`, `import tfstate` and `sync` (design 0010, 14).
+fn strict_fidelity(cli: &Cli) -> bool {
+    cli.strict_fidelity
 }
 
 /// After an import or sync committed: its fidelity report on stderr (design 0010, 7); with
@@ -11021,6 +11026,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             cli_json::emit(cli_json::ImportTfstate {
                 imported: result.imported,
                 skipped: result.skipped,
+                fidelity: migration::fidelity::compare(&state_json, &result.written),
                 warnings: result.warnings,
             });
         }
