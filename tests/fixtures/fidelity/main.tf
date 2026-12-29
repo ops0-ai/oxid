@@ -1,10 +1,15 @@
 # The configuration each engine's fixture state is written from (generate.sh): count, for_each,
-# a sensitive value, a tainted object, provider private data and create_before_destroy. No
+# a sensitive value, attributes a provider's schema marks sensitive (random_password,
+# local_sensitive_file), a tainted object, provider private data and create_before_destroy. None
+# of the local providers (null, local, random) has resource identity or write-only attributes
+# yet, so no fixture holds them; `fidelity_test` crafts identity. No
 # engine leaves a deposed object here (a destroy-time provisioner does not run for one), so
 # `crafted/deposed.tfstate` holds one, in the form both write.
 terraform {
   required_providers {
-    null = { source = "hashicorp/null", version = "3.1.1" }
+    null   = { source = "hashicorp/null", version = "3.1.1" }
+    random = { source = "hashicorp/random", version = "3.6.3" }
+    local  = { source = "hashicorp/local", version = "2.5.2" }
   }
 }
 
@@ -33,6 +38,15 @@ resource "terraform_data" "s" {
 
 resource "terraform_data" "t" {
   input = "t"
+}
+
+resource "random_password" "pw" {
+  length = 16
+}
+
+resource "local_sensitive_file" "f" {
+  filename = "${path.module}/secret.txt"
+  content  = random_password.pw.result
 }
 
 resource "null_resource" "p" {

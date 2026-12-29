@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::state::models::{DeposedObject, TfState, Written};
+use base64::Engine;
+
+use crate::state::models::{status, stored_marks, DeposedObject, TfState, Written};
 
 /// What an import or sync kept of its source (design 0010, 7). No value is ever in it: a
 /// difference names the address, the element and the path only.
@@ -30,6 +32,12 @@ impl FidelityReport {
     /// The lines to print on stderr after the import or sync: one when it was kept exactly,
     /// else a warning and the list.
     pub fn lines(&self) -> Vec<String> {
+        self.lines_named_before(false)
+    }
+
+    /// [`Self::lines`]; `named_before`: the workspace's last import or sync named the same
+    /// not-kept fields ([`not_kept_fields`]), so one line says so instead of the list.
+    pub fn lines_named_before(&self, named_before: bool) -> Vec<String> {
         let kept = format!(
             "Fidelity: {} addresses, {} outputs",
             self.addresses, self.outputs
@@ -37,8 +45,8 @@ impl FidelityReport {
         let mut problems = Vec::new();
         if !self.differences.is_empty() {
             problems.push(format!(
-                "{} difference(s) between what oxid wrote and the state it read (a bug in oxid: \
-                 please report it)",
+                "{} difference(s) between what oxid wrote and the state it read (content oxid \
+                 cannot represent, or a bug in oxid: please report it)",
                 self.differences.len()
             ));
         }
@@ -58,7 +66,13 @@ impl FidelityReport {
                 .iter()
                 .map(|u| format!("  unknown, not kept: {u}")),
         );
-        out.extend(self.not_kept.iter().map(|n| format!("  not kept: {n}")));
+        match named_before && !self.not_kept.is_empty() {
+            true => out.push(format!(
+                "  note: {} field(s) named before are still not kept",
+                self.not_kept.len()
+            )),
+            false => out.extend(self.not_kept.iter().map(|n| format!("  {n}"))),
+        }
         out.extend(self.notes.iter().map(|n| format!("  note: {n}")));
         out
     }
@@ -66,11 +80,17 @@ impl FidelityReport {
 
 /// Compare the state `state_json` with what the import or sync `written` in its transaction:
 /// each instance oxid wrote against the source's, element by element (table of design 0010,
-/// 7). An instance the import skipped (already in the workspace) is not compared.
+/// 7). Every instance and deposed object of the state must have been written: for an import
+/// that skipped instances already in the workspace, see [`compare_skipping`].
 pub fn compare(state_json: &str, written: &Written) -> FidelityReport {
-    let mut report = FidelityReport {
-        ..Default::default()
-    };
+    compare_skipping(state_json, written, 0)
+}
+
+/// [`compare`] for an import that skipped `skipped` instances (already in the workspace, so
+/// not written): then only that so many instances are missing is checked, and deposed objects
+/// the workspace already journaled are not looked for.
+pub fn compare_skipping(state_json: &str, written: &Written, skipped: usize) -> FidelityReport {
+    let mut report = FidelityReport::default();
     // Parsed once: a state can be large.
     let Ok(raw) = serde_json::from_str::<Value>(state_json) else {
         return report;
@@ -85,45 +105,94 @@ pub fn compare(state_json: &str, written: &Written) -> FidelityReport {
         .map(|r| (r.address.as_str(), r))
         .collect();
     let mut seen = BTreeSet::new();
-    for (address, r, i) in state.instances() {
-        let Some(row) = rows.get(address.as_str()) else {
-            continue;
-        };
-        seen.insert(address.clone());
-        report.addresses += 1;
-        let stored: Value = serde_json::from_str(&row.attributes_json).unwrap_or(Value::Null);
-        let marks = |m: &[String]| m.iter().cloned().collect::<BTreeSet<_>>();
-        let elements = [
-            ("mode", row.resource_mode == r.mode),
-            ("provider", row.provider_source == i.provider_of(r)),
-            ("id", stored.get("id") == i.attributes.get("id")),
-            (
-                "sensitive marks",
-                marks(&row.sensitive_attrs) == marks(&i.marks()),
-            ),
-            ("tainted", row.status == i.row_status()),
-            (
-                "private",
-                row.private == i.private_bytes().unwrap_or_default(),
-            ),
-            (
-                "schema version",
-                row.schema_version.unwrap_or(0) == i.schema_version.unwrap_or(0),
-            ),
-        ];
-        for (element, _) in elements.iter().filter(|(_, equal)| !equal) {
-            diffs.push(format!("{address}: {element}"));
-        }
-        // The physical id is its own element above.
-        for path in value_diff(&i.attributes, &stored)
-            .into_iter()
-            .filter(|p| p != ".id")
-        {
-            diffs.push(format!("{address}: attributes at {path}"));
+    let mut unwritten = Vec::new();
+    for (k, r) in state.resources.iter().enumerate() {
+        // The raw instances, in the parsed ones' order (parsing keeps it).
+        let raw_instances = raw["resources"][k]["instances"].as_array();
+        let raw_at = |j: usize| raw_instances.and_then(|v| v.get(j)).unwrap_or(&Value::Null);
+        let current: Vec<_> = (r.instances.iter().enumerate())
+            .filter(|(j, _)| raw_at(*j)["deposed"].is_null())
+            .collect();
+        let n = current.len();
+        for (idx, (j, i)) in current.into_iter().enumerate() {
+            let key = i.index_key.clone().or_else(|| (n > 1).then(|| idx.into()));
+            let address = r.address(key.as_ref());
+            let Some(row) = rows.get(address.as_str()) else {
+                unwritten.push(address);
+                continue;
+            };
+            seen.insert(address.clone());
+            report.addresses += 1;
+            let theirs = raw_at(j);
+            let stored: Value = serde_json::from_str(&row.attributes_json).unwrap_or(Value::Null);
+            let ours: BTreeSet<String> = row.sensitive_attrs.iter().cloned().collect();
+            let wanted: BTreeSet<String> =
+                stored_marks(&theirs["sensitive_attributes"], &theirs["attributes"])
+                    .into_iter()
+                    .collect();
+            let status = match theirs["status"].as_str() {
+                None => Some(status::CREATED),
+                Some("tainted") => Some(status::TAINTED),
+                Some(_) => None,
+            };
+            let private = match theirs["private"].as_str() {
+                None => Some(Vec::new()),
+                Some(p) => base64::engine::general_purpose::STANDARD.decode(p).ok(),
+            };
+            let elements = [
+                ("mode", Some(row.resource_mode == r.mode)),
+                ("provider", Some(row.provider_source == i.provider_of(r))),
+                (
+                    "id",
+                    Some(stored.get("id") == theirs["attributes"].get("id")),
+                ),
+                ("sensitive marks", Some(ours == wanted)),
+                ("tainted", status.map(|s| row.status == s)),
+                ("private", private.map(|p| row.private == p)),
+                (
+                    "schema version",
+                    Some(row.schema_version.unwrap_or(0) == i.schema_version.unwrap_or(0)),
+                ),
+                (
+                    "skip_destroy",
+                    Some(row.skip_destroy == theirs["skip_destroy"].as_bool().unwrap_or(false)),
+                ),
+            ];
+            for (element, equal) in elements {
+                match equal {
+                    Some(true) => {}
+                    Some(false) => diffs.push(format!("{address}: {element}")),
+                    None => diffs.push(format!(
+                        "{address}: {element} not representable (oxid cannot read its value)"
+                    )),
+                }
+            }
+            for widened in widened_marks(&theirs["sensitive_attributes"]) {
+                diffs.push(format!(
+                    "{address}: sensitive mark not representable: {widened}"
+                ));
+            }
+            // The physical id is its own element above; the source's attributes after oxid's
+            // dynamic-value repair (as stored).
+            let (paths, more) = value_diff(&i.attributes, &stored, &ours);
+            for path in paths.into_iter().filter(|p| p != ".id") {
+                diffs.push(format!("{address}: attributes at {path}"));
+            }
+            if more > 0 {
+                diffs.push(format!("{address}: attributes at {more} more path(s)"));
+            }
         }
     }
     for row in written.rows.iter().filter(|r| !seen.contains(&r.address)) {
         diffs.push(format!("{}: written, not in the state read", row.address));
+    }
+    match skipped {
+        0 => diffs.extend(unwritten.iter().map(|a| format!("{a}: not written"))),
+        n if n != unwritten.len() => diffs.push(format!(
+            "{} instance(s) of the state not written, {n} skipped as already in the workspace",
+            unwritten.len()
+        )),
+        _ => {}
     }
 
     let source: BTreeMap<_, _> = (state.deposed_ops("", None).into_iter())
@@ -134,24 +203,32 @@ pub fn compare(state_json: &str, written: &Written) -> FidelityReport {
             ))
         })
         .collect();
+    let mut deposed_seen = BTreeSet::new();
     for op in &written.deposed {
         let Some(ours) = DeposedObject::of(op) else {
             continue;
         };
         report.addresses += 1;
+        deposed_seen.insert((op.address.clone(), ours.key.clone()));
         let at = format!("{} (deposed {})", op.address, ours.key);
         match source.get(&(op.address.clone(), ours.key.clone())) {
             None => diffs.push(format!("{at}: written, not in the state read")),
             Some(theirs) => {
                 let theirs = DeposedObject::of(theirs).unwrap_or_else(|| ours.clone());
-                for path in value_diff(&theirs.attributes, &ours.attributes) {
+                let (paths, more) =
+                    value_diff(&theirs.attributes, &ours.attributes, &BTreeSet::new());
+                for path in paths {
                     diffs.push(format!("{at}: attributes at {path}"));
                 }
+                if more > 0 {
+                    diffs.push(format!("{at}: attributes at {more} more path(s)"));
+                }
+                // The private value as the state wrote it, not decoded.
                 let rest = |d: &DeposedObject| {
                     (
                         d.resource_type.clone(),
                         d.provider_source.clone(),
-                        d.private_bytes(),
+                        d.private.clone(),
                     )
                 };
                 if rest(&theirs) != rest(&ours)
@@ -160,6 +237,12 @@ pub fn compare(state_json: &str, written: &Written) -> FidelityReport {
                     diffs.push(format!("{at}: type, provider, private or schema version"));
                 }
             }
+        }
+    }
+
+    if skipped == 0 {
+        for (address, key) in source.keys().filter(|k| !deposed_seen.contains(*k)) {
+            diffs.push(format!("{address} (deposed {key}): not written"));
         }
     }
 
@@ -240,8 +323,15 @@ const INSTANCE_FIELDS: &[&str] = &[
     "skip_destroy",
 ];
 const INSTANCE_NOT_KEPT: &[(&str, &str)] = &[
-    ("identity", "not kept until 0.11.5"),
-    ("identity_schema_version", "not kept until 0.11.5"),
+    (
+        "identity",
+        "oxid does not store resource identity until 0.11.5, so `oxid state export` writes \
+         them without it",
+    ),
+    (
+        "identity_schema_version",
+        "kept with resource identity, from 0.11.5",
+    ),
     (
         "create_before_destroy",
         "oxid takes it from the configuration",
@@ -290,13 +380,34 @@ fn unknown_in(v: &Value) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// The names of the fields of `state_json` oxid reads and does not keep (`identity`,
+/// `check_results`, ...), sorted: what a run records so that the next import or sync of the
+/// same fields says so in one line.
+pub fn not_kept_fields(state_json: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(state_json) else {
+        return Vec::new();
+    };
+    let mut out: BTreeSet<&str> = BTreeSet::new();
+    for (field, _) in STATE_NOT_KEPT {
+        if v.get(field).is_some_and(|f| !f.is_null()) {
+            out.insert(field);
+        }
+    }
+    for (field, _) in INSTANCE_NOT_KEPT {
+        if instances_of(&v).any(|(_, i)| i.get(field).is_some_and(|f| !f.is_null() && f != false)) {
+            out.insert(field);
+        }
+    }
+    out.into_iter().map(str::to_string).collect()
+}
+
 /// The fields of the state `v` oxid reads and does not keep, each with the first address that
 /// has it and why.
 fn not_kept(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for (field, why) in STATE_NOT_KEPT {
         if v.get(field).is_some_and(|f| !f.is_null()) {
-            out.push(format!("{field}: {why}"));
+            out.push(format!("{field} is not kept: {why}"));
         }
     }
     for (field, why) in INSTANCE_NOT_KEPT {
@@ -306,8 +417,12 @@ fn not_kept(v: &Value) -> Vec<String> {
             .collect();
         if let Some(first) = with.first() {
             let more = if with.len() > 1 { ", ..." } else { "" };
+            let label = match *field {
+                "identity" => "resource identity",
+                f => f,
+            };
             out.push(format!(
-                "{field} of {} object(s) ({first}{more}): {why}",
+                "{label} of {} object(s) ({first}{more}) is not kept: {why}",
                 with.len()
             ));
         }
@@ -338,10 +453,34 @@ fn address_of(r: &Value, key: &Value) -> String {
     }
 }
 
-/// The paths at which `a` and `b` differ (`.tags.Name`, `[2]`), at most 20; never a value.
-fn value_diff(a: &Value, b: &Value) -> Vec<String> {
+/// The paths at which `a` and `b` differ (`.tags.Name`, `[2]`), at most 20, and how many more;
+/// never a value. A path inside a sensitive mark of `marks` (oxid's: `tags`, `m["k"]`, `l[0]`)
+/// ends at the mark, so no key below it is shown.
+fn value_diff(a: &Value, b: &Value, marks: &BTreeSet<String>) -> (Vec<String>, usize) {
+    // A mark in this function's path form: `m["k"]` is `.m.k`, `l[0]` is `.l[0]`.
+    let mark_paths: Vec<String> = (marks.iter())
+        .map(|m| {
+            let (top, rest) = m.split_once('[').map_or((m.as_str(), ""), |(t, r)| (t, r));
+            let mut p = format!(".{top}");
+            for step in rest.split('[').map(|s| s.trim_end_matches(']')) {
+                match serde_json::from_str::<Value>(step) {
+                    Ok(Value::String(k)) => p.push_str(&format!(".{k}")),
+                    Ok(Value::Number(n)) => p.push_str(&format!("[{n}]")),
+                    _ => {}
+                }
+            }
+            p
+        })
+        .collect();
+    let within = |path: &str| {
+        (mark_paths.iter()).find(|m| {
+            path == m.as_str()
+                || path.starts_with(&format!("{m}."))
+                || path.starts_with(&format!("{m}["))
+        })
+    };
     fn walk(a: &Value, b: &Value, at: &str, out: &mut Vec<String>) {
-        if out.len() >= 20 || a == b {
+        if a == b {
             return;
         }
         match (a, b) {
@@ -363,8 +502,71 @@ fn value_diff(a: &Value, b: &Value) -> Vec<String> {
             _ => out.push(if at.is_empty() { ".".into() } else { at.into() }),
         }
     }
+    let mut all = Vec::new();
+    walk(a, b, "", &mut all);
+    let mut out: Vec<String> = Vec::new();
+    for path in all {
+        let shown = match within(&path) {
+            Some(m) => format!("{m} (sensitive)"),
+            None => path,
+        };
+        if !out.contains(&shown) {
+            out.push(shown);
+        }
+    }
+    let more = out.len().saturating_sub(20);
+    out.truncate(20);
+    (out, more)
+}
+
+/// Each `sensitive_attributes` path oxid can keep only wider than written: a step it cannot
+/// address (a set element) cuts the mark there, and a path it cannot read at all marks every
+/// attribute. Set elements are never shown (an element can be the secret itself).
+fn widened_marks(stored: &Value) -> Vec<String> {
+    let Some(items) = stored.as_array() else {
+        return match stored.is_null() {
+            true => Vec::new(),
+            false => vec!["not a list of paths: every attribute but id is marked".into()],
+        };
+    };
     let mut out = Vec::new();
-    walk(a, b, "", &mut out);
+    for item in items {
+        let steps = match item {
+            Value::String(_) => continue,
+            Value::Array(steps) => steps,
+            _ => {
+                out.push("a path oxid cannot read: every attribute but id is marked".into());
+                continue;
+            }
+        };
+        let name = |s: &Value| -> Option<String> {
+            let v = s.get("value")?;
+            match s.get("type")?.as_str()? {
+                "get_attr" => v.as_str().map(|k| format!(".{k}")),
+                "index" => match v.get("value")? {
+                    Value::String(k) => Some(format!("[{k:?}]")),
+                    Value::Number(n) if n.is_u64() => Some(format!("[{n}]")),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let first_ok = steps
+            .first()
+            .is_some_and(|s| s["type"] == "get_attr" && name(s).is_some());
+        if !first_ok {
+            out.push("a path oxid cannot read: every attribute but id is marked".into());
+            continue;
+        }
+        let kept: Vec<String> = steps.iter().map_while(name).collect();
+        if kept.len() < steps.len() {
+            out.push(format!(
+                "{}[...] is kept as {} (a set element oxid cannot address)",
+                kept.concat(),
+                kept.concat()
+            ));
+        }
+    }
     out
 }
 

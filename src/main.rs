@@ -1557,6 +1557,7 @@ async fn main() -> Result<()> {
                 | Commands::Import { .. }
                 | Commands::Init { .. }
                 | Commands::Sync { .. }
+                | Commands::Migration { .. }
                 | Commands::State {
                     command: StateCommands::Rm { .. }
                         | StateCommands::Mv { .. }
@@ -2962,7 +2963,7 @@ async fn cmd_init(
             }
             let remote = remote_configured(config_path);
             let operation = import_operation(Ownership::Never, &source, remote);
-            let result = with_workspace_lock(cli, &*backend, &ws.id, async {
+            let (result, fidelity) = with_workspace_lock(cli, &*backend, &ws.id, async {
                 // Checked again under the lock: another `init` may have imported meanwhile,
                 // into this workspace (and written to it since) or another one.
                 refuse_reimport(&*backend, &ws, false, remote).await?;
@@ -2999,7 +3000,7 @@ async fn cmd_init(
                 source: source.label.clone(),
                 imported: result.imported,
                 skipped: result.skipped,
-                fidelity: migration::fidelity::compare(&state_json, &result.written),
+                fidelity,
             });
         }
         // A new configuration (its backend holds no state yet): safe to plan.
@@ -4571,10 +4572,13 @@ async fn import_in_run(
     state_json: &str,
     source: Option<&state::source::Source>,
     operation: &'static str,
-) -> Result<state::models::ImportResult> {
+) -> Result<(
+    state::models::ImportResult,
+    migration::fidelity::FidelityReport,
+)> {
     refuse_unknown_fields(cli, state_json)?;
-    let provenance = with_state_source(run_provenance(None), source);
-    warn_dropped_identity(state_json);
+    let mut provenance = with_state_source(run_provenance(None), source);
+    let named_before = note_not_kept(backend, ws_id, state_json, &mut provenance).await;
     let replace = operation == "sync" && backend.count_resources(ws_id).await? > 0;
     let run = begin_run(backend, ws_id, operation, 0, &provenance).await?;
     let holder = state::lock::process_holder();
@@ -4591,19 +4595,43 @@ async fn import_in_run(
             }),
         false => (backend.import_tfstate(ws_id, state_json, Some(&run.id), holder)).await,
     };
-    match &result {
+    match result {
         Ok(r) => {
             let n = r.imported as i32;
             finish_run(backend, &run, "succeeded", n, 0, None, None).await?;
-            report_fidelity(cli, state_json, &r.written)?;
+            let fidelity = report_fidelity(cli, state_json, &r.written, r.skipped, named_before)?;
+            Ok((r, fidelity))
         }
         Err(e) => {
             let message = run_error_message(&format!("{e:#}"));
             let code = Some("import_failed");
             let _ = finish_run(backend, &run, "refused", 0, 0, code, Some(&message)).await;
+            Err(e)
         }
     }
-    result
+}
+
+/// The run's provenance key holding the names of the fields an import or sync did not keep.
+const FIDELITY_NOT_KEPT: &str = "fidelity_not_kept";
+
+/// Records in `provenance` which fields of `state_json` are not kept, and says whether the
+/// workspace's last import or sync recorded the same ones: its report then names them in one
+/// line (design 0010, 7), not again in full.
+async fn note_not_kept(
+    backend: &dyn StateBackend,
+    ws_id: &str,
+    state_json: &str,
+    provenance: &mut state::models::RunProvenance,
+) -> bool {
+    let fields = serde_json::json!(migration::fidelity::not_kept_fields(state_json));
+    let before = (backend.provenance_runs(ws_id, FIDELITY_NOT_KEPT, 1).await)
+        .ok()
+        .and_then(|runs| runs.into_iter().next())
+        .map(|(_, v)| v);
+    if let Some(d) = provenance.details.as_mut().and_then(|d| d.as_object_mut()) {
+        d.insert(FIDELITY_NOT_KEPT.into(), fields.clone());
+    }
+    fields.as_array().is_some_and(|f| !f.is_empty()) && before == Some(fields)
 }
 
 /// `-strict-fidelity`, before an import or sync writes anything: refuse a state with fields
@@ -4634,9 +4662,17 @@ fn strict_fidelity(cli: &Cli) -> bool {
 
 /// After an import or sync committed: its fidelity report on stderr (design 0010, 7); with
 /// `-strict-fidelity` a difference fails the command, the rows written and the run succeeded.
-fn report_fidelity(cli: &Cli, state_json: &str, written: &state::models::Written) -> Result<()> {
-    let report = migration::fidelity::compare(state_json, written);
-    for line in report.lines() {
+/// `skipped`: instances an import left out (already in the workspace); `named_before`: see
+/// [`note_not_kept`].
+fn report_fidelity(
+    cli: &Cli,
+    state_json: &str,
+    written: &state::models::Written,
+    skipped: usize,
+    named_before: bool,
+) -> Result<migration::fidelity::FidelityReport> {
+    let report = migration::fidelity::compare_skipping(state_json, written, skipped);
+    for line in report.lines_named_before(named_before) {
         eprintln!("{line}");
     }
     if strict_fidelity(cli) && !report.differences.is_empty() {
@@ -4646,7 +4682,7 @@ fn report_fidelity(cli: &Cli, state_json: &str, written: &state::models::Written
             report.differences.len()
         );
     }
-    Ok(())
+    Ok(report)
 }
 
 /// Refuses importing again into workspace `ws` once oxid wrote to it since it was imported (or
@@ -4678,24 +4714,6 @@ async fn refuse_reimport(
                 ws.name
             ),
         )),
-    }
-}
-
-/// Resource identity in an imported or synced state is not stored yet: said, not dropped
-/// silently.
-fn warn_dropped_identity(state_json: &str) {
-    let Ok(state) = state::models::TfState::parse(state_json) else {
-        return;
-    };
-    let dropped = state.identity_addresses();
-    if let Some(first) = dropped.first() {
-        let more = if dropped.len() > 1 { ", ..." } else { "" };
-        eprintln!(
-            "{} the resource identity of {} object(s) ({first}{more}) is not kept: oxid does not \
-             store resource identity yet, so `oxid state export` writes them without it.",
-            "warning:".yellow().bold(),
-            dropped.len()
-        );
     }
 }
 
@@ -8280,6 +8298,7 @@ async fn cmd_sync_into(
     }
 
     refuse_unknown_fields(cli, &state_json)?;
+    let named_before = note_not_kept(backend, &ws.id, &state_json, &mut provenance).await;
     // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any,
     // and what it checks (who wrote last, the lineage) cannot change before it writes.
     let (result, run_id) = with_workspace_lock(cli, backend, &ws.id, async {
@@ -8288,7 +8307,6 @@ async fn cmd_sync_into(
         }
         // A run, as apply records, so the history rows of this sync share its id.
         let run = begin_run(backend, &ws.id, "sync", 0, &provenance).await?;
-        warn_dropped_identity(&state_json);
         // Its deposed objects too, in the same transaction.
         let synced = backend
             .sync_tfstate(
@@ -8310,7 +8328,7 @@ async fn cmd_sync_into(
     })
     .await?;
     cmd::guard::after_sync(backend, &ws, &run_id).await?;
-    report_fidelity(cli, &state_json, &result.written)?;
+    report_fidelity(cli, &state_json, &result.written, 0, named_before)?;
 
     tracing::info!(
         event = "sync.complete",
@@ -10981,7 +10999,8 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
                 );
                 Ok((result.await?, operation))
             };
-            let (result, operation) = with_workspace_lock(cli, &*backend, &ws.id, import).await?;
+            let ((result, fidelity), operation) =
+                with_workspace_lock(cli, &*backend, &ws.id, import).await?;
 
             println!();
             println!("{}", "Import Results".bold().cyan());
@@ -11026,7 +11045,7 @@ async fn cmd_import(cli: &Cli, command: &ImportCommands) -> Result<()> {
             cli_json::emit(cli_json::ImportTfstate {
                 imported: result.imported,
                 skipped: result.skipped,
-                fidelity: migration::fidelity::compare(&state_json, &result.written),
+                fidelity,
                 warnings: result.warnings,
             });
         }

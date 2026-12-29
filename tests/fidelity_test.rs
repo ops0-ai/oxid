@@ -66,7 +66,7 @@ fn every_engine_fixture_is_kept_exactly() {
         for sync in [false, true] {
             let r = compare(&state, &written(&state, sync));
             assert_eq!(r.differences, Vec::<String>::new(), "{path:?} sync={sync}");
-            assert_eq!((r.addresses, r.outputs), (8, 3), "{path:?}");
+            assert_eq!((r.addresses, r.outputs), (10, 3), "{path:?}");
             assert!(
                 r.not_kept
                     .iter()
@@ -330,9 +330,9 @@ fn import_reports_and_strict_fidelity_refuses_unknown_fields() {
         String::from_utf8_lossy(&out.stderr)
     );
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(doc["imported"], 8, "{doc}");
+    assert_eq!(doc["imported"], 10, "{doc}");
     let f = &doc["fidelity"];
-    assert_eq!(f["addresses"], 8);
+    assert_eq!(f["addresses"], 10);
     assert_eq!(f["differences"], json!([]));
     assert_eq!(
         f["unknown"],
@@ -343,4 +343,135 @@ fn import_reports_and_strict_fidelity_refuses_unknown_fields() {
         stderr.contains("unknown, not kept: resources[].instances[].future_instance"),
         "{stderr}"
     );
+}
+
+/// A one-instance state with `instance` merged into its instance.
+fn one(instance: Value) -> String {
+    let mut i = json!({"schema_version":0,"attributes":{"id":"x","input":null,"output":null,"triggers_replace":null},"sensitive_attributes":[]});
+    for (k, v) in instance.as_object().unwrap() {
+        i[k] = v.clone();
+    }
+    json!({"version":4,"serial":1,"lineage":"l-1","outputs":{},"resources":[{"mode":"managed",
+        "type":"terraform_data","name":"a","provider":"provider[\"terraform.io/builtin/terraform\"]",
+        "instances":[i]}]})
+    .to_string()
+}
+
+/// What oxid cannot represent is reported against the state as written, not against oxid's own
+/// reading of it: a private value that is not base64, a status it does not know, and a
+/// sensitive path through a set element (kept as the whole set).
+#[test]
+fn what_oxid_cannot_represent_is_reported() {
+    let state = one(json!({"private": "%%not-base64%%"}));
+    let r = compare(&state, &written(&state, false));
+    assert_eq!(
+        r.differences,
+        vec!["terraform_data.a: private not representable (oxid cannot read its value)"]
+    );
+    let state = one(json!({
+        "attributes": {"id": "x", "input": {"value": ["s3cr3t-in-a-set"], "type": ["set", "string"]}, "output": null, "triggers_replace": null},
+        "sensitive_attributes": [[{"type":"get_attr","value":"input"},{"type":"get_attr","value":"value"},
+            {"type":"index","value":{"value":"s3cr3t-in-a-set","type":"string"}}]]
+    }));
+    let r = compare(&state, &written(&state, false));
+    assert!(r.differences.is_empty(), "{:?}", r.differences);
+    let set_step = one(json!({
+        "attributes": {"id": "x", "tags": ["s3cr3t-in-a-set"]},
+        "sensitive_attributes": [[{"type":"get_attr","value":"tags"},
+            {"type":"index","value":{"value":["s3cr3t-in-a-set"],"type":["set","string"]}}]]
+    }));
+    let r = compare(&set_step, &written(&set_step, false));
+    assert_eq!(
+        r.differences,
+        vec!["terraform_data.a: sensitive mark not representable: .tags[...] is kept as .tags (a set element oxid cannot address)"]
+    );
+    assert!(!r.lines()[0].ends_with("kept exactly"));
+    assert!(!serde_json::to_string(&r)
+        .unwrap()
+        .contains("s3cr3t-in-a-set"));
+}
+
+#[test]
+fn skip_destroy_is_compared() {
+    let state = one(json!({"skip_destroy": true}));
+    let mut w = written(&state, false);
+    assert_eq!(compare(&state, &w).differences, Vec::<String>::new());
+    w.rows[0].skip_destroy = false;
+    assert_eq!(
+        compare(&state, &w).differences,
+        vec!["terraform_data.a: skip_destroy"]
+    );
+}
+
+/// An instance or deposed object of the state that was not written is reported, unless the
+/// import skipped that many as already in the workspace.
+#[test]
+fn unwritten_instances_and_deposed_objects_are_reported() {
+    let state = std::fs::read_to_string(&fixtures()[0]).unwrap();
+    let mut w = written(&state, false);
+    w.rows.retain(|r| r.address != "terraform_data.t");
+    assert_eq!(
+        compare(&state, &w).differences,
+        vec!["terraform_data.t: not written"]
+    );
+    // Skipped as already there: only the count is checked.
+    let skipping = oxid::migration::fidelity::compare_skipping;
+    assert_eq!(skipping(&state, &w, 1).differences, Vec::<String>::new());
+    assert_eq!(
+        skipping(&state, &w, 2).differences,
+        vec!["1 instance(s) of the state not written, 2 skipped as already in the workspace"]
+    );
+    let mut w = written(DEPOSED, false);
+    w.deposed.clear();
+    assert_eq!(
+        compare(DEPOSED, &w).differences,
+        vec!["terraform_data.d (deposed 0aac2ea1): not written"]
+    );
+}
+
+/// Attribute paths: past 20 the rest are counted; under a sensitive mark no key is shown.
+#[test]
+fn attribute_paths_are_counted_and_sensitive_keys_hidden() {
+    let many: serde_json::Map<String, Value> =
+        (0..25).map(|n| (format!("k{n:02}"), json!(n))).collect();
+    let state = one(json!({
+        "attributes": {"id": "x", "zmany": many, "secret": {"hidden-key-0XID": "v"}},
+        "sensitive_attributes": [[{"type":"get_attr","value":"secret"}]]
+    }));
+    let mut w = written(&state, false);
+    w.rows[0].attributes_json =
+        json!({"id": "x", "zmany": {}, "secret": {"hidden-key-0XID": "w"}}).to_string();
+    let r = compare(&state, &w);
+    assert_eq!(r.differences.len(), 21, "{:?}", r.differences);
+    assert_eq!(
+        r.differences[20],
+        "terraform_data.a: attributes at 6 more path(s)"
+    );
+    let text = r.differences.join("\n");
+    assert!(text.contains("attributes at .secret (sensitive)"), "{text}");
+    assert!(!text.contains("hidden-key-0XID"), "{text}");
+}
+
+/// The not-kept fields are listed in full once per workspace and set of fields; a later sync
+/// with the same ones says so in one line.
+#[test]
+fn not_kept_fields_are_listed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = std::fs::read_to_string(&fixtures()[0]).unwrap();
+    std::fs::write(dir.path().join("s.tfstate"), &state).unwrap();
+    let out = oxid(dir.path(), &["import", "tfstate", "s.tfstate"]);
+    let first = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{first}");
+    assert!(
+        first.contains("create_before_destroy of 1 object(s) (terraform_data.d) is not kept"),
+        "{first}"
+    );
+    let out = oxid(dir.path(), &["sync", "s.tfstate"]);
+    let second = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{second}");
+    assert!(
+        second.contains("1 field(s) named before are still not kept"),
+        "{second}"
+    );
+    assert!(!second.contains("create_before_destroy of"), "{second}");
 }
