@@ -333,6 +333,7 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
             params![version, chrono::Utc::now().to_rfc3339()],
         )?;
     }
+    super::side_tables::create_sqlite(&tx)?;
     crate::executor::kill_at("migrate sqlite", "before-commit");
     tx.commit()?;
     crate::executor::kill_at("migrate sqlite", "committed");

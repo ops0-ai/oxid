@@ -96,6 +96,10 @@ impl StateBackend for Bounded {
         self.0.schema_access()
     }
 
+    fn may_write(&self) -> bool {
+        self.0.may_write()
+    }
+
     async fn integrity_check(&self) -> Result<Vec<String>> {
         self.read(self.0.integrity_check()).await
     }

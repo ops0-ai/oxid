@@ -18,6 +18,19 @@ use super::sqlite::SqliteBackend;
 /// The side tables, which `harden` takes over with oxid's tables (PostgreSQL).
 pub const SIDE_TABLES: &[&str] = &["migration_records", "plan_keys", "client_sightings"];
 
+/// Create the side tables SQLite lacks, in the migration transaction after the numbered
+/// migrations (design 0010, 5.1).
+pub fn create_sqlite(_tx: &Connection) -> Result<()> {
+    Ok(())
+}
+
+/// Create the side tables PostgreSQL lacks in `schema`, in `migrate_locked`'s transaction
+/// before the write functions are installed (design 0010, 5.1).
+#[cfg(feature = "postgres")]
+pub(super) async fn create_postgres(_tx: &mut sqlx::PgConnection, _schema: &str) -> Result<()> {
+    Ok(())
+}
+
 /// SQLite's commit guard (design 0010, 5.3), called inside each state write's transaction next
 /// to its fence: refuses a write while the workspace's record is `hand_back_pending` or
 /// `source_written` and `holder`'s locks were taken after it moved there.

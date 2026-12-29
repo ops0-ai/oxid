@@ -3563,7 +3563,7 @@ fn insert_pending_op(conn: &Connection, op: &PendingOp) -> Result<()> {
     Ok(())
 }
 
-fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
+pub(super) fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
     Ok(PendingOp {
         id: r.get(0)?,
         workspace_id: r.get(1)?,
@@ -3643,11 +3643,12 @@ fn insert_run(
     Ok(id)
 }
 
-const RUN_COLUMNS: &str = "id, workspace_id, started_at, completed_at, status, operation,
+pub(super) const RUN_COLUMNS: &str =
+    "id, workspace_id, started_at, completed_at, status, operation,
     resources_planned, resources_succeeded, resources_failed, error_message, holder, agent_id,
     error_code";
 
-fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+pub(super) fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
         id: row.get(0)?,
         workspace_id: row.get(1)?,

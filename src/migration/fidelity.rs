@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::state::models::{TfState, Written};
+use crate::state::models::Written;
 
 /// What an import or sync kept of its source. Filled in by track A.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -24,13 +24,14 @@ impl FidelityReport {
     }
 }
 
-/// Compare `source` with what the import or sync `written` in its transaction.
-pub fn compare(_source: &TfState, _written: &Written) -> FidelityReport {
+/// Compare the state `state_json` with what the import or sync `written` in its transaction.
+pub fn compare(_state_json: &str, _written: &Written) -> FidelityReport {
     FidelityReport::default()
 }
 
-/// The fields of `state` oxid does not read, by path (`-strict-fidelity` refuses them).
-pub fn unknown_fields(_state: &TfState) -> Vec<String> {
+/// The fields of the state `state_json` that oxid does not read, by path (`-strict-fidelity`
+/// refuses them). The JSON, not a parsed `TfState`, which drops what it does not know.
+pub fn unknown_fields(_state_json: &str) -> Vec<String> {
     Vec::new()
 }
 

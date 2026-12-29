@@ -365,6 +365,8 @@ pub(crate) fn saved_plan_for(
     data: Vec<u8>,
     // `digests` of the configuration loaded for this apply
     (config_sha256, lock_sha256): (String, Option<String>),
+    // The workspace's commitment key (design 0010, 12.4; none yet)
+    _key: Option<&state::commit_key::CommitKey>,
     ws: &state::models::Workspace,
     workspace: &config::types::WorkspaceConfig,
     origin: &mut Option<PlanOrigin>,
@@ -467,12 +469,13 @@ pub(crate) fn saved_plan_for(
 }
 
 /// Write `saved` to `path` (owner-only, replacing it), sealed with the workspace's `keys` when
-/// it is encrypted; refused unencrypted where the configuration enforces encryption. Returns
-/// the file's SHA-256.
+/// it is encrypted; refused unencrypted where the configuration enforces encryption. `_key`
+/// is the workspace's commitment key (design 0010, 12.4; none yet). Returns the file's SHA-256.
 pub(crate) fn write(
     path: &str,
     saved: &mut SavedPlan<&executor::engine::PlanSummary>,
     keys: Option<&state::crypto::WorkspaceKeys>,
+    _key: Option<&state::commit_key::CommitKey>,
     workspace: &config::types::WorkspaceConfig,
 ) -> Result<String> {
     let mut body = serde_json::to_string(&saved).context("Failed to serialize plan")?;

@@ -3,6 +3,8 @@
 //! (`StateBackend::plan_key`) or, on SQLite, in a file next to the database. Filled in by
 //! track K.
 
+use std::path::Path;
+
 use anyhow::Result;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -16,10 +18,12 @@ pub struct CommitKey {
     pub kid: Option<String>,
 }
 
-/// The workspace's plan commitment key (none: plans carry unkeyed digests, `oxid-plan-v1`).
+/// The workspace's plan commitment key (none: plans carry unkeyed digests, `oxid-plan-v1`);
+/// `database` is the SQLite file, beside which the key file lives (none on PostgreSQL).
 pub async fn for_workspace(
     _backend: &dyn StateBackend,
     _workspace_id: &str,
+    _database: Option<&Path>,
 ) -> Result<Option<CommitKey>> {
     Ok(None)
 }

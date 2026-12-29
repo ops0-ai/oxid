@@ -15,6 +15,7 @@ use super::lock::lock_expiry;
 use super::migration;
 use super::models::*;
 use super::postgres_schema;
+use super::side_tables;
 
 /// `oxid state setup-roles` and the writers' scopes.
 #[path = "postgres_roles.rs"]
@@ -1265,6 +1266,7 @@ impl PostgresBackend {
                 .execute(&mut *tx)
                 .await?;
         }
+        side_tables::create_postgres(&mut tx, &self.schema).await?;
         // The write functions: with migration 13, again after 12 (they know the key table's
         // columns), and whenever the database's are older than this oxid's.
         if (applied.contains(&13) || pending.contains(&13))
@@ -4703,7 +4705,7 @@ fn tfstate_row(
     Ok(row_json(&row))
 }
 
-fn pending_op_from_row(r: &sqlx::postgres::PgRow) -> PendingOp {
+pub(super) fn pending_op_from_row(r: &sqlx::postgres::PgRow) -> PendingOp {
     PendingOp {
         id: r.get("id"),
         workspace_id: r.get("workspace_id"),
@@ -4717,7 +4719,7 @@ fn pending_op_from_row(r: &sqlx::postgres::PgRow) -> PendingOp {
     }
 }
 
-fn run_from_row(row: &sqlx::postgres::PgRow) -> RunRecord {
+pub(super) fn run_from_row(row: &sqlx::postgres::PgRow) -> RunRecord {
     RunRecord {
         id: row.try_get("id").unwrap_or_default(),
         workspace_id: row.try_get("workspace_id").unwrap_or_default(),

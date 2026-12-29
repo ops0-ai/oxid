@@ -49,6 +49,12 @@ pub trait StateBackend: Send + Sync {
         SchemaAccess::ReadWrite
     }
 
+    /// Whether this database login may write state (a read-only PostgreSQL login may not):
+    /// a read-only command then skips its housekeeping writes (design 0010, 4.4).
+    fn may_write(&self) -> bool {
+        true
+    }
+
     /// The SQLite file's integrity problems, as `PRAGMA integrity_check` lists them (none: it is
     /// sound; design 0010, 10.6).
     async fn integrity_check(&self) -> Result<Vec<String>> {

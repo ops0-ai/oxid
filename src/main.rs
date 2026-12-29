@@ -181,11 +181,6 @@ struct Cli {
     #[arg(long, global = true)]
     take_over: bool,
 
-    /// `init`, `import tfstate`, `sync`: refuse a state with fields oxid does not keep, and fail
-    /// when what was written differs from it (the fidelity report)
-    #[arg(long, global = true, hide = true)]
-    strict_fidelity: bool,
-
     /// Set a variable, as `NAME=VALUE` (repeatable; overrides .tfvars files and TF_VAR_*)
     #[arg(long = "var", global = true, value_name = "NAME=VALUE")]
     var: Vec<String>,
@@ -1196,7 +1191,7 @@ fn tf_style_args(
     command: &clap::Command,
     args: Vec<std::ffi::OsString>,
 ) -> std::result::Result<Vec<std::ffi::OsString>, String> {
-    fn long_names(c: &clap::Command, out: &mut std::collections::HashSet<String>) {
+    fn long_names(c: &clap::Command, out: &mut std::collections::HashSet<String>, hidden: bool) {
         for a in c.get_arguments() {
             out.extend(a.get_long().map(str::to_string));
             out.extend(
@@ -1206,12 +1201,16 @@ fn tf_style_args(
                     .map(str::to_string),
             );
         }
-        for sub in c.get_subcommands() {
-            long_names(sub, out);
+        for sub in c.get_subcommands().filter(|s| hidden || !s.is_hide_set()) {
+            long_names(sub, out, hidden);
         }
     }
     let mut known = std::collections::HashSet::new();
-    long_names(command, &mut known);
+    long_names(command, &mut known, false);
+    // A hidden command's flags only after its name: they change no other command's errors.
+    let mut with_hidden = std::collections::HashSet::new();
+    long_names(command, &mut with_hidden, true);
+    let mut in_hidden = false;
     let has_long = |c: &clap::Command, name: &str| {
         c.get_arguments().any(|a| {
             a.get_long() == Some(name) || a.get_all_aliases().is_some_and(|v| v.contains(&name))
@@ -1250,6 +1249,7 @@ fn tf_style_args(
                     .flatten()
                 {
                     current = sub;
+                    in_hidden |= sub.is_hide_set();
                 }
                 return Ok(a);
             };
@@ -1261,7 +1261,9 @@ fn tf_style_args(
                 _ if s == "-json" && has_long(current, "ui-json") => Ok("--ui-json".into()),
                 _ if s == "-json" && has_long(current, "json") => Ok("--json".into()),
                 _ if s == "-json" => Err("flag provided but not defined: -json".to_string()),
-                _ if known.contains(name) => Ok(format!("-{s}").into()),
+                _ if known.contains(name) || (in_hidden && with_hidden.contains(name)) => {
+                    Ok(format!("-{s}").into())
+                }
                 _ => Err(format!("flag provided but not defined: -{name}")),
             }
         })
@@ -2062,6 +2064,14 @@ fn resolve_backend_config() -> StateBackendConfig {
         StateBackendConfig::Sqlite {
             path: "oxid.db".to_string(),
         }
+    }
+}
+
+/// The SQLite state database's file, when state is kept in SQLite.
+fn sqlite_database(working_dir: &str) -> Option<std::path::PathBuf> {
+    match resolve_backend_config() {
+        StateBackendConfig::Sqlite { path } => Some(format!("{working_dir}/{path}").into()),
+        _ => None,
     }
 }
 
@@ -4557,15 +4567,12 @@ async fn import_in_run(
 }
 
 /// `-strict-fidelity`, before an import or sync writes anything: refuse a state with fields
-/// oxid does not keep (design 0010, 7). A state that does not parse is the import's error.
+/// oxid does not keep (design 0010, 7).
 fn refuse_unknown_fields(cli: &Cli, state_json: &str) -> Result<()> {
-    let Some(source) = (cli.strict_fidelity)
-        .then(|| state::models::TfState::parse(state_json).ok())
-        .flatten()
-    else {
+    if !strict_fidelity(cli) {
         return Ok(());
-    };
-    let unknown = migration::fidelity::unknown_fields(&source);
+    }
+    let unknown = migration::fidelity::unknown_fields(state_json);
     if unknown.is_empty() {
         return Ok(());
     }
@@ -4580,17 +4587,20 @@ fn refuse_unknown_fields(cli: &Cli, state_json: &str) -> Result<()> {
     ))
 }
 
+/// `-strict-fidelity` on `init`, `import tfstate` and `sync` (design 0010, 14): added with the
+/// fidelity report (track E); until then off.
+fn strict_fidelity(_cli: &Cli) -> bool {
+    false
+}
+
 /// After an import or sync committed: its fidelity report on stderr (design 0010, 7); with
 /// `-strict-fidelity` a difference fails the command, the rows written and the run succeeded.
 fn report_fidelity(cli: &Cli, state_json: &str, written: &state::models::Written) -> Result<()> {
-    let Ok(source) = state::models::TfState::parse(state_json) else {
-        return Ok(());
-    };
-    let report = migration::fidelity::compare(&source, written);
+    let report = migration::fidelity::compare(state_json, written);
     for line in report.lines() {
         eprintln!("{line}");
     }
-    if cli.strict_fidelity && !report.differences.is_empty() {
+    if strict_fidelity(cli) && !report.differences.is_empty() {
         bail!(
             "-strict-fidelity: what oxid wrote differs from the state it read at {} place(s), \
              listed above; the rows are written.",
@@ -5873,7 +5883,9 @@ async fn cmd_plan(
             plan: &plan,
             sha256: String::new(),
         };
-        let sha256 = plan_file::write(path, &mut saved, keys.as_deref(), &workspace)?;
+        let db = sqlite_database(&cli.working_dir);
+        let key = state::commit_key::for_workspace(&*backend, &ws.id, db.as_deref()).await?;
+        let sha256 = plan_file::write(path, &mut saved, keys.as_deref(), key.as_ref(), &workspace)?;
         // Then its run row, best effort: the file does not need it (it names its maker).
         provenance.plan_sha256 = Some(sha256);
         let planned = (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32;
@@ -6195,7 +6207,22 @@ async fn cmd_apply(
                 );
                 return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
             }
-            match plan_file::saved_plan_for(path, data, here, &ws, &workspace, &mut origin) {
+            let db = sqlite_database(&cli.working_dir);
+            let key = state::commit_key::for_workspace(&*backend, &ws.id, db.as_deref());
+            let key = match key.await {
+                Ok(key) => key,
+                Err(e) => return Err(record_refusal(&*backend, &ws.id, operation, None, e).await),
+            };
+            let saved = plan_file::saved_plan_for(
+                path,
+                data,
+                here,
+                key.as_ref(),
+                &ws,
+                &workspace,
+                &mut origin,
+            );
+            match saved {
                 Ok((plan, saved)) => (plan, saved, origin),
                 Err(e) => {
                     return Err(
@@ -6815,12 +6842,14 @@ async fn record_refusal(
     e
 }
 
-/// Whether the backend was opened on a database this oxid may only read (design 0010, 4.2).
+/// Whether the backend may not be written: a database this oxid may only read (design 0010,
+/// 4.2), or a login that may not write.
 fn read_only(backend: &dyn StateBackend) -> bool {
-    matches!(
-        backend.schema_access(),
-        state::migration::SchemaAccess::ReadOnly { .. }
-    )
+    !backend.may_write()
+        || matches!(
+            backend.schema_access(),
+            state::migration::SchemaAccess::ReadOnly { .. }
+        )
 }
 
 /// With `-input=false` nothing may be asked: approval must come from `-auto-approve`.
@@ -8528,7 +8557,11 @@ async fn cmd_destroy(
             .chain(listed.filter_map(|a| moves.get(a)))
             .map(String::as_str)
             .collect();
-        if let Err(e) = refuse_in_flight(&*backend, &ws.id, &pending, &changing).await {
+        let refused = match refuse_in_flight(&*backend, &ws.id, &pending, &changing).await {
+            Ok(()) => recovery::quarantine::refuse(&*backend, &ws.id, &pending, &changing).await,
+            refused => refused,
+        };
+        if let Err(e) = refused {
             return Err(record_refusal(&*backend, &ws.id, "destroy", None, e).await);
         }
         let run = begin_run(
