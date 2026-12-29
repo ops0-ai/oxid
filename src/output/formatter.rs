@@ -1643,9 +1643,21 @@ pub fn plan_json(plan: &PlanSummary) -> serde_json::Value {
         .collect();
     resource_changes.sort_by_cached_key(|c| tofu_order(c["address"].as_str().unwrap_or_default()));
     resource_changes.extend(plan.deposed.iter().map(resource_change_json));
+    // A refresh-only plan's drift; a plan's objects its refresh found deleted.
     let resource_drift: Vec<serde_json::Value> = (changes.iter())
-        .filter(|c| plan.refresh_only && drifted(c))
-        .map(|c| resource_change_json(&drift_change(c)))
+        .filter_map(|c| match &c.gone {
+            _ if plan.refresh_only => drifted(c).then(|| drift_change(c)),
+            Some(stored) => Some(PlannedChange {
+                action: ResourceAction::Delete,
+                prior_state: Some(stored.clone()),
+                planned_state: None,
+                action_reason: None,
+                importing: None,
+                ..c.clone()
+            }),
+            None => None,
+        })
+        .map(|c| resource_change_json(&c))
         .collect();
 
     // What the plan leaves in state (nothing for a refresh-only plan); forgotten objects
@@ -2167,6 +2179,7 @@ mod tests {
             importing: None,
             refreshed: false,
             refreshed_gone: false,
+            gone: None,
             ephemeral_paths: Vec::new(),
         };
         let state = |v: i64| {

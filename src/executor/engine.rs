@@ -201,6 +201,10 @@ pub struct PlannedChange {
     /// With `refreshed`: the provider says the object is gone; apply removes its row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refreshed_gone: bool,
+    /// A plan's refresh found the stored object (this, as stored) deleted outside oxid: it is
+    /// planned anew, and plan JSON lists the deletion in `resource_drift`, as OpenTofu does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<serde_json::Value>,
     /// The paths that held an ephemeral value (write-only paths once the sink check passed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ephemeral_paths: Vec<String>,
@@ -5376,6 +5380,7 @@ fn orphan_change(
         importing: None,
         refreshed: false,
         refreshed_gone: false,
+        gone: None,
         ephemeral_paths: Vec::new(),
     }
 }
@@ -6085,6 +6090,7 @@ impl NodePlanner {
 
                 // Refresh: call ReadResource to get actual cloud state (a destroy plan
                 // refreshed it already). Plan never writes state.
+                let mut gone = None;
                 let prior_state = match prior_state_padded {
                     Some(padded) if self.refresh && !self.destroy => {
                         let masked = stored
@@ -6126,6 +6132,7 @@ impl NodePlanner {
                                 // path overwrites the stale state row.
                                 info!(address = %address, "Resource no longer exists, planning create");
                                 resource_states.remove(address);
+                                gone = Some(padded);
                                 None
                             }
                         }
@@ -6349,6 +6356,7 @@ impl NodePlanner {
                     importing,
                     refreshed: false,
                     refreshed_gone: false,
+                    gone,
                     ephemeral_paths,
                 }))
             }
@@ -6397,6 +6405,7 @@ impl NodePlanner {
                     importing: None,
                     refreshed: false,
                     refreshed_gone: false,
+                    gone: None,
                     ephemeral_paths: Vec::new(),
                 };
 

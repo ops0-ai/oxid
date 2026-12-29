@@ -630,3 +630,79 @@ fn test_destroy_refresh_off_reads_no_data_source() {
     });
     assert_eq!(ours, theirs);
 }
+
+const DRIFT: &str = r#"
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "2.5.2" }
+  }
+}
+resource "local_file" "f" {
+  filename = "${path.module}/out.txt"
+  content  = "hi"
+}
+resource "terraform_data" "t" {
+  triggers_replace = [var.v]
+}
+variable "v" {
+  default = "a"
+}
+"#;
+
+/// The parts of a saved plan's JSON compared: `resource_drift`, and each change's actions and
+/// reason; OpenTofu's registry host written as oxid's.
+fn drift_and_reasons(plan_json: &str) -> Value {
+    let plan: Value =
+        serde_json::from_str(&plan_json.replace("registry.opentofu.org", "registry.terraform.io"))
+            .unwrap();
+    let reasons: Vec<Value> = (plan["resource_changes"].as_array().unwrap().iter())
+        .map(|c| {
+            json!({"address": c["address"], "actions": c["change"]["actions"],
+                   "action_reason": c["action_reason"]})
+        })
+        .collect();
+    json!({"resource_drift": plan["resource_drift"], "reasons": reasons})
+}
+
+/// An object a plan's refresh finds deleted outside (the file removed by hand) is planned anew
+/// and listed in `resource_drift` as a delete of the stored object; a `terraform_data` replaced
+/// by `triggers_replace` gives OpenTofu 1.11.5's reason, `replace_because_cannot_update`
+/// (1.12 names it `replace_by_triggers`; 1.11.5 is the baseline). Expected: what `tofu show
+/// -json` 1.11.5 gave (`tests/fixtures/plan_json/drift-gone-tofu-1.11.5.json`), and live tofu.
+#[test]
+fn test_drift_of_a_deleted_object_and_trigger_reason_match_tofu() {
+    let steps = |dir: &Path, run: &dyn Fn(&[&str]) -> String| {
+        std::fs::write(dir.join("main.tf"), DRIFT).unwrap();
+        run(&["init"]);
+        run(&["apply", "-auto-approve"]);
+        std::fs::remove_file(dir.join("out.txt")).unwrap();
+        run(&["plan", "-var", "v=b", "-out", "p"]);
+        drift_and_reasons(&run(&["show", "-json", "p"]))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = steps(dir.path(), &|args| ok(oxid(dir.path(), args)));
+    let recorded = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/plan_json/drift-gone-tofu-1.11.5.json"
+    );
+    let recorded = std::fs::read_to_string(recorded).unwrap();
+    let recorded = recorded.replace("registry.opentofu.org", "registry.terraform.io");
+    assert_eq!(ours, serde_json::from_str::<Value>(&recorded).unwrap());
+    let Some(tofu) = common::require("tofu", "compares plan JSON drift with `tofu show -json`")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = steps(dir.path(), &|args| {
+        let o = Command::new(&tofu)
+            .current_dir(dir.path())
+            .args(args)
+            .args(["-input=false"].iter().filter(|_| args[0] != "show"))
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        ok(o)
+    });
+    assert_eq!(ours, theirs);
+}
