@@ -653,9 +653,12 @@ impl PostgresBackend {
             .refuse_write()
     }
 
-    /// The applied versions and the marker rows (design 0010, 4.1), read in one transaction.
+    /// The applied versions and the marker rows (design 0010, 4.1), read in one snapshot.
     async fn read_versions(&self) -> Result<(Vec<i64>, BTreeMap<i64, Option<String>>)> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
         let applied = applied_versions(&mut tx).await?;
         let marks = schema_marks(&mut tx).await?;
         tx.commit().await?;
@@ -675,6 +678,23 @@ impl PostgresBackend {
         .await?;
         self.login_writes.store(writes, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// `e` as `write_not_permitted` when it is a permission denial on oxid's tables.
+    fn no_access(&self, e: anyhow::Error) -> anyhow::Error {
+        match is_permission_denied(&e) {
+            true => Refused::error(
+                "write_not_permitted",
+                format!(
+                    "This database login may not use oxid's state in schema {} (it has no \
+                     privilege on its tables; `oxid state setup-roles` revokes those of every \
+                     login but the owner role): an administrator grants it a scope with `oxid \
+                     state grant-writer`.",
+                    self.schema
+                ),
+            ),
+            false => e,
+        }
     }
 
     /// Remember what [`migration::ensure_known`] found for `applied`.
@@ -1946,7 +1966,7 @@ impl StateBackend for PostgresBackend {
         if absent {
             return Err(not_initialized());
         }
-        let (applied, marks) = self.read_versions().await?;
+        let (applied, marks) = self.read_versions().await.map_err(|e| self.no_access(e))?;
         if applied.is_empty() {
             return Err(not_initialized());
         }
@@ -2024,22 +2044,7 @@ impl StateBackend for PostgresBackend {
 
         // Reads only until a version is pending, so a writer's open runs no DDL and needs no
         // CREATE on the schema (design 0008, 22.11).
-        let (applied, marks) =
-            self.read_versions()
-                .await
-                .map_err(|e| match is_permission_denied(&e) {
-                    true => Refused::error(
-                        "write_not_permitted",
-                        format!(
-                            "This database login may not use oxid's state in schema {} (it has no \
-                         privilege on its tables; `oxid state setup-roles` revokes those of \
-                         every login but the owner role): an administrator grants it a scope \
-                         with `oxid state grant-writer`.",
-                            self.schema
-                        ),
-                    ),
-                    false => e,
-                })?;
+        let (applied, marks) = self.read_versions().await.map_err(|e| self.no_access(e))?;
         self.know(&applied, &marks)?;
         if migration::is_newer(&applied) {
             // A newer oxid's database: no migration, functions or views of this one's there.
@@ -4268,6 +4273,8 @@ impl StateBackend for PostgresBackend {
 
 /// What an import or sync of `state` wrote, in its transaction `tx`: the rows at `addresses` as
 /// stored and opened, the state's root outputs and the `deposed` journal rows (design 0010, 7).
+// shortcut: holds every row written in memory (a sync holds the whole state); stream them to the
+// fidelity report if states of tens of thousands of rows make that too large.
 async fn written(
     tx: &mut sqlx::PgConnection,
     workspace_id: &str,
@@ -4740,8 +4747,8 @@ const MIGRATION_LOCK_TIMEOUT: &str = "10s";
 
 /// Before a write function's call, in its statement's transaction: this oxid's version as
 /// `oxid.client`, transaction-local, so a pooler in transaction mode keeps it with the write
-/// (the functions note writes without it as an older oxid's; design 0010, 5.5). A subquery with
-/// a volatile function is never merged into its query, so it runs before the call.
+/// (the functions note writes without it as an older oxid's; design 0010, 5.5). In a FROM
+/// subquery because one with a volatile function is never merged into its query: it runs first.
 const OXID_CLIENT: &str = concat!(
     "(SELECT set_config('oxid.client', '",
     env!("CARGO_PKG_VERSION"),

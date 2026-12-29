@@ -400,7 +400,11 @@ pub fn ensure_known_as(
         .filter(|v| !known.contains(v))
         .collect();
     unknown.sort_unstable();
-    let mut min_write: Option<(String, (u64, u64, u64))> = None;
+    // A pre-release counts as its release to read, but writes only a schema whose min_write it
+    // is past: a 0.11.5-rc.1 may lack what 0.11.5 writes.
+    let pre_release = this.split('+').next().is_some_and(|v| v.contains('-'));
+    let writes = |w: (u64, u64, u64)| ours > w || (ours == w && !pre_release);
+    let mut blocked: Vec<(i64, String, (u64, u64, u64))> = Vec::new();
     // Highest first, so a refusal names the newest version, as before markers.
     for &version in unknown.iter().rev() {
         let description = marks.get(&version).cloned().flatten();
@@ -425,16 +429,17 @@ pub fn ensure_known_as(
                 None => e,
             });
         };
-        if min_write.as_ref().is_none_or(|(_, w)| write > *w) {
-            min_write = Some((text, write));
+        if !writes(write) {
+            blocked.push((version, text, write));
         }
     }
-    Ok(match min_write {
-        Some((text, write)) if write > ours => SchemaAccess::ReadOnly {
-            versions: unknown,
-            min_write: text,
+    blocked.sort_unstable_by_key(|(v, _, _)| *v);
+    Ok(match blocked.iter().max_by_key(|(_, _, w)| *w) {
+        Some((_, text, _)) => SchemaAccess::ReadOnly {
+            min_write: text.clone(),
+            versions: blocked.iter().map(|(v, _, _)| *v).collect(),
         },
-        _ => SchemaAccess::ReadWrite,
+        None => SchemaAccess::ReadWrite,
     })
 }
 

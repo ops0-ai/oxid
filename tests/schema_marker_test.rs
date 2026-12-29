@@ -108,13 +108,21 @@ fn markers_decide_what_this_oxid_may_do() {
             min_write: "0.11.5".into()
         }
     );
-    // A pre-release counts as its release.
+    // A pre-release reads as its release, but writes only a schema whose min_write it is past.
+    let ro = |min_write: &str| SchemaAccess::ReadOnly {
+        versions: vec![NEXT],
+        min_write: min_write.into(),
+    };
+    assert_eq!(access(&read, "0.11.5-rc.1").unwrap(), ro("0.11.5"));
+    assert_eq!(access(&both, "0.11.4-rc.2").unwrap(), ro("0.11.4"));
     assert_eq!(
-        access(&read, "0.11.5-rc.1").unwrap(),
+        access(&both, "0.11.5-rc.1").unwrap(),
         SchemaAccess::ReadWrite
     );
+    let newer = marks(Some(&marker("0.11.5", "0.11.5")));
+    assert_eq!(access(&newer, "0.11.5-rc.1").unwrap(), ro("0.11.5"));
     assert_eq!(
-        access(&both, "0.11.4-rc.2").unwrap(),
+        access(&both, "0.11.4+build.7").unwrap(),
         SchemaAccess::ReadWrite
     );
     // Refused as before markers: a newer min_read, no row, no marker, another marker format.
@@ -154,6 +162,14 @@ fn markers_decide_what_this_oxid_may_do() {
         ensure_known_as(&applied, &two, "0.11.4").unwrap(),
         SchemaAccess::ReadOnly {
             versions: vec![NEXT, NEXT + 1],
+            min_write: "0.11.6".into()
+        }
+    );
+    // Only the versions whose min_write this oxid does not meet are named.
+    assert_eq!(
+        ensure_known_as(&applied, &two, "0.11.5").unwrap(),
+        SchemaAccess::ReadOnly {
+            versions: vec![NEXT],
             min_write: "0.11.6".into()
         }
     );

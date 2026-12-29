@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
-use super::error::Refused;
+use super::error::{CommitUnknown, Refused};
 
 /// What `PRAGMA integrity_check` reports wrong with `conn`'s database (none: it is sound).
 pub(super) fn problems(conn: &Connection) -> Result<Vec<String>> {
@@ -20,14 +20,16 @@ pub(super) fn problems(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows.into_iter().filter(|r| r != "ok").collect())
 }
 
-/// Runs still `running` whose holder has no unexpired lock left: their process ended without
-/// finishing them, on this host or any other (a reboot, a restored copy on a fresh machine).
+/// Runs whose process ended without finishing them, on this host or any other (a reboot, a
+/// restored copy on a fresh machine): still `running` with no unexpired lock of their holder
+/// left, or already closed as `crashed` (a reap or an expired lease, often before any open could
+/// see them running).
 fn unclean_runs(conn: &Connection) -> Result<Vec<String>> {
     Ok(conn
         .prepare(
-            "SELECT id FROM runs r WHERE status = 'running' AND NOT EXISTS (
+            "SELECT id FROM runs r WHERE status = 'crashed' OR (status = 'running' AND NOT EXISTS (
                 SELECT 1 FROM resource_locks l WHERE l.locked_by = r.holder
-                  AND (l.expires_at IS NULL OR l.expires_at >= ?1))",
+                  AND (l.expires_at IS NULL OR l.expires_at >= ?1)))",
         )?
         .query_map(params![chrono::Utc::now().to_rfc3339()], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -79,9 +81,9 @@ fn corrupt(path: &str, what: &str) -> anyhow::Error {
 }
 
 /// `e` as `state_corrupt` when SQLite found the file damaged or not a database (SQLITE_CORRUPT,
-/// SQLITE_NOTADB), else unchanged. Whatever else it said goes: nothing can be written to such a
-/// file, so no replay can depend on it.
-pub(super) fn refuse_corrupt(e: anyhow::Error, path: Option<&str>) -> anyhow::Error {
+/// SQLITE_NOTADB), else unchanged. A commit whose outcome is unknown stays so (`CommitUnknown`):
+/// its writes must not be replayed.
+pub fn refuse_corrupt(e: anyhow::Error, path: Option<&str>) -> anyhow::Error {
     let damaged = e
         .chain()
         .filter_map(|c| c.downcast_ref::<rusqlite::Error>())
@@ -97,7 +99,13 @@ pub(super) fn refuse_corrupt(e: anyhow::Error, path: Option<&str>) -> anyhow::Er
             _ => None,
         });
     match damaged {
-        Some(what) => corrupt(path.unwrap_or("(in memory)"), &what),
+        Some(what) => {
+            let refused = corrupt(path.unwrap_or("(in memory)"), &what);
+            match e.downcast_ref::<CommitUnknown>() {
+                Some(_) => refused.context(CommitUnknown),
+                None => refused,
+            }
+        }
         None => e,
     }
 }

@@ -140,3 +140,52 @@ fn integrity_check_after_an_unclean_run() {
     assert!(t.contains("pre-0.11"), "{t}");
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "run-1\n");
 }
+
+/// The common crash: killed mid-apply on this host, its locks unexpired at the next open, then
+/// reaped (`crashed`) by that command; the open after that checks the file for it.
+#[test]
+fn integrity_check_after_a_reaped_crash() {
+    let mut p = Project::new(&Db::Sqlite, ONE);
+    // A short lease (debug builds), unexpired at the next open, as crash_points_test takes.
+    p.set_env("OXID_TEST_LOCK_TTL_SECS", "10");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.write("main.tf", TWO);
+    let o = p.run(
+        &["apply", "-auto-approve"],
+        &[("OXID_TEST_FAULT", "kill-at:apply:begun")],
+    );
+    assert!(!o.status.success(), "{}", project::text(&o));
+    let run = p.query("SELECT id FROM runs WHERE status = 'running'");
+    let run = run[0].clone().expect("the killed run");
+    // As crash_points_test waits: a holder is reaped once it also missed a renewal.
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    p.ok(&["apply", "-auto-approve"]);
+    assert_eq!(
+        p.query(&format!("SELECT status FROM runs WHERE id = '{run}'")),
+        [Some("crashed".into())]
+    );
+    p.ok(&["plan"]);
+    let record = std::fs::read_to_string(p.join(".oxid/oxid.db.integrity-checked")).unwrap();
+    assert!(record.lines().any(|l| l == run), "{record}");
+}
+
+/// A damaged file met by a commit whose outcome is unknown stays unknown (no replay), and is
+/// refused `state_corrupt`.
+#[test]
+fn corrupt_commit_stays_unknown() {
+    use oxid::state::error::CommitUnknown;
+    let damaged = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(11), None);
+    let e = anyhow::Error::from(damaged).context(CommitUnknown);
+    let e = oxid::state::sqlite_integrity::refuse_corrupt(e, Some(".oxid/oxid.db"));
+    assert!(e.downcast_ref::<CommitUnknown>().is_some(), "{e:#}");
+    assert_eq!(oxid::agent::codes::resolve(&e), "state_corrupt");
+    assert!(format!("{e:#}").contains(DAMAGED), "{e:#}");
+    let plain = anyhow::Error::from(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(26),
+        None,
+    ));
+    let e = oxid::state::sqlite_integrity::refuse_corrupt(plain, None);
+    assert!(e.downcast_ref::<CommitUnknown>().is_none());
+    assert_eq!(oxid::agent::codes::resolve(&e), "state_corrupt");
+}

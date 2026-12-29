@@ -751,21 +751,15 @@ impl StateBackend for SqliteBackend {
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>> {
         let (address, ws) = (address.to_string(), workspace_id.to_string());
         self.call(move |conn| {
-            let now = Self::now();
-
-            // Clean expired locks
-            conn.execute(
-                "DELETE FROM resource_locks
-                 WHERE workspace_id = ?1 AND expires_at IS NOT NULL AND expires_at < ?2",
-                params![ws, now],
-            )?;
-
+            // A read, as PostgreSQL's: an expired lock is not a lock (taking one reclaims it), and
+            // nothing is deleted, so it works on a database this oxid may only read.
             let mut stmt = conn.prepare(
                 "SELECT resource_address, workspace_id, locked_at, locked_by, lock_id, operation, expires_at, info
-                 FROM resource_locks WHERE resource_address = ?1 AND workspace_id = ?2",
+                 FROM resource_locks WHERE resource_address = ?1 AND workspace_id = ?2
+                   AND (expires_at IS NULL OR expires_at >= ?3)",
             )?;
             let result = stmt
-                .query_row(params![address, ws], |row| {
+                .query_row(params![address, ws, Self::now()], |row| {
                     Ok(Lock {
                         resource_address: row.get(0)?,
                         workspace_id: row.get(1)?,
@@ -3345,6 +3339,8 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<ser
 
 /// What an import or sync of `state` wrote, in its transaction `tx`: the rows at `addresses` as
 /// stored and opened, the state's root outputs and the `deposed` journal rows (design 0010, 7).
+// shortcut: holds every row written in memory (a sync holds the whole state); stream them to the
+// fidelity report if states of tens of thousands of rows make that too large.
 fn written(
     tx: &Connection,
     workspace_id: &str,
