@@ -162,34 +162,46 @@ fn plan_files_hold_keyed_commitments_only_sqlite() {
     assert!(applied.contains("1 added"), "{applied}");
 }
 
-/// A key file or directory others may read is refused, by `plan -out` and by `apply`.
+/// A key file or directory others may read (a CI artifact restore) is made private again, with a
+/// warning; one others may write, or a symlink, is refused; a damaged one is never replaced.
 #[cfg(unix)]
 #[test]
-fn a_plan_key_file_others_can_read_is_refused() {
+fn plan_key_file_modes() {
     use std::os::unix::fs::PermissionsExt;
     let p = Project::new(&Db::Sqlite, &config("one"));
     p.ok(&["init"]);
     p.ok(&["plan", "-out=p"]);
     let key = key_file(&p);
+    let dir = key.parent().unwrap().to_path_buf();
     let chmod = |path: &std::path::Path, mode: u32| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
     };
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     chmod(&key, 0o644);
-    let out = p.fails(&["plan", "-out=q"]);
+    chmod(&dir, 0o755);
+    let out = p.ok(&["plan", "-out=q"]);
     assert!(
-        out.contains("private to it") && out.contains("mode 644"),
+        out.contains("was readable by other users (mode 755)")
+            && out.contains("(mode 644)")
+            && out.contains("delete it and plan again to replace the key"),
         "{out}"
     );
+    assert_eq!((mode(&key), mode(&dir)), (0o600, 0o700));
+    chmod(&key, 0o666);
     let out = p.fails(&["apply", "p"]);
-    assert!(out.contains("private to it"), "{out}");
+    assert!(out.contains("other users may write it (mode 666)"), "{out}");
     chmod(&key, 0o600);
-    chmod(key.parent().unwrap(), 0o755);
-    let out = p.fails(&["apply", "p"]);
-    assert!(out.contains("mode 755"), "{out}");
-    chmod(key.parent().unwrap(), 0o700);
-    // A damaged key is refused, never replaced.
+    // A symlink in its place is not followed.
     let saved = std::fs::read(&key).unwrap();
+    std::fs::rename(&key, p.join("real-key")).unwrap();
+    std::os::unix::fs::symlink(p.join("real-key"), &key).unwrap();
+    let out = p.fails(&["apply", "p"]);
+    assert!(out.contains("it is a symlink"), "{out}");
+    std::fs::remove_file(&key).unwrap();
+    // A damaged key is refused, never replaced.
     std::fs::write(&key, b"short").unwrap();
+    chmod(&key, 0o600);
     let out = p.fails(&["apply", "p"]);
     assert!(out.contains("is damaged"), "{out}");
     std::fs::write(&key, &saved).unwrap();
@@ -235,12 +247,27 @@ fn v1_files_and_changed_commitments_are_refused() {
     );
     let out = p.fails(&["show", "p"]);
     assert!(out.contains("unsupported plan file format"), "{out}");
-    // A variable's commitment replaced (and the body rehashed): named as that variable.
-    let (file, mut edited) = plan_file_from(&original);
-    edited["config_commitment"] = sha(b"x").into();
-    edited["variables"]["v2"] = sha(b"\"prod\"").into();
-    store(&p, "p", file, &edited);
-    let out = p.fails(&["apply", "p"]);
+    // The body changed, and its SHA-256 recomputed (anyone who can write the file can): the
+    // MAC, which needs the key, refuses it before anything in it is read.
+    for edit in [
+        &(|b: &mut serde_json::Value| b["variables"]["v2"] = sha(b"\"prod\"").into())
+            as &dyn Fn(&mut serde_json::Value),
+        &|b| b["targets"] = serde_json::json!(["terraform_data.a"]),
+        &|b| b["allow_stale_for"] = serde_json::json!([["terraform_data.a", null]]),
+        &|b| b["cloud_identities"] = serde_json::Value::Null,
+    ] {
+        let (file, mut edited) = plan_file_from(&original);
+        edit(&mut edited);
+        store(&p, "p", file, &edited);
+        let out = p.fails(&["apply", "p"]);
+        assert!(
+            out.contains("its MAC does not check") && out.contains("Nothing was applied"),
+            "{out}"
+        );
+    }
+    // A variable with another value at apply: named as that variable.
+    std::fs::write(p.join("p"), &original).unwrap();
+    let out = p.fails(&["apply", "-var", "v2=other", "p"]);
     assert!(out.contains("variable(s) v2 have other values"), "{out}");
     // A key id that is not this workspace's: the plan's key is gone.
     let (mut file, _) = plan_file_from(&original);

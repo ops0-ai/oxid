@@ -74,14 +74,24 @@ fn project() -> tempfile::TempDir {
     dir
 }
 
-/// Rewrite the plan file's body with `edit` and, with `rehash`, store the body's new hash.
+/// Rewrite the plan file's body with `edit` and, with `rehash`, store the body's new hash and
+/// MAC (as only someone who can read the workspace's plan key file can: what the checks behind
+/// the MAC are for).
 fn edit_plan(file: &Path, edit: impl Fn(&str) -> String, rehash: bool) {
+    use hmac::Mac;
     use sha2::Digest;
     let mut v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let body = edit(v["body"].as_str().unwrap());
     if rehash {
         v["sha256"] = hex::encode(sha2::Sha256::digest(body.as_bytes())).into();
+        let keys = file.parent().unwrap().join(".oxid/oxid.db.plan-keys");
+        let key_file = std::fs::read_dir(keys).unwrap().flatten().next().unwrap();
+        let key = std::fs::read(key_file.path()).unwrap();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+        mac.update(b"body\0");
+        mac.update(body.as_bytes());
+        v["body_mac"] = hex::encode(mac.finalize().into_bytes()).into();
     }
     v["body"] = body.into();
     std::fs::write(file, serde_json::to_vec(&v).unwrap()).unwrap();
@@ -343,6 +353,17 @@ fn damaged_plan_files_are_refused() {
 
     std::fs::write(&file, &saved[..saved.len() / 2]).unwrap();
     fails(oxid_env(d, &["apply", "p"], &[]), "truncated or corrupt");
+
+    // Rehashed by whoever can write the file, but not re-MACed (no key): refused first.
+    let mut v: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let body = v["body"].as_str().unwrap().replace("\"one\"", "\"two\"");
+    {
+        use sha2::Digest;
+        v["sha256"] = hex::encode(sha2::Sha256::digest(body.as_bytes())).into();
+    }
+    v["body"] = body.into();
+    std::fs::write(&file, v.to_string()).unwrap();
+    fails(oxid_env(d, &["apply", "p"], &[]), "its MAC does not check");
 
     std::fs::write(&file, &saved).unwrap();
     edit_plan(&file, |b| b.replace("\"one\"", "\"two\""), true);

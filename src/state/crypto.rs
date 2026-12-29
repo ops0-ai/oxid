@@ -145,7 +145,7 @@ impl WorkspaceKeys {
 
     /// HKDF-SHA-256 of the data key of `kid` (none: this keyring does not hold it): a key for
     /// another purpose (plan commitments) that never exposes the data key.
-    pub fn derive(&self, kid: &str, salt: &[u8], info: &[u8]) -> Option<[u8; 32]> {
+    pub(crate) fn derive(&self, kid: &str, salt: &[u8], info: &[u8]) -> Option<[u8; 32]> {
         (self.deks.get(kid)).map(|d| super::commit_key::hkdf_sha256(&d.0, salt, info))
     }
 

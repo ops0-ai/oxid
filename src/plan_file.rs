@@ -29,7 +29,14 @@ pub(crate) struct PlanFile {
     /// Only selects the key: a changed one fails the commitments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) commit_kid: Option<String>,
+    /// HMAC-SHA-256 of `body` with the commitment key: whoever edits a plain file can recompute
+    /// `sha256`, not this, so the plan's actions and options are the ones `oxid plan` wrote.
+    #[serde(default)]
+    pub(crate) body_mac: String,
 }
+
+/// The [`PlanFile::body_mac`] input before the body.
+const BODY_MAC: &[u8] = b"body\0";
 
 /// What `oxid apply <file>` checks before applying `plan` (besides each row's version, in
 /// the plan): same oxid, workspace, configuration and variables, and lock file.
@@ -190,17 +197,6 @@ pub(crate) fn variable_values(
         .collect()
 }
 
-/// SHA-256 of each root variable's value: a saved plan names the variables whose values differ
-/// at apply without holding the values.
-pub(crate) fn variable_digests(
-    workspace: &config::types::WorkspaceConfig,
-) -> Result<std::collections::BTreeMap<String, String>> {
-    Ok(variable_values(workspace)?
-        .into_iter()
-        .map(|(k, json)| (k, sha256_hex(json.as_bytes())))
-        .collect())
-}
-
 /// The commitment to a configuration digest: keyed, so it says nothing about the inputs to
 /// whoever lacks the key. Over the digest made when the configuration was loaded (an edit
 /// during the plan is not bound to it), not a second read of the files.
@@ -312,15 +308,42 @@ pub(crate) fn read_plan_bytes(
     data: Vec<u8>,
     origin: &mut Option<PlanOrigin>,
 ) -> Result<SavedPlan<executor::engine::PlanSummary>> {
-    Ok(read_plan_envelope(path, data, origin)?.0)
+    read_plan_envelope(path, data, origin, None)
 }
 
-/// [`read_plan_bytes`], with the kid its commitments were made with.
+/// Refuse a plan made for another workspace than `ws` (named or not, of another state).
+fn refuse_other_workspace(
+    path: &str,
+    workspace: &str,
+    workspace_id: &str,
+    ws: &state::models::Workspace,
+) -> Result<()> {
+    if workspace_id == ws.id {
+        return Ok(());
+    }
+    // Same name: another state (another state directory or database).
+    match workspace == ws.name {
+        true => bail!(
+            "{path} is a plan for workspace \"{workspace}\" of another state (workspace id \
+             {workspace_id}), not the state selected here (workspace id {}): apply it with the \
+             state it was made against, or plan again.",
+            ws.id
+        ),
+        false => bail!(
+            "{path} is a plan for workspace \"{workspace}\", but workspace \"{}\" is selected.",
+            ws.name
+        ),
+    }
+}
+
+/// [`read_plan_bytes`]; with the workspace's commitment `key`, the body's MAC is checked
+/// before anything in it is read (apply), and the file must name that key.
 fn read_plan_envelope(
     path: &str,
     data: Vec<u8>,
     origin: &mut Option<PlanOrigin>,
-) -> Result<(SavedPlan<executor::engine::PlanSummary>, Option<String>)> {
+    key: Option<(&state::commit_key::CommitKey, &state::models::Workspace)>,
+) -> Result<SavedPlan<executor::engine::PlanSummary>> {
     let data = state::crypto::open_file(state::crypto::FileKind::Plan, data)?;
     // Parse errors are not shown: serde's messages can quote values, which may be secrets.
     let file: PlanFile = serde_json::from_slice(&data).map_err(|_| {
@@ -339,6 +362,44 @@ fn read_plan_envelope(
         bail!(
             "{path}: integrity check failed: the plan file was modified or damaged after `oxid plan` wrote it. Re-run `oxid plan -out`."
         );
+    }
+    if let Some((key, ws)) = key {
+        // Another workspace's plan has another key: said as that (read only to refuse).
+        #[derive(serde::Deserialize)]
+        struct For {
+            workspace: String,
+            workspace_id: String,
+        }
+        if let Ok(f) = serde_json::from_str::<For>(&file.body) {
+            refuse_other_workspace(path, &f.workspace, &f.workspace_id, ws)?;
+        }
+        let stale = |why: &str| {
+            state::error::Refused::error(
+                "saved_plan_mismatch",
+                format!("Saved plan is stale: {why}. Plan again: `oxid plan -out={path}`."),
+            )
+        };
+        if key.made {
+            return Err(stale(
+                "the workspace's plan key changed since it was made (none was kept beside the \
+                 database: restored without its .plan-keys directory?)",
+            ));
+        }
+        if key.kid != file.commit_kid {
+            return Err(stale(
+                "the workspace's plan key changed since it was made (a rekey, or encryption \
+                 enabled or disabled)",
+            ));
+        }
+        if !state::commit_key::verify(&key.key, &[BODY_MAC, file.body.as_bytes()], &file.body_mac) {
+            return Err(state::error::Refused::error(
+                "plan_file_invalid",
+                format!(
+                    "{path} was changed after `oxid plan` wrote it (its MAC does not check): \
+                     plan again, `oxid plan -out={path}`. Nothing was applied."
+                ),
+            ));
+        }
     }
     *origin = Some(PlanOrigin {
         sha256: file.sha256.clone(),
@@ -392,7 +453,7 @@ fn read_plan_envelope(
     if let Some(origin) = origin {
         origin.made_by = saved.made_by.clone();
     }
-    Ok((saved, file.commit_kid))
+    Ok(saved)
 }
 
 /// The plan in `path` and the options it was made with (`origin`: the plan, once read), if it
@@ -430,7 +491,9 @@ pub(crate) fn saved_plan_for(
             ));
         }
     }
-    let (saved, commit_kid) = read_plan_envelope(path, data, origin)?;
+    let key = key.context("no plan commitment key for this workspace")?;
+    let saved = read_plan_envelope(path, data, origin, Some((key, ws)))?;
+    let key = &key.key;
     revision::allow_stale_writers(saved.allow_stale_for.clone());
     // An agent may not apply a human's override (a plan file is whoever wrote it's word).
     refuse_agent_override()?;
@@ -450,40 +513,9 @@ pub(crate) fn saved_plan_for(
             ),
         )
     };
-    if saved.workspace_id != ws.id {
-        // Same name: another state (another state directory or database).
-        match saved.workspace == ws.name {
-            true => bail!(
-                "{path} is a plan for workspace \"{}\" of another state (workspace id {}), not \
-                 the state selected here (workspace id {}): apply it with the state it was made \
-                 against, or plan again.",
-                saved.workspace,
-                saved.workspace_id,
-                ws.id
-            ),
-            false => bail!(
-                "{path} is a plan for workspace \"{}\", but workspace \"{}\" is selected.",
-                saved.workspace,
-                ws.name
-            ),
-        }
-    }
     if saved.destroy {
         bail!("{path} is a destroy plan: applying saved destroy plans is not supported yet. Run `oxid destroy`.");
     }
-    // The key it was made with: gone after a finished rekey, or encryption enabled or
-    // disabled since.
-    if key.is_some_and(|k| k.made) {
-        return Err(stale(
-            "the workspace's plan key (none was kept beside the database: restored without its \
-             .plan-keys directory?)",
-        ));
-    }
-    let Some(key) = key.filter(|k| k.kid == commit_kid).map(|k| &k.key) else {
-        return Err(stale(
-            "the workspace's plan key (a rekey, or encryption enabled or disabled)",
-        ));
-    };
     if !state::commit_key::verify(key, &[config_sha256.as_bytes()], &saved.config_sha256) {
         let now = variable_values(workspace)?;
         let same = |k: &str| match (saved.variables.get(k), now.get(k)) {
@@ -573,6 +605,7 @@ pub(crate) fn write(
     let file = PlanFile {
         format: PLAN_FILE_FORMAT.to_string(),
         sha256: sha256_hex(body.as_bytes()),
+        body_mac: state::commit_key::commit(&key.key, &[BODY_MAC, body.as_bytes()]),
         body,
         commit_kid: key.kid.clone(),
     };
