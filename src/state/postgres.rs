@@ -3569,6 +3569,7 @@ impl StateBackend for PostgresBackend {
             imported,
             skipped,
             warnings,
+            written: Written::default(),
         })
     }
 
@@ -3732,6 +3733,7 @@ impl StateBackend for PostgresBackend {
             updated: added,
             added,
             removed,
+            written: Written::default(),
         })
     }
 

@@ -11,6 +11,35 @@ use super::{text, Read, Settings};
 
 const DEFAULT_HOST: &str = "app.terraform.io";
 
+/// What an HCP workspace depends on that a migration does not move (design 0010, 6.1): read
+/// with GET only, never a variable's value.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct HcpDependencies {
+    pub organization: String,
+    pub workspace: String,
+    pub execution_mode: Option<String>,
+    pub agent_pool: Option<String>,
+    pub variables: Vec<HcpVariable>,
+    pub variable_sets: Vec<String>,
+    /// The source workspaces of inbound run triggers.
+    pub run_triggers: Vec<String>,
+}
+
+/// A workspace variable, without its value.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct HcpVariable {
+    pub name: String,
+    /// `terraform` or `env`.
+    pub category: String,
+    pub hcl: bool,
+    pub sensitive: bool,
+}
+
+/// The HCP dependencies of Terraform workspace `workspace` (GET only). Filled in by track R.
+pub async fn dependencies(_settings: &Settings, _workspace: &str) -> Result<HcpDependencies> {
+    Ok(HcpDependencies::default())
+}
+
 /// The HCP workspace name that Terraform workspace `workspace` reads: `cloud`'s `workspaces {
 /// name }` (TF_WORKSPACE must be unset or equal), `remote`'s `name` or `prefix` + workspace,
 /// or with `tags` / `project` the workspace itself.
@@ -153,6 +182,7 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
             state: None,
             source,
             notes,
+            version: None,
         });
     };
     let url = sv
@@ -205,6 +235,7 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
         state: Some(body).filter(|b| !b.trim().is_empty()),
         source,
         notes,
+        version: None,
     })
 }
 

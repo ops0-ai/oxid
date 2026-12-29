@@ -2178,6 +2178,7 @@ impl StateBackend for SqliteBackend {
             imported,
             skipped,
             warnings,
+            written: Written::default(),
         })
         })
         .await
@@ -2360,6 +2361,7 @@ impl StateBackend for SqliteBackend {
             updated: added,
             added,
             removed,
+            written: Written::default(),
         })
         })
         .await

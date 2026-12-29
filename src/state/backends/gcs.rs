@@ -98,6 +98,7 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
         state: state.filter(|s| !s.trim().is_empty()),
         source,
         notes: Vec::new(),
+        version: None,
     })
 }
 

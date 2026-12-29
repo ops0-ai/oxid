@@ -56,5 +56,6 @@ pub async fn read_in(settings: &Settings, workspace: &str, base: &Path) -> Resul
         state: state.filter(|s| !s.trim().is_empty()),
         source,
         notes: Vec::new(),
+        version: None,
     })
 }

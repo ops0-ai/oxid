@@ -39,6 +39,24 @@ pub struct Source {
     pub config_hash: Option<String>,
 }
 
+/// The version of a backend's state object (design 0010, 5.6), from the response its reader
+/// already gets: what the source watch compares.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceVersion {
+    /// s3 `GetObject` ETag; azurerm ETag; http ETag header if sent.
+    pub etag: Option<String>,
+    /// s3 `x-amz-version-id` when the bucket is versioned.
+    pub version_id: Option<String>,
+    /// gcs `x-goog-generation`.
+    pub generation: Option<String>,
+    /// HCP current-state-version `data.id`.
+    pub state_version_id: Option<String>,
+    /// Every backend: SHA-256 of the body read.
+    pub content_sha256: Option<String>,
+    pub lineage: Option<String>,
+    pub serial: Option<u64>,
+}
+
 impl Source {
     /// The source recorded in a run's `provenance_json`, if any.
     pub fn from_provenance(provenance: &serde_json::Value) -> Option<Source> {

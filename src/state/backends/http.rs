@@ -88,6 +88,7 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
         state,
         source,
         notes: Vec::new(),
+        version: None,
     })
 }
 

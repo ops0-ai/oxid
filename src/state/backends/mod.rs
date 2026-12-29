@@ -4,6 +4,8 @@
 
 use anyhow::{bail, Result};
 
+use super::source::SourceVersion;
+
 pub mod azurerm;
 pub mod gcs;
 pub mod http;
@@ -24,6 +26,34 @@ pub struct Read {
     pub source: String,
     /// What the caller must print (an HCP workspace's execution mode, say).
     pub notes: Vec<String>,
+    /// The version of the object read, where the backend says it (design 0010, 5.6).
+    pub version: Option<SourceVersion>,
+}
+
+/// What a credential probe found (`oxid migration assess -check-credentials`, design 0010,
+/// 6.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Ready,
+    Denied(String),
+    /// Not checked, or the answer did not tell (why).
+    Unchecked(String),
+}
+
+/// The version of the state object `workspace` holds in the `backend_type` backend, from its
+/// metadata alone where the backend has it (design 0010, 5.6). Filled in by track R.
+pub async fn version(
+    _backend_type: &str,
+    _settings: &Settings,
+    _workspace: &str,
+) -> Result<Option<SourceVersion>> {
+    Ok(None)
+}
+
+/// One read-only metadata call that tells whether these credentials may read the state
+/// (design 0010, 6.1). Filled in by track R.
+pub async fn probe(_backend_type: &str, _settings: &Settings, _workspace: &str) -> Result<Probe> {
+    Ok(Probe::Unchecked("not checked by this oxid".to_string()))
 }
 
 /// Read the state of `workspace` from the `backend_type` backend that `settings` configure

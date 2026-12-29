@@ -45,6 +45,7 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
         state: data.filter(|d| !d.trim().is_empty()),
         source: format!("pg {source} {schema}.states name={workspace}"),
         notes: Vec::new(),
+        version: None,
     })
 }
 

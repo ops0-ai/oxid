@@ -4478,6 +4478,7 @@ async fn import_in_run(
                 imported: r.updated,
                 skipped: 0,
                 warnings: Vec::new(),
+                written: r.written,
             }),
         false => (backend.import_tfstate(ws_id, state_json, Some(&run.id), holder)).await,
     };
