@@ -42,6 +42,7 @@ mod cty;
 mod dag;
 mod executor;
 mod hcl;
+mod migration;
 mod os_process;
 mod output;
 mod plan_file;
@@ -49,6 +50,7 @@ mod planner;
 mod private_fs;
 mod provenance;
 mod provider;
+mod recovery;
 mod revision;
 mod root_identity;
 mod state;
@@ -3704,7 +3706,7 @@ async fn adopt_backend_lineage(
     };
     if !force {
         let ours = String::from_utf8(export_tfstate(cli, backend, ws).await?)?;
-        if !same_content(&ours, &json) {
+        if !migration::fidelity::same_content(&ours, &json) {
             let why = format!(
                 "{} does not hold what `oxid state export` writes now (Terraform wrote it since, \
                  or oxid applied to workspace \"{}\" since the import)",
@@ -4061,7 +4063,9 @@ async fn refuse_backend_changed(
         _ => "oxid cannot compare its serial with the one it read".to_string(),
     };
     // Exactly what this export writes (pushed there before): nothing to lose.
-    if lineage == stored.lineage && ours.is_some_and(|ours| same_content(ours, &now)) {
+    if lineage == stored.lineage
+        && ours.is_some_and(|ours| migration::fidelity::same_content(ours, &now))
+    {
         return Ok(serial);
     }
     Err(refused(format!(
@@ -4070,52 +4074,6 @@ async fn refuse_backend_changed(
          \"{}\"",
         ws.name
     )))
-}
-
-/// Whether two Terraform states hold the same `resources` and `outputs`, as content: compared
-/// as JSON values with resources keyed by module, mode, type and name, instances by index key
-/// and deposed key, and each instance's `sensitive_attributes` and `dependencies` as sets. So
-/// the order a writer lists them in (OpenTofu writes `x[2]` before `x[10]`, oxid 0.11.2 did
-/// not) never makes equal states differ.
-fn same_content(a: &str, b: &str) -> bool {
-    content_of(a).is_some_and(|a| content_of(b).is_some_and(|b| a == b))
-}
-
-/// [`same_content`]'s canonical form of a state: `None` when it is not a state.
-fn content_of(json: &str) -> Option<(serde_json::Value, serde_json::Value)> {
-    use serde_json::Value;
-    let v: Value = serde_json::from_str(json).ok()?;
-    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    let sorted = |v: &mut Value| {
-        if let Some(items) = v.as_array_mut() {
-            items.sort_by_cached_key(|i| i.to_string());
-        }
-    };
-    let mut resources = serde_json::Map::new();
-    for r in v["resources"].as_array().into_iter().flatten() {
-        let mut r = r.clone();
-        let mut instances = serde_json::Map::new();
-        for mut i in r["instances"].as_array().cloned().unwrap_or_default() {
-            for field in ["sensitive_attributes", "dependencies"] {
-                if let Some(f) = i.get_mut(field) {
-                    sorted(f);
-                }
-            }
-            let key = format!("{}|{}", i["index_key"], i["deposed"]);
-            instances.insert(key, i);
-        }
-        if let Some(o) = r.as_object_mut() {
-            o.insert("instances".into(), Value::Object(instances));
-        }
-        let key = ["module", "mode", "type", "name"]
-            .map(|k| text(&r[k]))
-            .join("|");
-        resources.insert(key, r);
-    }
-    Some((
-        Value::Object(resources),
-        v.get("outputs").cloned().unwrap_or_default(),
-    ))
 }
 
 /// Whether `configured` (with this run's `-backend-config`) names what `stored` was read with:
@@ -7921,7 +7879,7 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>, backend_config: &[String]
                 let lineage = stored.and_then(|s| s.lineage);
                 if lineage.is_some()
                     && source.lineage == lineage
-                    && same_content(&ours, &state_json)
+                    && migration::fidelity::same_content(&ours, &state_json)
                 {
                     rollback = Some(id);
                 }
