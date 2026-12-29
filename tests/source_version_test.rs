@@ -67,6 +67,13 @@ fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A HEAD answer with the object's Content-Length: the stub writes the body after it, so the
+/// connection is closed (the client reads no body for HEAD and must not reuse it).
+fn head(status: u16, body: &str, mut h: Vec<(String, String)>) -> HeadersResponse {
+    h.push(("Connection".into(), "close".into()));
+    (status, "application/json", body.into(), h)
+}
+
 /// The body's version: SHA-256, lineage and serial.
 fn body_version(meta: SourceVersion) -> SourceVersion {
     SourceVersion {
@@ -110,10 +117,10 @@ fn s3_settings(url: &str) -> Settings {
 #[test]
 fn s3_reads_etag_and_version_id_and_the_watch_sends_only_head() {
     env();
-    let object = Arc::new(Mutex::new(Some(("\"e1\"", "v1"))));
+    let object = Arc::new(Mutex::new(Some(("\"e1\"", "v1", STATE))));
     let served = Arc::clone(&object);
     let stub = Stub::start_with_headers(move |r: &Request| -> HeadersResponse {
-        let Some((etag, vid)) = *served.lock().unwrap() else {
+        let Some((etag, vid, body)) = *served.lock().unwrap() else {
             return (
                 404,
                 "application/xml",
@@ -126,8 +133,8 @@ fn s3_reads_etag_and_version_id_and_the_watch_sends_only_head() {
         };
         let h = headers(&[("ETag", etag), ("x-amz-version-id", vid)]);
         match (r.method.as_str(), r.path.starts_with("/bkt/app.tfstate")) {
-            ("GET", true) => (200, "application/json", STATE.into(), h),
-            ("HEAD", true) => (200, "application/json", String::new(), h),
+            ("GET", true) => (200, "application/json", body.into(), h),
+            ("HEAD", true) => head(200, body, h),
             _ => (403, "application/xml", String::new(), Vec::new()),
         }
     });
@@ -149,11 +156,23 @@ fn s3_reads_etag_and_version_id_and_the_watch_sends_only_head() {
     let watch: Vec<String> = sent(&stub)[before..].to_vec();
     assert!(watch.iter().all(|r| r.starts_with("HEAD ")), "{watch:?}");
     // A Terraform write: another version id.
-    *object.lock().unwrap() = Some(("\"e2\"", "v2"));
+    *object.lock().unwrap() = Some(("\"e2\"", "v2", STATE));
     let v = block_on(backends::version("s3", &s, "default"))
         .unwrap()
         .unwrap();
     assert_eq!(v.version_id.as_deref(), Some("v2"));
+    // An empty object holds no state, by metadata as by a read.
+    *object.lock().unwrap() = Some(("\"e3\"", "v3", ""));
+    assert_eq!(
+        block_on(backends::version("s3", &s, "default")).unwrap(),
+        None
+    );
+    assert_eq!(
+        block_on(backends::read("s3", &s, "default"))
+            .unwrap()
+            .version,
+        None
+    );
     // Gone: no state, and still ready for a probe (NotFound counts as ready).
     *object.lock().unwrap() = None;
     assert_eq!(
@@ -208,10 +227,16 @@ fn gcs_reads_the_generation_and_the_watch_reads_metadata_only() {
                 STATE.into(),
                 headers(&[("x-goog-generation", "1700000000000042")]),
             ),
-            "/storage/v1/b/bkt/o/app%2Fdefault.tfstate?fields=generation" => (
+            "/storage/v1/b/bkt/o/app%2Fdefault.tfstate?fields=generation,size" => (
                 200,
                 "application/json",
-                r#"{"generation":"1700000000000042"}"#.into(),
+                r#"{"generation":"1700000000000042","size":"98"}"#.into(),
+                Vec::new(),
+            ),
+            "/storage/v1/b/bkt/o/app%2Fempty.tfstate?fields=generation,size" => (
+                200,
+                "application/json",
+                r#"{"generation":"5","size":"0"}"#.into(),
                 Vec::new(),
             ),
             _ => (
@@ -236,6 +261,10 @@ fn gcs_reads_the_generation_and_the_watch_reads_metadata_only() {
     );
     assert_eq!(
         block_on(backends::version("gcs", &s, "stage")).unwrap(),
+        None
+    );
+    assert_eq!(
+        block_on(backends::version("gcs", &s, "empty")).unwrap(),
         None
     );
     assert_eq!(
@@ -273,9 +302,9 @@ fn azurerm_etag_from_head_and_lock_metadata_alone_keeps_the_content() {
             ("GET", "/devstoreaccount1/tfstate/app.tfstate") => {
                 (200, "application/json", STATE.into(), h)
             }
-            ("HEAD", "/devstoreaccount1/tfstate/app.tfstate") => {
-                (200, "application/json", String::new(), h)
-            }
+            ("HEAD", "/devstoreaccount1/tfstate/app.tfstate") => head(200, STATE, h),
+            // OpenTofu's lock made an empty blob where there was none.
+            ("HEAD", "/devstoreaccount1/tfstate/app.tfstateenv:locked") => head(200, "", h),
             (_, p) if p.starts_with("/devstoreaccount1/tfstate/") => (
                 404,
                 "application/xml",
@@ -322,6 +351,10 @@ fn azurerm_etag_from_head_and_lock_metadata_alone_keeps_the_content() {
     assert_eq!(
         (again.content_sha256, again.lineage, again.serial),
         (first.content_sha256, first.lineage, first.serial)
+    );
+    assert_eq!(
+        block_on(backends::version("azurerm", &s, "locked")).unwrap(),
+        None
     );
     // Another workspace's blob is missing: no state, ready.
     assert_eq!(
@@ -442,11 +475,14 @@ fn hcp_state_version_id_and_the_watch_never_downloads() {
             .all(|r| r.starts_with("GET ") && !r.contains("_archivist")),
         "{watch:?}"
     );
-    // A deleted workspace holds no state; a token that cannot see it is denied.
-    assert_eq!(
-        block_on(backends::version("cloud", &at("tok", "gone"), "default")).unwrap(),
-        None
-    );
+    // A workspace that is gone (or not visible: HCP says 404 for both) is denied; a token
+    // that may not read it too.
+    let e = block_on(backends::version("cloud", &at("tok", "gone"), "default")).unwrap_err();
+    assert!(format!("{e:#}").contains("gone, or not visible"), "{e:#}");
+    assert!(matches!(
+        block_on(backends::probe("cloud", &at("tok", "gone"), "default")).unwrap(),
+        Probe::Denied(m) if m.contains("gone, or not visible")
+    ));
     let p = block_on(backends::probe(
         "cloud",
         &at("tok-SECRET-0XID", "ws"),
@@ -462,15 +498,24 @@ fn hcp_state_version_id_and_the_watch_never_downloads() {
 // ─── local and pg ───────────────────────────────────────────────────────────
 
 #[test]
-fn local_content_hash() {
+fn local_content_hash_relative_to_the_configuration() {
     env();
+    // The configuration's directory, not the working directory (`oxid -c <dir>`).
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("terraform.tfstate");
-    std::fs::write(&path, STATE).unwrap();
-    let s = settings(serde_json::json!({ "path": path.to_str().unwrap() }));
+    std::fs::write(dir.path().join("terraform.tfstate"), STATE).unwrap();
+    assert_ne!(std::env::current_dir().unwrap(), dir.path());
+    let s = Settings::new();
     assert_eq!(
-        block_on(backends::version("local", &s, "default")).unwrap(),
+        block_on(backends::version_in("local", &s, "default", dir.path())).unwrap(),
         Some(body_version(SourceVersion::default()))
+    );
+    let named = settings(serde_json::json!({ "path": "nested/x.tfstate" }));
+    std::fs::create_dir(dir.path().join("nested")).unwrap();
+    std::fs::write(dir.path().join("nested/x.tfstate"), STATE).unwrap();
+    assert!(
+        block_on(backends::version_in("local", &named, "default", dir.path()))
+            .unwrap()
+            .is_some()
     );
     assert_eq!(
         block_on(backends::probe("local", &s, "default")).unwrap(),
@@ -524,4 +569,66 @@ fn an_unsupported_backend_type_is_an_error() {
     let s = Settings::new();
     assert!(block_on(backends::probe("consul", &s, "default")).is_err());
     assert!(block_on(backends::version("consul", &s, "default")).is_err());
+}
+
+/// The watch's comparison (design 0010, 5.6), one row per case.
+#[test]
+fn same_object_follows_the_watch_table() {
+    let v = |f: &dyn Fn(&mut SourceVersion)| {
+        let mut v = SourceVersion::default();
+        f(&mut v);
+        v
+    };
+    let s = |x: &str| Some(x.to_string());
+    let full = |etag: &str, vid: Option<&str>, sha: &str| {
+        v(&|v| {
+            v.etag = s(etag);
+            v.version_id = vid.map(str::to_string);
+            v.content_sha256 = s(sha);
+            v.serial = Some(1);
+        })
+    };
+    // s3: the version id decides when both have one, whatever the ETag says.
+    let read = full("e1", Some("v1"), "c1");
+    assert_eq!(
+        read.same_object(&v(&|v| {
+            v.etag = s("e9");
+            v.version_id = s("v1")
+        })),
+        Some(true)
+    );
+    assert_eq!(
+        read.same_object(&v(&|v| {
+            v.etag = s("e1");
+            v.version_id = s("v2")
+        })),
+        Some(false)
+    );
+    // Unversioned s3 (or http): an equal ETag is the same object...
+    let read = full("e1", None, "c1");
+    assert_eq!(read.same_object(&v(&|v| v.etag = s("e1"))), Some(true));
+    // ...an ETag that changed is told only by the body (an azurerm lock changes the ETag).
+    assert_eq!(read.same_object(&v(&|v| v.etag = s("e2"))), None);
+    assert_eq!(read.same_object(&full("e2", None, "c1")), Some(true));
+    assert_eq!(read.same_object(&full("e2", None, "c2")), Some(false));
+    // gcs: the generation; HCP: the state version id.
+    let g = |x: &str| v(&|v| v.generation = s(x));
+    assert_eq!(g("1").same_object(&g("1")), Some(true));
+    assert_eq!(g("1").same_object(&g("2")), Some(false));
+    let h = |x: &str| v(&|v| v.state_version_id = s(x));
+    assert_eq!(h("sv-1").same_object(&h("sv-1")), Some(true));
+    assert_eq!(h("sv-1").same_object(&h("sv-2")), Some(false));
+    // pg, local, http without an ETag: the content hash.
+    let c = |x: &str| v(&|v| v.content_sha256 = s(x));
+    assert_eq!(c("c1").same_object(&c("c1")), Some(true));
+    assert_eq!(c("c1").same_object(&c("c2")), Some(false));
+    // Nothing in common: cannot tell.
+    assert_eq!(g("1").same_object(&c("c1")), None);
+    // A full read and a metadata call of one object: same, though `==` differs.
+    let read = SourceVersion {
+        generation: s("7"),
+        ..SourceVersion::of_body(STATE)
+    };
+    assert_ne!(read, g("7"));
+    assert_eq!(read.same_object(&g("7")), Some(true));
 }

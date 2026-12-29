@@ -81,11 +81,11 @@ fn hcp_dependencies_get_only_and_never_a_value() {
     std::env::set_var("OXID_TEST_PLAIN_HTTP", "1");
     std::env::remove_var("TF_WORKSPACE");
     let stub = mock();
-    let deps = block_on(dependencies(&settings(&stub, "tok"), "default")).unwrap();
+    let deps = block_on(dependencies("cloud", &settings(&stub, "tok"), "default")).unwrap();
     assert_eq!(deps.organization, "org");
     assert_eq!(deps.workspace, "app");
     assert_eq!(deps.execution_mode.as_deref(), Some("agent"));
-    assert_eq!(deps.agent_pool.as_deref(), Some("apool-7"));
+    assert_eq!(deps.agent_pool_id.as_deref(), Some("apool-7"));
     assert_eq!(
         deps.variables,
         [
@@ -118,7 +118,12 @@ fn hcp_dependencies_get_only_and_never_a_value() {
         "{requests:?}"
     );
     // A token that may not read the workspace: an error naming the status, not the token.
-    let e = block_on(dependencies(&settings(&stub, "tok-SECRET-0XID"), "default")).unwrap_err();
+    let e = block_on(dependencies(
+        "cloud",
+        &settings(&stub, "tok-SECRET-0XID"),
+        "default",
+    ))
+    .unwrap_err();
     let e = format!("{e:#}");
     assert!(e.contains("401") && !e.contains("SECRET"), "{e}");
 }

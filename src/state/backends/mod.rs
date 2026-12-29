@@ -53,11 +53,23 @@ pub(crate) enum Stat {
 /// source watch (design 0010, 5.6): from its metadata alone where the backend has such a call
 /// (s3 `HeadObject`, the gcs object's metadata, the azurerm blob's `HEAD`, HCP's current state
 /// version), else from the body read and hashed (http, pg, local). `None`: no state there.
-/// Within [`watch_timeout`].
+/// Within [`watch_timeout`]. A `local` state is read relative to the working directory: use
+/// [`version_in`] with the configuration's directory.
 pub async fn version(
     backend_type: &str,
     settings: &Settings,
     workspace: &str,
+) -> Result<Option<SourceVersion>> {
+    version_in(backend_type, settings, workspace, std::path::Path::new(".")).await
+}
+
+/// [`version`], a `local` state's files relative to `base` (the configuration's directory, as
+/// `local::read_in` reads them).
+pub async fn version_in(
+    backend_type: &str,
+    settings: &Settings,
+    workspace: &str,
+    base: &std::path::Path,
 ) -> Result<Option<SourceVersion>> {
     let settings = &effective(backend_type, settings.clone());
     let found = within(watch_timeout(), backend_type, settings, async {
@@ -68,7 +80,7 @@ pub async fn version(
             "remote" | "cloud" => remote::stat(backend_type, settings, workspace).await?,
             "http" => return Ok(http::read(settings, workspace).await?.version),
             "pg" => return Ok(pg::read(settings, workspace).await?.version),
-            "local" => return Ok(local::read(settings, workspace).await?.version),
+            "local" => return Ok(local::read_in(settings, workspace, base).await?.version),
             other => return Err(not_supported(other)),
         };
         match stat {
@@ -93,7 +105,7 @@ pub async fn probe(backend_type: &str, settings: &Settings, workspace: &str) -> 
             "s3" => s3::stat(settings, workspace).await?,
             "gcs" => gcs::stat(settings, workspace).await?,
             "azurerm" => azurerm::stat(settings, workspace).await?,
-            "remote" | "cloud" => remote::probe(backend_type, settings, workspace).await?,
+            "remote" | "cloud" => remote::stat(backend_type, settings, workspace).await?,
             "http" => return http::probe(settings).await,
             "pg" => return pg::probe(settings).await,
             // Files need no credentials.

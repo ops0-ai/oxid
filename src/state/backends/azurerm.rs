@@ -273,6 +273,9 @@ pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
     if text(settings, "key").is_none() {
         bail!("backend \"azurerm\": `key` is not set (in the block or -backend-config)");
     }
+    // shortcut: without `access_key`, `sas_token` or `use_azuread_auth`, each call lists the
+    // account key through Resource Manager (one more request per watch); cache it per process
+    // if the watch's cost shows.
     let container = Container::new(settings).await?;
     let blob = blob_name(settings, workspace);
     let source = container.shown(&blob);
@@ -281,7 +284,10 @@ pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
         .map_err(|e| e.without_url())
         .with_context(|| format!("backend \"azurerm\": reading {source} failed"))?;
     let code = (resp.headers().get("x-ms-error-code")).and_then(|v| v.to_str().ok());
+    let empty = (resp.headers().get(reqwest::header::CONTENT_LENGTH)).is_some_and(|v| v == "0");
     match resp.status().as_u16() {
+        // An empty blob (OpenTofu's lock makes one) holds no state, as `read` says.
+        200 if empty => Ok(Stat::Missing),
         200 => Ok(Stat::Found(SourceVersion {
             etag: etag(&resp),
             ..SourceVersion::default()

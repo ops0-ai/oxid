@@ -143,7 +143,7 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
 /// generation (design 0010, 5.6 and 6.1).
 pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
     let (bucket, source, mut url) = target(settings, workspace)?;
-    url.set_query(Some("fields=generation"));
+    url.set_query(Some("fields=generation,size"));
     let resp = get(settings, url, &source).await?;
     if resp.status().as_u16() != 200 {
         return not_read(resp, bucket, &source).await;
@@ -152,7 +152,10 @@ pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
         crate::provider::registry::read_json_capped(resp, crate::provider::registry::MAX_JSON)
             .await
             .with_context(|| format!("backend \"gcs\": the metadata of {source}"))?;
-    // The JSON API gives the generation (an int64) as a string.
+    // An empty object holds no state, as `read` says. The JSON API gives int64s as strings.
+    if meta["size"].as_str() == Some("0") {
+        return Ok(Stat::Missing);
+    }
     let generation = match &meta["generation"] {
         serde_json::Value::String(g) => g.clone(),
         serde_json::Value::Number(n) => n.to_string(),

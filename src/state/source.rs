@@ -40,7 +40,8 @@ pub struct Source {
 }
 
 /// The version of a backend's state object (design 0010, 5.6), from the response its reader
-/// already gets: what the source watch compares.
+/// already gets: what the source watch compares, with [`SourceVersion::same_object`] (`==`
+/// compares every field, so a full read's never equals a metadata call's).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourceVersion {
     /// s3 `GetObject` ETag; azurerm ETag; http ETag header if sent.
@@ -68,6 +69,24 @@ impl SourceVersion {
             serial,
             ..SourceVersion::default()
         }
+    }
+
+    /// Whether `now` is the same state object as `self` (design 0010, 5.6): by the s3 version
+    /// id when both have one, else the gcs generation, else the HCP state version id; else an
+    /// equal ETag is the same; else the content hash. `None` when these cannot tell: an ETag
+    /// that changed without both content hashes (an azurerm lock rewrites the blob's metadata,
+    /// a new ETag for the same state), or nothing in common. The caller then reads the body
+    /// and asks again.
+    pub fn same_object(&self, now: &SourceVersion) -> Option<bool> {
+        let both = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(a), Some(b)) => Some(a == b),
+            _ => None,
+        };
+        both(&self.version_id, &now.version_id)
+            .or_else(|| both(&self.generation, &now.generation))
+            .or_else(|| both(&self.state_version_id, &now.state_version_id))
+            .or_else(|| both(&self.etag, &now.etag).filter(|same| *same))
+            .or_else(|| both(&self.content_sha256, &now.content_sha256))
     }
 }
 

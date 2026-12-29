@@ -117,11 +117,15 @@ pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
     let (bucket, key) = target(settings, workspace)?;
     let client = client(settings).await?;
     match client.head_object().bucket(bucket).key(&key).send().await {
+        // An empty object holds no state, as `read` says.
+        Ok(h) if h.content_length() == Some(0) => Ok(Stat::Missing),
         Ok(h) => Ok(Stat::Found(SourceVersion {
             etag: h.e_tag().map(str::to_string),
             version_id: h.version_id().map(str::to_string),
             ..SourceVersion::default()
         })),
+        // A HEAD answer has no body, so the SDK says NotFound for any 404: a missing bucket is
+        // no state too (the watch's `source_gone`; a probe says ready, as for a missing key).
         Err(e) if e.as_service_error().is_some_and(|e| e.is_not_found()) => Ok(Stat::Missing),
         Err(aws_sdk_s3::error::SdkError::ServiceError(s))
             if matches!(s.raw().status().as_u16(), 401 | 403) =>
@@ -316,8 +320,8 @@ pub async fn workspaces(_settings: &Settings) -> Result<Vec<String>> {
 }
 
 #[cfg(not(feature = "aws"))]
-pub(super) async fn stat(settings: &Settings, _workspace: &str) -> Result<Stat> {
-    fetch(settings, "", "").await.map(|_| Stat::Missing)
+pub(super) async fn stat(_settings: &Settings, _workspace: &str) -> Result<Stat> {
+    Err(not_compiled())
 }
 
 #[cfg(not(feature = "aws"))]
@@ -326,11 +330,17 @@ async fn fetch(
     _bucket: &str,
     _key: &str,
 ) -> Result<Option<(String, SourceVersion)>> {
-    bail!(
+    Err(not_compiled())
+}
+
+/// The error of a build without the `aws` feature.
+#[cfg(not(feature = "aws"))]
+fn not_compiled() -> anyhow::Error {
+    anyhow::anyhow!(
         "S3 backend support is not compiled in.\n\
          Rebuild with: cargo build --features aws\n\
          Or import through tofu: `TF_WORKSPACE=<workspace> tofu state pull | oxid import tfstate -`"
-    );
+    )
 }
 
 /// Refuse the settings this reader does not take, with no I/O (design 0009, section 8): static
