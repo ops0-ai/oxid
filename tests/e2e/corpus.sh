@@ -35,6 +35,9 @@
 #   TOFU_BIN            OpenTofu binary (default: tofu), of CORPUS_REFERENCE's version
 #   CORPUS_REFERENCE    the reference: 1.11.5 (default; baseline tests/e2e/corpus-baseline.csv) or
 #                       1.12.x (tests/e2e/corpus-baseline-1.12.csv); TOFU_BIN must be that version
+#                       1.12.x leaves resource identity out of the comparison (#137, see
+#                       reference_gaps); corpus-baseline-1.12-changes.csv lists each case whose
+#                       bucket differs from the 1.11.5 baseline, and why
 #   E2E_PROVIDER_CACHE  oxid's shared providers dir (default ~/.cache/oxid-e2e/providers)
 #   TOFU_PLUGIN_CACHE   tofu's plugin cache (default ~/.cache/oxid-e2e/tofu-plugins)
 #   CORPUS_SRC          module checkouts, kept between runs (default ~/.cache/oxid-e2e/corpus-src)
@@ -415,6 +418,20 @@ case "${1:-}" in
     corpus_py selftest "$REPO/tests/e2e"; exit $? ;;
 esac
 
+# reference_gaps: the plan JSON (stdin) without what the reference writes and oxid does not yet,
+# a documented gap: OpenTofu 1.12's resource identity (#137): `identity` and
+# `identity_schema_version` of a resource (an object with address and mode), `after_identity`
+# and `before_identity` of a change. Unchanged for 1.11.
+reference_gaps() {
+  case "$CORPUS_REFERENCE" in
+    1.12.*) jq 'walk(if type == "object" and has("address") and has("mode")
+                     then del(.identity, .identity_schema_version) else . end
+                   | if type == "object" and has("actions")
+                     then del(.after_identity, .before_identity) else . end)' ;;
+    *) cat ;;
+  esac
+}
+
 # ─── one case, in two phases (each run by xargs, in its own process) ────────
 # init: every case, one at a time (provider caches are not safe for concurrent installs, and
 # the stub's answers, from every case's scan, are complete before any plan starts).
@@ -488,7 +505,8 @@ plan_case() {
     (cd "$t" && "${TMO[@]}" "${TOFU[@]}" show -json p) > "$w/tofu.plan.json" 2> "$w/tofu.show.log" || t_show=$?
     (cd "$o" && "${TMO[@]}" "$OXID_BIN" show --json p) > "$w/oxid.plan.json" 2> "$w/oxid.show.log" || o_show=$?
     [ "$o_show" = 142 ] && o_show=124
-    normalize "$w/tofu.plan.json" > "$w/tofu.norm.json"; normalize "$w/oxid.plan.json" > "$w/oxid.norm.json"
+    normalize "$w/tofu.plan.json" | reference_gaps > "$w/tofu.norm.json"
+    normalize "$w/oxid.plan.json" | reference_gaps > "$w/oxid.norm.json"
     json=$(same "$w/tofu.norm.json" "$w/oxid.norm.json" "$w/json.diff")
     [ "$t_show$o_show" = 00 ] || json="exit tofu $t_show oxid $o_show"
   fi
@@ -784,7 +802,7 @@ export AWS_ENDPOINT_URL="http://127.0.0.1:$STUB_PORT"
 
 # ─── run, then bucket ───────────────────────────────────────────────────────
 
-export ROOT CASES_FILE OXID_BIN TOFU_BIN TOFU_PLUGINS CACHE SRC CORPUS_TIMEOUT
+export ROOT CASES_FILE OXID_BIN TOFU_BIN TOFU_PLUGINS CACHE SRC CORPUS_TIMEOUT CORPUS_REFERENCE
 # shellcheck disable=SC2086  # one case per word
 printf '%s\n' $CASES | xargs -n 1 "$SELF" __init
 # shellcheck disable=SC2086
