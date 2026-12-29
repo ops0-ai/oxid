@@ -1586,7 +1586,9 @@ fn downgrade_refused(db: &Db) {
     let kid = p.query("SELECT kid FROM encryption_keys")[0]
         .clone()
         .unwrap();
-    p.exec("DELETE FROM encryption_keys");
+    // Without evidence: the runs' `details.kid` (every state-writing run of an encrypted
+    // workspace names its key) removed too, as on a workspace only 0.11.3 wrote.
+    p.exec("DELETE FROM encryption_keys; UPDATE runs SET provenance_json = NULL");
     let input = |n: &str| p.write("main.tf", &PLAIN_CONFIG.replace("INPUT", n));
     input("2");
     let out = p.ok(&["apply", "-auto-approve"]);
