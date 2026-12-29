@@ -120,6 +120,11 @@ fn retryable_from_the_status_never_the_text() {
     let text = status(Code::Unknown, "Unavailable: deadline exceeded, retry later");
     assert!(!retryable(&text));
     assert!(!retryable(&anyhow::anyhow!("Unavailable")));
+    // An apply past its deadline may have made the object: reconciled first, not retried.
+    let late = err(status(Code::DeadlineExceeded, "late")).classify("hashicorp/x", Stage::Apply);
+    assert!(!failure(late).retryable);
+    let late = err(status(Code::DeadlineExceeded, "late")).classify("hashicorp/x", Stage::Plan);
+    assert!(failure(late).retryable);
     for stage in [Stage::Schema, Stage::Upgrade, Stage::Close] {
         let f = failure(err(status(Code::Unavailable, "gone")).classify("hashicorp/x", stage));
         assert_eq!((f.stage, f.retryable), (stage, true));

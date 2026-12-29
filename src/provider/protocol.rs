@@ -1702,6 +1702,23 @@ impl ProviderConnection {
         Ok(())
     }
 
+    /// Whether the provider process has exited (crashed, if not stopped), without reaping it:
+    /// its pid stays this connection's until [`Self::stop`]. Off Unix: false (unknown).
+    pub fn exited(&self) -> bool {
+        let pid = *self.pid.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            // SAFETY: waitid(2) with WNOWAIT on our own unreaped child only reads its status; a
+            // zeroed siginfo_t is valid, and its si_signo stays 0 unless the child exited.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            let done = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+            return done == 0 && info.si_signo == libc::SIGCHLD;
+        }
+        let _ = pid;
+        false
+    }
+
     /// Normalize a managed resource object returned by the provider (null list/set/map
     /// blocks become empty), so stored, planned and refreshed states compare equal.
     /// `state` with null collection blocks made empty and its write-only attributes null, so

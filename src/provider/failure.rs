@@ -97,8 +97,21 @@ pub fn retryable(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `e` failed past a deadline (the provider's, or oxid's own RPC deadline).
+fn past_deadline(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        let rpc = c
+            .downcast_ref::<super::protocol::RpcError>()
+            .map(|r| r.code);
+        let status = c.downcast_ref::<tonic::Status>().map(|s| s.code());
+        rpc.or(status) == Some(tonic::Code::DeadlineExceeded)
+    })
+}
+
 /// Attach a [`ProviderFailure`] to the error of a call to `provider` at `stage`, once: an error
-/// classified already (an install failing a start) keeps its stage.
+/// classified already (an install failing a start) keeps its stage. An apply past its deadline
+/// is not retryable: the object may exist (its journal row stays), so it is reconciled
+/// (`oxid state pending`) before anything is tried again.
 pub trait Classify<T> {
     fn classify(self, provider: &str, stage: Stage) -> anyhow::Result<T>;
 }
@@ -113,7 +126,7 @@ impl<T> Classify<T> for anyhow::Result<T> {
                 provider: provider.to_string(),
                 address: None,
                 stage,
-                retryable: retryable(&e),
+                retryable: retryable(&e) && !(stage == Stage::Apply && past_deadline(&e)),
                 run_id: None,
             };
             e.context(failure)
@@ -129,6 +142,15 @@ pub fn locate(mut e: anyhow::Error, address: &str, run_id: Option<&str>) -> anyh
         if f.run_id.is_none() {
             f.run_id = run_id.map(String::from);
         }
+    }
+    e
+}
+
+/// A failure classified in `e` made not retryable: its provider process has exited (a crash:
+/// the gRPC status says unavailable, but a retry meets the same bug).
+pub fn crashed(mut e: anyhow::Error) -> anyhow::Error {
+    if let Some(f) = e.downcast_mut::<ProviderFailure>() {
+        f.retryable = false;
     }
     e
 }

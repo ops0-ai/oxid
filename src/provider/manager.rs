@@ -8,6 +8,22 @@ use tracing::{debug, info, Instrument};
 
 use super::cache::{ProviderCache, VerifiedProvider};
 use super::failure::{Classify, Stage};
+
+/// [`Classify::classify`] for a call on `conn` (instance `key`): not retryable once its
+/// provider process has exited.
+trait ClassifyOn<T> {
+    fn classify_on(self, conn: &ProviderConnection, key: &str, stage: Stage) -> Result<T>;
+}
+
+impl<T> ClassifyOn<T> for Result<T> {
+    fn classify_on(self, conn: &ProviderConnection, key: &str, stage: Stage) -> Result<T> {
+        let r = self.classify(instance_provider_source(key), stage);
+        r.map_err(|e| match conn.exited() {
+            true => super::failure::crashed(e),
+            false => e,
+        })
+    }
+}
 use super::install::{Installation, Location, Source};
 use super::lockfile::provider_address;
 use super::protocol::{FunctionResult, FunctionSignature, ProviderConnection, ProviderSchema};
@@ -877,8 +893,11 @@ impl ProviderManager {
             return Ok(());
         }
         let conn = self.connected(&key).await?;
-        (conn.validate_resource_config(type_name, config).await)
-            .classify(instance_provider_source(&key), Stage::Validate)
+        (conn.validate_resource_config(type_name, config).await).classify_on(
+            &conn,
+            &key,
+            Stage::Validate,
+        )
     }
 
     /// Execute a plan for a single resource.
@@ -912,7 +931,7 @@ impl ProviderManager {
             prior_private,
         )
         .await
-        .classify(instance_provider_source(&key), Stage::Plan)
+        .classify_on(&conn, &key, Stage::Plan)
     }
 
     /// Execute an apply for a single resource.
@@ -942,7 +961,7 @@ impl ProviderManager {
             planned_private,
         )
         .await
-        .classify(instance_provider_source(&key), Stage::Apply)
+        .classify_on(&conn, &key, Stage::Apply)
     }
 
     /// Read a resource's current state from the provider.
@@ -964,8 +983,11 @@ impl ProviderManager {
 
         let conn = self.connected(&key).await?;
 
-        (conn.read_resource(type_name, current_state, private).await)
-            .classify(instance_provider_source(&key), Stage::Read)
+        (conn.read_resource(type_name, current_state, private).await).classify_on(
+            &conn,
+            &key,
+            Stage::Read,
+        )
     }
 
     /// Upgrade a stored state written with schema `version` (UpgradeResourceState).
@@ -985,7 +1007,7 @@ impl ProviderManager {
 
         conn.upgrade_resource_state(type_name, version, raw_json)
             .await
-            .classify(instance_provider_source(&key), Stage::Upgrade)
+            .classify_on(&conn, &key, Stage::Upgrade)
     }
 
     /// Import an existing object by ID (ImportResourceState).
@@ -1002,8 +1024,7 @@ impl ProviderManager {
 
         let conn = self.connected(&key).await?;
 
-        (conn.import_resource(type_name, id).await)
-            .classify(instance_provider_source(&key), Stage::Import)
+        (conn.import_resource(type_name, id).await).classify_on(&conn, &key, Stage::Import)
     }
 
     /// Move a stored object of `source_type` (provider `source_provider`, a full address)
@@ -1040,7 +1061,8 @@ impl ProviderManager {
             target_type,
         )
         .await
-        .classify(instance_provider_source(&key), Stage::Upgrade)
+        // A stored object rewritten for another type, as an upgrade rewrites it for a schema.
+        .classify_on(&conn, &key, Stage::Upgrade)
     }
 
     /// Read a data source: its state, and the mark paths of the parts it reads as sensitive
@@ -1070,8 +1092,11 @@ impl ProviderManager {
 
         let conn = self.connected(&key).await?;
 
-        let read = (conn.read_data_source(type_name, config).await)
-            .classify(instance_provider_source(&key), Stage::Read)?;
+        let read = (conn.read_data_source(type_name, config).await).classify_on(
+            &conn,
+            &key,
+            Stage::Read,
+        )?;
         Ok((read, Vec::new()))
     }
 
@@ -1100,9 +1125,13 @@ impl ProviderManager {
     ) -> Result<crate::provider::protocol::OpenedEphemeral> {
         let key = self.instance_key(source)?;
         let conn = self.connected(&key).await?;
-        let named = instance_provider_source(&key);
-        (conn.validate_ephemeral(type_name, config).await).classify(named, Stage::Validate)?;
-        (conn.open_ephemeral(type_name, config).await).classify(named, Stage::Read)
+        (conn.validate_ephemeral(type_name, config).await).classify_on(
+            &conn,
+            &key,
+            Stage::Validate,
+        )?;
+        // Opening and renewing read the object, as `ReadDataSource` does: no stage of their own.
+        (conn.open_ephemeral(type_name, config).await).classify_on(&conn, &key, Stage::Read)
     }
 
     /// RenewEphemeralResource (see [`crate::provider::protocol::ProviderConnection::renew_ephemeral`]).
@@ -1114,8 +1143,7 @@ impl ProviderManager {
     ) -> Result<(Option<std::time::SystemTime>, Option<Vec<u8>>)> {
         let key = self.instance_key(source)?;
         let conn = self.connected(&key).await?;
-        (conn.renew_ephemeral(type_name, private).await)
-            .classify(instance_provider_source(&key), Stage::Read)
+        (conn.renew_ephemeral(type_name, private).await).classify_on(&conn, &key, Stage::Read)
     }
 
     /// CloseEphemeralResource.
@@ -1127,8 +1155,7 @@ impl ProviderManager {
     ) -> Result<()> {
         let key = self.instance_key(source)?;
         let conn = self.connected(&key).await?;
-        (conn.close_ephemeral(type_name, private).await)
-            .classify(instance_provider_source(&key), Stage::Close)
+        (conn.close_ephemeral(type_name, private).await).classify_on(&conn, &key, Stage::Close)
     }
 
     /// Get the schema for a specific resource type.
@@ -1232,7 +1259,7 @@ impl ProviderManager {
 
         let mut conns = self.connections.write().await;
         if let Some(conn) = conns.remove(&key) {
-            (conn.stop().await).classify(instance_provider_source(&key), Stage::Close)?;
+            (conn.stop().await).classify_on(&conn, &key, Stage::Close)?;
         }
         Ok(())
     }
