@@ -466,7 +466,15 @@ resource "terraform_data" "a" {{
         "{plan}"
     );
 
-    let p = Project::new(db, &config("1", "true"));
+    // A fresh database: the open op above quarantines the address in this one.
+    let fresh = match db {
+        Db::Sqlite => Db::Sqlite,
+        Db::Pg { url, .. } => Db::Pg {
+            url: url.clone(),
+            schema: format!("oxid_t_{}", uuid::Uuid::new_v4().simple()),
+        },
+    };
+    let p = Project::new(&fresh, &config("1", "true"));
     ok(p.apply(&[]));
     p.write(&config("2", "exit 1"));
     let out = fails(p.apply(&[]));
