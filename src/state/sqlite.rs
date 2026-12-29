@@ -3245,7 +3245,6 @@ fn copy_table(src: &Connection, dst: &Connection, table: &str, rows: bool) -> ru
     let names: Vec<String> = src
         .prepare(&format!("SELECT * FROM main.{} LIMIT 0", quote(table)))?
         .column_names()
-        .into_iter()
         .map(str::to_string)
         .collect();
     let read: Vec<String> = (names.iter())

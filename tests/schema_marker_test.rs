@@ -230,10 +230,12 @@ async fn read_only_backend_refuses_every_write() {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(&format!(
         "INSERT INTO schema_migrations VALUES ({NEXT}, 'x'); \
-         INSERT INTO schema_version VALUES ({NEXT}, 'x', '{}')",
+         INSERT INTO schema_version VALUES ({NEXT}, 'x', '{}'); \
+         DROP TABLE IF EXISTS migration_records",
         marker(this(), &next_patch())
     ))
     .unwrap();
+    // The writer's open above made the side table; the read-only open must not remake it.
     let b = SqliteBackend::open(path).unwrap();
     b.initialize().await.unwrap();
     refuses_writes(&b, &ws).await;
