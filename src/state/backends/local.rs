@@ -45,9 +45,11 @@ pub async fn read_in(settings: &Settings, workspace: &str, base: &Path) -> Resul
     }
     let path = base.join(state_path(settings, workspace));
     let source = path.display().to_string();
-    let state = match path.is_file() {
+    let is_file = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file());
+    let state = match is_file {
         true => Some(
-            std::fs::read_to_string(&path).with_context(|| format!("Failed to read {source}"))?,
+            (tokio::fs::read_to_string(&path).await)
+                .with_context(|| format!("Failed to read {source}"))?,
         ),
         false => None,
     };

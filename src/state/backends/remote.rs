@@ -19,7 +19,8 @@ pub struct HcpDependencies {
     pub organization: String,
     pub workspace: String,
     pub execution_mode: Option<String>,
-    pub agent_pool: Option<String>,
+    /// The agent pool's id (its name needs another GET).
+    pub agent_pool_id: Option<String>,
     pub variables: Vec<HcpVariable>,
     pub variable_sets: Vec<String>,
     /// The source workspaces of inbound run triggers.
@@ -36,14 +37,19 @@ pub struct HcpVariable {
     pub sensitive: bool,
 }
 
-/// The HCP dependencies of Terraform workspace `workspace` (design 0010, 6.1), GET only,
+/// The HCP dependencies of Terraform workspace `workspace` of a `backend_type` (`remote` or
+/// `cloud`) backend (design 0010, 6.1), GET only,
 /// within [`super::reader_timeout`]: its execution mode and agent pool, its variables (name,
 /// category, `hcl`, `sensitive`: the answer's values are never deserialized, so never kept or
 /// shown), its variable sets, and the source workspaces of its inbound run triggers.
-pub async fn dependencies(settings: &Settings, workspace: &str) -> Result<HcpDependencies> {
-    let settings = &super::effective("remote", settings.clone());
-    super::deadline("remote", settings, async {
-        let hcp = Hcp::new("remote", settings, workspace)?;
+pub async fn dependencies(
+    backend_type: &str,
+    settings: &Settings,
+    workspace: &str,
+) -> Result<HcpDependencies> {
+    let settings = &super::effective(backend_type, settings.clone());
+    super::deadline(backend_type, settings, async {
+        let hcp = Hcp::new(backend_type, settings, workspace)?;
         let ws = hcp.workspace().await?;
         let id = workspace_id(&ws)?;
         let text = |p: &str| ws.pointer(p).and_then(|v| v.as_str()).map(str::to_string);
@@ -58,7 +64,7 @@ pub async fn dependencies(settings: &Settings, workspace: &str) -> Result<HcpDep
             organization: hcp.org.clone(),
             workspace: hcp.name.clone(),
             execution_mode: text("/data/attributes/execution-mode"),
-            agent_pool: text("/data/relationships/agent-pool/data/id"),
+            agent_pool_id: text("/data/relationships/agent-pool/data/id"),
             variables: (variables.into_iter())
                 .map(|v| HcpVariable {
                     name: v.key,
@@ -274,14 +280,9 @@ impl Hcp {
         )
     }
 
-    /// The workspace's metadata, `None` when there is none (or the token may not see it).
-    async fn find_workspace(&self) -> Result<Option<Value>> {
-        api_get(&self.client, &self.workspace_url(), &self.token).await
-    }
-
     /// The workspace's metadata.
     async fn workspace(&self) -> Result<Value> {
-        self.find_workspace().await?.with_context(|| {
+        (api_get(&self.client, &self.workspace_url(), &self.token).await?).with_context(|| {
             format!(
                 "HCP workspace \"{}\" not found in organization \"{}\" on {}",
                 self.name, self.org, self.host
@@ -289,14 +290,41 @@ impl Hcp {
         })
     }
 
-    /// The workspace's current state version's metadata (never its body), `None`: no state.
-    async fn current_state_version(&self, ws: &Value) -> Result<Option<Value>> {
-        let url = format!(
+    /// The URL of the workspace's current state version (its metadata, not its body).
+    fn state_version_url(&self, ws: &Value) -> Result<String> {
+        Ok(format!(
             "{}/api/v2/workspaces/{}/current-state-version",
             self.base,
             enc(workspace_id(ws)?)
-        );
-        api_get(&self.client, &url, &self.token).await
+        ))
+    }
+
+    /// The workspace's current state version's metadata (never its body), `None`: no state.
+    async fn current_state_version(&self, ws: &Value) -> Result<Option<Value>> {
+        api_get(&self.client, &self.state_version_url(ws)?, &self.token).await
+    }
+
+    /// GET `url`: its JSON, not found, or refused (401, 403); another status is an error.
+    async fn answer(&self, url: &str) -> Result<Answer> {
+        let resp = api_send(&self.client, url, &self.token).await?;
+        let status = resp.status();
+        match status.as_u16() {
+            404 => Ok(Answer::NotFound),
+            401 | 403 => Ok(Answer::Refused(
+                refused(url, status).map_or_else(String::new, |e| e.to_string()),
+            )),
+            _ => match refused(url, status) {
+                Some(e) => Err(e),
+                None => Ok(Answer::Found(
+                    crate::provider::registry::read_json_capped(
+                        resp,
+                        crate::provider::registry::MAX_JSON,
+                    )
+                    .await
+                    .with_context(|| format!("GET {url}: not JSON"))?,
+                )),
+            },
+        }
     }
 
     /// Every item of the list at `/api/v2/<path>` (a query allowed), its attributes as `T`.
@@ -355,20 +383,39 @@ pub async fn metadata(
     Ok((ws, sv))
 }
 
-/// The id of the workspace's current state version (design 0010, 5.6), without the state
-/// body: a workspace with none, or none at all, holds no state.
+/// The id of the workspace's current state version (design 0010, 5.6 and 6.1), from two
+/// metadata GETs, never the state body: the workspace and its current state version. A
+/// workspace that is not there (deleted, or not visible to this token: HCP answers both with
+/// 404) or a refused GET is denied; a workspace with no state version holds no state.
 pub(super) async fn stat(backend_type: &str, settings: &Settings, workspace: &str) -> Result<Stat> {
     let hcp = Hcp::new(backend_type, settings, workspace)?;
-    let Some(ws) = hcp.find_workspace().await? else {
-        return Ok(Stat::Missing);
+    let ws = match hcp.answer(&hcp.workspace_url()).await? {
+        Answer::Found(ws) => ws,
+        Answer::NotFound => {
+            return Ok(Stat::Denied(format!(
+                "HCP workspace \"{}\" in organization \"{}\" on {} is gone, or not visible to \
+                 this token",
+                hcp.name, hcp.org, hcp.host
+            )))
+        }
+        Answer::Refused(why) => return Ok(Stat::Denied(why)),
     };
-    Ok(match hcp.current_state_version(&ws).await? {
-        Some(sv) => Stat::Found(SourceVersion {
+    Ok(match hcp.answer(&hcp.state_version_url(&ws)?).await? {
+        Answer::Found(sv) => Stat::Found(SourceVersion {
             state_version_id: Some(state_version_id(&sv)?),
             ..SourceVersion::default()
         }),
-        None => Stat::Missing,
+        Answer::NotFound => Stat::Missing,
+        Answer::Refused(why) => Stat::Denied(why),
     })
+}
+
+/// What a metadata GET answered.
+enum Answer {
+    Found(Value),
+    NotFound,
+    /// 401 or 403 (why).
+    Refused(String),
 }
 
 /// A state version answer's id.
@@ -377,28 +424,6 @@ fn state_version_id(sv: &Value) -> Result<String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .context("the state version response has no id")
-}
-
-/// `GET` of the workspace (design 0010, 6.1): HCP answers 404 for a workspace the token may
-/// not see, so that is denied too.
-pub(super) async fn probe(
-    backend_type: &str,
-    settings: &Settings,
-    workspace: &str,
-) -> Result<Stat> {
-    let hcp = Hcp::new(backend_type, settings, workspace)?;
-    let url = hcp.workspace_url();
-    let status = api_send(&hcp.client, &url, &hcp.token).await?.status();
-    Ok(match status.as_u16() {
-        // Readable: whether it holds state is not asked.
-        200 => Stat::Found(SourceVersion::default()),
-        401 | 403 | 404 => Stat::Denied(format!(
-            "GET {url} returned {status}: HCP workspace \"{}\" does not exist in organization \
-             \"{}\", or the token cannot read it",
-            hcp.name, hcp.org
-        )),
-        _ => bail!("GET {url} returned {status}"),
-    })
 }
 
 pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> Result<Read> {
