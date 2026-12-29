@@ -612,7 +612,7 @@ async fn plan_key_storage() {
     let db = Db::pg(&url, "plankey").await;
     let ws = db.b.create_workspace("prod").await.unwrap();
     // Functions older than version 4 have no `oxid_plan_key`: `plan -out` is told to migrate.
-    db.exec("", "DROP FUNCTION IF EXISTS oxid_plan_key(text)")
+    db.exec("", "DROP FUNCTION IF EXISTS oxid_plan_key(text, bytea)")
         .await
         .unwrap();
     let err = db.b.plan_key(&ws).await.unwrap_err();

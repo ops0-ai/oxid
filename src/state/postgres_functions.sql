@@ -597,6 +597,10 @@ BEGIN
   IF jsonb_typeof(ops) IS DISTINCT FROM 'array' THEN
     RAISE EXCEPTION USING ERRCODE = 'OXW04', MESSAGE = 'ops must be a JSON array';
   END IF;
+  PERFORM @S@.oxid__note_client(ws);
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(ops) e
+             WHERE e.value->>'op' IS DISTINCT FROM 'journal_clear') THEN -- clears always pass
+    PERFORM @S@.oxid__migration_guard(ws, run_id, holder); END IF;
   IF NOT EXISTS (SELECT 1 FROM @S@.workspaces w WHERE w.id = ws) THEN
     IF scoped THEN
       PERFORM @S@.oxid__refuse_scope(ws, NULL::text);
@@ -797,6 +801,8 @@ DECLARE
   wsname text := (SELECT w.name FROM @S@.workspaces w WHERE w.id = ws);
 BEGIN
   PERFORM @S@.oxid__guard();
+  PERFORM @S@.oxid__note_client(ws);
+  PERFORM @S@.oxid__migration_guard(ws, run_id, holder);
   FOR op IN SELECT e.value FROM jsonb_array_elements(ops) WITH ORDINALITY e ORDER BY e.ordinality
   LOOP
     mp := COALESCE(op->>'module_path', '');
@@ -1164,6 +1170,8 @@ DECLARE
   n integer;
 BEGIN
   PERFORM @S@.oxid__guard();
+  PERFORM @S@.oxid__note_client(ws);
+  PERFORM @S@.oxid__migration_guard(ws, NULL::text, NULL::text);
   IF NOT @S@.oxid__unscoped() THEN
     IF NOT @S@.oxid__in_scope(ws, NULL::text, true) THEN
       RAISE EXCEPTION USING ERRCODE = 'OXW06',
@@ -1262,6 +1270,8 @@ DECLARE
   scoped boolean := NOT @S@.oxid__unscoped();
 BEGIN
   PERFORM @S@.oxid__guard();
+  PERFORM @S@.oxid__note_client(ws);
+  PERFORM @S@.oxid__migration_guard(ws, run_id, holder);
   IF scoped AND NOT @S@.oxid__in_scope(ws, NULL::text) THEN
     PERFORM @S@.oxid__refuse_scope(ws, NULL::text);
   END IF;

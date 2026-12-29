@@ -677,6 +677,22 @@ impl PostgresBackend {
         .fetch_one(&self.pool)
         .await?;
         self.login_writes.store(writes, Ordering::Relaxed);
+        // Best effort: a warning, never a failed open.
+        let missing = match self.pool.acquire().await {
+            Ok(mut conn) => roles::planners_missing(&mut conn, &self.schema).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Ok(missing) = missing {
+            if !missing.is_empty() {
+                eprintln!(
+                    "warning: the plan-only group of schema {} may not run {}: `plan -out` by \
+                     its logins fails until an administrator runs `oxid state grant-writer \
+                     -plan-only` with this oxid, which grants them",
+                    self.schema,
+                    missing.join(", ")
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2216,7 +2232,7 @@ impl StateBackend for PostgresBackend {
         self.writable()?;
         sqlx::query(&format!(
             "SELECT {}($1)",
-            self.function("oxid_delete_workspace")
+            self.function("oxid_delete_workspace_v4")
         ))
         .bind(name)
         .execute(&self.pool)
