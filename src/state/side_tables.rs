@@ -57,16 +57,23 @@ CREATE TABLE IF NOT EXISTS migration_records (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_migration_records_active
     ON migration_records(workspace_id) WHERE active = 1;
+CREATE TRIGGER IF NOT EXISTS migration_records_keep_workspace
+    BEFORE DELETE ON workspaces
+    WHEN EXISTS (SELECT 1 FROM migration_records WHERE workspace_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'workspace has an oxid migration record: delete it with oxid 0.11.4 or later');
+END;
 ";
 
 // RESTRICT, not CASCADE, on migration_records: 0.11.3's `workspace delete` would otherwise drop
-// an active record with its workspace (design 0010, 5.1). `client` is '' when the write carried
-// no `oxid.client` (a primary key column cannot be NULL).
+// an active record with its workspace (design 0010, 5.1); on SQLite a trigger says why first.
+// `client` is '' when the write carried no `oxid.client` (a primary key column cannot be NULL).
 #[cfg(feature = "postgres")]
 const POSTGRES_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS migration_records (
         id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
+        workspace_id TEXT NOT NULL
+            CONSTRAINT migration_records_workspace_fk REFERENCES workspaces(id) ON DELETE RESTRICT,
         state TEXT NOT NULL,
         active BOOLEAN NOT NULL,
         source_json JSONB NOT NULL,
@@ -120,7 +127,7 @@ pub(super) async fn create_postgres(tx: &mut sqlx::PgConnection, _schema: &str) 
 /// to its fence: refuses a write while the workspace's record is `hand_back_pending` or
 /// `source_written` and `holder`'s locks were taken after it moved there (or it holds none).
 /// The run is `run_id`, or else the holder's single running run; a run that cannot be told is
-/// refused. Its callers skip journal clears, which are always allowed.
+/// refused. Journal clears are always allowed, so the clear paths do not call it.
 pub(super) fn sqlite_guard(
     tx: &Connection,
     workspace_id: &str,
@@ -146,6 +153,8 @@ pub(super) fn sqlite_guard(
     let Some((id, state, changed_at)) = record else {
         return Ok(());
     };
+    // A run id that names no run of the workspace, like an unknown run, gets no exemption and
+    // is refused: the guard fails closed.
     let operation: Option<String> = match run_id {
         Some(run) => tx
             .query_row(
@@ -270,6 +279,31 @@ fn check_edge(from: &str, to: &str) -> Result<()> {
     Err(transition_refused(from, to))
 }
 
+/// A record stays active until it ends: `aborted`, `source_owned` or `retired`.
+fn active_in(state: MigrationState) -> bool {
+    !matches!(
+        state,
+        MigrationState::Aborted | MigrationState::SourceOwned | MigrationState::Retired
+    )
+}
+
+/// What both backends check before a put: a new record starts `assessed` (the only edge out of
+/// none, design 0010, 5.2), and `active` is what the state says.
+fn check_put(row: &MigrationRecordRow, expected: Option<i64>) -> Result<()> {
+    let state = parse_state(&row.state)?;
+    if expected.is_none() && state != MigrationState::Assessed {
+        return Err(transition_refused("none", &row.state));
+    }
+    anyhow::ensure!(
+        row.active == active_in(state),
+        "a migration record in {} is {}active, not {}active",
+        row.state,
+        if active_in(state) { "" } else { "in" },
+        if row.active { "" } else { "in" },
+    );
+    Ok(())
+}
+
 const RECORD_COLUMNS: &str = "id, workspace_id, state, active, source_json, attestation_json,
     verify_json, last_event_run_id, last_event_at, created_at, updated_at, state_changed_at,
     version";
@@ -300,6 +334,7 @@ fn put_sqlite(
     row: &MigrationRecordRow,
     expected: Option<i64>,
 ) -> Result<i64> {
+    check_put(row, expected)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = SqliteBackend::now();
     let stored: Option<(String, i64)> = tx
@@ -311,7 +346,6 @@ fn put_sqlite(
         .optional()?;
     let version = match (expected, stored) {
         (None, None) => {
-            parse_state(&row.state)?;
             let inserted = tx.execute(
                 &format!(
                     "INSERT INTO migration_records ({RECORD_COLUMNS})
@@ -386,37 +420,39 @@ fn put_sqlite(
 }
 
 /// The SQL condition of an encryption event run (design 0010, 12.1): a `plan` run whose
-/// provenance has `encryption_event`, or a disable run.
+/// provenance has an `encryption_event` with a `kind`, or a disable run.
 const ENCRYPTION_EVENT_SQLITE: &str = "workspace_id = ?1 AND status = ?2 AND (
     (operation = ?3 AND json_valid(provenance_json)
-        AND json_type(provenance_json, '$.encryption_event') IS NOT NULL)
+        AND json_type(provenance_json, '$.encryption_event.kind') = 'text')
     OR operation IN (?4, ?5))";
 
-/// The event of a run found by the encryption event query.
+/// The event of a run found by the encryption event query (which a `plan` run passes only with
+/// a `kind`).
 fn encryption_event(
     run_id: String,
     at: String,
     operation: &str,
     provenance: Option<&str>,
-) -> EncryptionEvent {
+) -> Result<EncryptionEvent> {
     let p: serde_json::Value = provenance
         .and_then(|p| serde_json::from_str(p).ok())
         .unwrap_or_default();
     let event = &p["encryption_event"];
     let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
     match operation {
-        PLAN_OPERATION => EncryptionEvent {
-            kind: text(&event["kind"]).unwrap_or_default(),
+        PLAN_OPERATION => Ok(EncryptionEvent {
+            kind: text(&event["kind"])
+                .with_context(|| format!("encryption event run {run_id} names no kind"))?,
             kid: text(&event["kid"]),
             run_id,
             at,
-        },
-        _ => EncryptionEvent {
+        }),
+        _ => Ok(EncryptionEvent {
             kind: operation.to_string(),
             kid: text(&p["kid"]),
             run_id,
             at,
-        },
+        }),
     }
 }
 
@@ -516,9 +552,11 @@ impl SqliteBackend {
                    AND json_type(provenance_json, ?2) IS NOT NULL
                  ORDER BY started_at DESC LIMIT ?3"
             ))?;
+            // The column after RUN_COLUMNS.
+            let entry = RUN_COLUMNS.split(',').count();
             let rows = stmt
                 .query_map(params![ws, path, limit as i64], |r| {
-                    Ok((run_from_row(r)?, r.get::<_, String>(13)?))
+                    Ok((run_from_row(r)?, r.get::<_, String>(entry)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
@@ -611,7 +649,9 @@ impl SqliteBackend {
                     },
                 )
                 .optional()?;
-            Ok(found.map(|(id, at, op, p)| encryption_event(id, at, &op, p.as_deref())))
+            found
+                .map(|(id, at, op, p)| encryption_event(id, at, &op, p.as_deref()))
+                .transpose()
         })
         .await
     }
@@ -677,12 +717,17 @@ fn sqlstate(e: &sqlx::Error) -> Option<String> {
     e.as_database_error()?.code().map(|c| c.into_owned())
 }
 
-/// A missing side table or function (42P01, 42883): a database no 0.11.4 writer opened.
-/// Permission denied (42501) is an error, never "nothing stored".
+/// An undefined table or function (42P01, 42883), which may be the side table or function
+/// itself or something a function body uses: [`PostgresBackend::side_absent`] tells which.
 #[cfg(feature = "postgres")]
-fn is_missing(e: &sqlx::Error) -> bool {
+fn is_undefined(e: &sqlx::Error) -> bool {
     matches!(sqlstate(e).as_deref(), Some("42P01" | "42883"))
 }
+
+/// The signature of the sightings read S2's version 4 functions provide (design 0010, 5.5):
+/// SECURITY DEFINER after `setup-roles`, since `client_sightings` is private then.
+#[cfg(feature = "postgres")]
+const OLDER_CLIENT_SEEN: &str = "oxid_older_client_seen(text, double precision)";
 
 /// What a side-table write function's refusal means: `OXW11` the record changed, `OXW12` a
 /// disallowed edge (detail `{from, to}`), a unique violation a second active record, a missing
@@ -741,9 +786,34 @@ impl PostgresBackend {
         .await;
         match read {
             Ok(v) => v.map(record_from_jsonb).transpose(),
-            Err(e) if is_missing(&e) => Ok(None),
+            Err(e)
+                if is_undefined(&e)
+                    && self
+                        .side_absent("oxid_migration_record(text)", "migration_records")
+                        .await? =>
+            {
+                Ok(None)
+            }
+            Err(e) if sqlstate(&e).as_deref() == Some("42501") => Err(e).context(format!(
+                "This database login may not read the migration record: it needs EXECUTE on \
+                 {} (and SELECT on {}.migration_records before `oxid state setup-roles`), \
+                 granted as on resources; `oxid state migrate` with this oxid copies the grants",
+                self.function("oxid_migration_record(text)"),
+                self.schema
+            )),
             Err(e) => Err(e).context("Failed to read the workspace's migration record"),
         }
+    }
+
+    /// Whether `function` (a signature) or `table` is missing from oxid's schema: a database no
+    /// 0.11.4 writer opened, which stores nothing (design 0010, 4.4).
+    async fn side_absent(&self, function: &str, table: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT to_regprocedure($1) IS NULL OR to_regclass($2) IS NULL")
+            .bind(self.function(function))
+            .bind(format!("{}.{table}", self.schema))
+            .fetch_one(&self.pool)
+            .await
+            .context("Failed to look up oxid's side tables")
     }
 
     pub(super) async fn side_put_migration_record(
@@ -751,6 +821,7 @@ impl PostgresBackend {
         row: &MigrationRecordRow,
         expected_version: Option<i64>,
     ) -> Result<i64> {
+        check_put(row, expected_version)?;
         sqlx::query_scalar::<_, i64>(&format!(
             "SELECT {}($1, $2, $3)",
             self.function("oxid_put_migration_record")
@@ -779,7 +850,8 @@ impl PostgresBackend {
         .bind(workspace_id)
         .bind(since_secs as f64)
         .fetch_all(&self.pool)
-        .await?;
+        .await
+        .context("Failed to read the workspace's recent runners")?;
         rows.iter()
             .map(|r| {
                 use sqlx::Row;
@@ -799,19 +871,26 @@ impl PostgresBackend {
         workspace_id: &str,
         since_secs: u64,
     ) -> Result<Vec<ClientSighting>> {
-        let rows = sqlx::query(
-            "SELECT db_user, client, last_seen FROM client_sightings
-             WHERE workspace_id = $1
-               AND last_seen >= clock_timestamp() - make_interval(secs => $2)
+        let function = OLDER_CLIENT_SEEN.split('(').next().unwrap_or_default();
+        let rows = sqlx::query(&format!(
+            "SELECT db_user, client, last_seen FROM {}($1, $2)
              ORDER BY last_seen DESC, db_user, client",
-        )
+            self.function(function)
+        ))
         .bind(workspace_id)
         .bind(since_secs as f64)
         .fetch_all(&self.pool)
         .await;
         let rows = match rows {
-            Err(e) if is_missing(&e) => return Ok(Vec::new()),
-            r => r?,
+            Err(e)
+                if is_undefined(&e)
+                    && self
+                        .side_absent(OLDER_CLIENT_SEEN, "client_sightings")
+                        .await? =>
+            {
+                return Ok(Vec::new())
+            }
+            r => r.context("Failed to read older oxid clients' sightings")?,
         };
         rows.iter()
             .map(|r| {
@@ -843,7 +922,8 @@ impl PostgresBackend {
         .bind(key)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
-        .await?;
+        .await
+        .with_context(|| format!("Failed to read the workspace's runs with {key}"))?;
         rows.iter()
             .map(|r| {
                 use sqlx::Row;
@@ -870,7 +950,8 @@ impl PostgresBackend {
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)
-        .await?;
+        .await
+        .context("Failed to read the workspace's journal")?;
         let mut rows: Vec<PendingOp> = rows
             .iter()
             .map(super::postgres::pending_op_from_row)
@@ -889,7 +970,8 @@ impl PostgresBackend {
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)
-        .await?;
+        .await
+        .context("Failed to read the workspace's locks")?;
         rows.iter()
             .map(|r| {
                 use sqlx::Row;
@@ -916,7 +998,8 @@ impl PostgresBackend {
         let row = sqlx::query(
             "SELECT id, started_at, operation, provenance_json::text AS provenance FROM runs
              WHERE workspace_id = $1 AND status = $2 AND (
-                (operation = $3 AND jsonb_exists(provenance_json, 'encryption_event'))
+                (operation = $3
+                    AND jsonb_typeof(provenance_json -> 'encryption_event' -> 'kind') = 'string')
                 OR operation IN ($4, $5))
              ORDER BY started_at DESC LIMIT 1",
         )
@@ -926,17 +1009,18 @@ impl PostgresBackend {
         .bind(DISABLE_OPERATIONS[0])
         .bind(DISABLE_OPERATIONS[1])
         .fetch_optional(&self.pool)
-        .await?;
+        .await
+        .context("Failed to read the workspace's encryption events")?;
         row.map(|r| {
             use sqlx::Row;
             let operation: String = r.try_get("operation")?;
             let provenance: Option<String> = r.try_get("provenance")?;
-            Ok(encryption_event(
+            encryption_event(
                 r.try_get("id")?,
                 pg_ts(&r, "started_at")?,
                 &operation,
                 provenance.as_deref(),
-            ))
+            )
         })
         .transpose()
     }
