@@ -1177,7 +1177,7 @@ async fn unlock_rows(
         })?;
         deks.push((row.kid.clone(), dek));
     }
-    if rows.iter().any(|r| r.retired_at.is_some()) {
+    if rows.iter().any(|r| r.retired_at.is_some()) && kms_wrapped(current) {
         let dek = |kid: &str| deks.iter().find_map(|(k, d)| (k == kid).then_some(d));
         let new = dek(&current.kid).context("the current data key is not unwrapped")?;
         let vouched = (rows.iter())
@@ -1210,6 +1210,16 @@ async fn unlock_rows(
 
 /// The refusal of a current key no retired key vouches for.
 const UNVERIFIED: &str = "key_succession_unverified";
+
+/// Whether `row`'s data key comes from a key service (a cloud KMS, openbao's transit, an
+/// external command), where a login may make a wrapped key without being able to unwrap one
+/// (KMS `Encrypt`, transit `datakey`): only then can a row be planted that opens without its
+/// maker holding the key. A passphrase row is AES-GCM under a key derived from the configured
+/// passphrase, with the workspace and kid as associated data, so a row that unwraps proves its
+/// maker held the passphrase, and needs no succession check (design 0010, 12.2).
+fn kms_wrapped(row: &KeyRow) -> bool {
+    row.key_provider != "passphrase"
+}
 
 /// A retired row's metadata entry naming the key that replaced it, authenticated with its own
 /// data key: `{"kid": .., "mac": ..}`.
@@ -2250,27 +2260,29 @@ async fn downgrade_evidence(
     {
         return Ok(Some((e.run_id.clone(), e.kid.clone())));
     }
-    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
-    // shortcut: the newest 200 runs with provenance details; the newest one naming a kid
-    // decides, and runs that name one are the norm on an encrypted workspace.
-    // An encryption event in `details` counts too, wherever the event query looks.
-    for (run, details) in b.provenance_runs(ws, "details", 200).await? {
-        let event_kid = (run.status == crate::state::models::run_status::SUCCEEDED)
-            .then(|| details["encryption_event"]["kid"].as_str())
-            .flatten();
-        let Some(kid) = details["kid"].as_str().or(event_kid) else {
-            continue;
-        };
-        let after = event.as_ref().is_none_or(|e| {
-            e.run_id != run.id
-                && match (time(&run.started_at), time(&e.at)) {
-                    (Some(r), Some(d)) => r > d,
-                    _ => run.started_at > e.at,
-                }
-        });
-        return Ok(after.then(|| (run.id, Some(kid.to_string()))));
+    // The newest run whose provenance details name a kid (`provenance.details.kid`; insertion
+    // order on SQLite, the server's clock on PostgreSQL). 0.11.4's disable runs name theirs,
+    // so a disable after it is that run.
+    let Some((run, kid)) = (b.provenance_runs(ws, "kid", 1).await?)
+        .into_iter()
+        .find_map(|(run, kid)| Some((run, kid.as_str()?.to_string())))
+    else {
+        return Ok(None);
+    };
+    if run.operation.starts_with("encryption disable") {
+        return Ok(None);
     }
-    Ok(None)
+    // shortcut: a disable that names no kid (0.11.3's) is ordered by the runs' clocks; that
+    // goes once every runner is 0.11.4.
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let after = event.as_ref().is_none_or(|e| {
+        e.run_id != run.id
+            && match (time(&run.started_at), time(&e.at)) {
+                (Some(r), Some(d)) => r > d,
+                _ => run.started_at > e.at,
+            }
+    });
+    Ok(after.then_some((run.id, Some(kid))))
 }
 
 /// `oxid state encryption disable`: every value written plain again, then the key rows deleted

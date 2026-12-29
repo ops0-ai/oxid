@@ -1615,7 +1615,8 @@ fn downgrade_refused(db: &Db) {
         "{}",
     );
     p.ok(&["apply", "-auto-approve"]);
-    let details = format!(r#"{{"details":{{"kid":"{kid}"}}}}"#);
+    // `provenance.details` is the `provenance_json` column.
+    let details = format!(r#"{{"kid":"{kid}"}}"#);
     crafted_run(&p, "ev-kid", "2099-01-03T00:00:00Z", "apply", &details);
     input("4");
     let out = p.fails(&["apply", "-auto-approve"]);
@@ -1677,27 +1678,64 @@ fn current_kid(p: &Project) -> String {
         .unwrap()
 }
 
-/// #102: a retired key vouches for the current one (`successor`, a MAC with the retired data
-/// key); `rotate-key` keeps it; without it (or with a forged one) the workspace is refused
-/// `key_succession_unverified`, and `rekey` recovers with a fresh key, never trusting a value
-/// sealed with the unverified one.
-fn succession(db: &Db) {
-    const PASS3: &str = "correct-horse-battery-staple-3";
-    let (mut p, secret) = project(db);
+/// The `encryption` block of a gcp_kms key `name` on the stub.
+fn gcp_block(name: &str) -> String {
+    format!(
+        "key_provider \"gcp_kms\" \"main\" {{\n  kms_encryption_key = \"projects/p/locations/l/keyRings/r/cryptoKeys/{name}\"\n  key_length = 32\n}}\n\
+         method \"aes_gcm\" \"main\" {{\n  keys = key_provider.gcp_kms.main\n}}\n\
+         state {{\n  method = method.aes_gcm.main\n}}\n"
+    )
+}
+
+/// #102 with a KMS key: a retired key vouches for the current one (`successor`, a MAC with
+/// the retired data key); `rotate-key` keeps it; without it (or with a forged one) the
+/// workspace is refused `key_succession_unverified`, and `rekey` recovers with a fresh key,
+/// never trusting a value sealed with the unverified one.
+#[test]
+fn test_key_succession_with_kms() {
+    let url = gcp_stub();
+    let mut p = Project::new(&Db::Sqlite, &config());
+    let adc = serde_json::json!({
+        "type": "authorized_user", "client_id": "c", "client_secret": "s",
+        "refresh_token": "stub-refresh", "token_uri": format!("{url}/token"),
+    });
+    p.write("adc.json", &adc.to_string());
+    let secret = canary();
+    p.set_env("TF_VAR_db_password", &secret);
+    p.set_env("OXID_TEST_GCP_KMS_ENDPOINT", &url);
+    let adc_path = p.join("adc.json").display().to_string();
+    p.set_env("GOOGLE_APPLICATION_CREDENTIALS", &adc_path);
+    p.unset_env("GOOGLE_OAUTH_ACCESS_TOKEN");
+    p.set_env("OXID_STATE_ENCRYPTION", &gcp_block("a"));
     p.ok(&["init"]);
     p.ok(&["apply", "-auto-approve"]);
-    killed_rekey(&mut p, PASS, PASS2, "key-written");
+    let kms_rekey = |p: &mut Project, old: &str, new: &str, step: &str| {
+        p.set_env("OXID_STATE_OLD_ENCRYPTION", &gcp_block(old));
+        p.set_env("OXID_STATE_ENCRYPTION", &gcp_block(new));
+        let fault = format!("kill-at:encryption rekey:{step}");
+        let o = p.run(
+            &["state", "encryption", "rekey", "-auto-approve"],
+            &[
+                ("OXID_TEST_FAULT", &fault),
+                ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
+            ],
+        );
+        assert!(!o.status.success(), "{}", project::text(&o));
+        killed_run_locks_expire();
+        p.unset_env("OXID_STATE_OLD_ENCRYPTION");
+    };
+    kms_rekey(&mut p, "a", "b", "key-written");
     p.ok(&["plan", "-detailed-exitcode"]);
     let meta = p.query("SELECT provider_meta FROM encryption_keys WHERE retired_at IS NOT NULL");
     let successor = json(meta[0].as_deref().unwrap())["successor"].clone();
     assert_eq!(successor["kid"], current_kid(&p).as_str(), "{successor}");
-    // rotate-key keeps it: the succession still verifies, and the rekey finishes.
-    p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS2);
-    p.set_env("OXID_STATE_PASSPHRASE", PASS3);
+    // rotate-key keeps it: the succession still verifies.
+    p.set_env("OXID_STATE_OLD_ENCRYPTION", &gcp_block("b"));
+    p.set_env("OXID_STATE_ENCRYPTION", &gcp_block("c"));
     p.ok(&["state", "encryption", "rotate-key"]);
-    p.unset_env("OXID_STATE_OLD_PASSPHRASE");
+    p.unset_env("OXID_STATE_OLD_ENCRYPTION");
     p.ok(&["plan", "-detailed-exitcode"]);
-    // A forged MAC, then none at all: refused, for reads and writes.
+    // A forged MAC, then none at all (0.11.3's rotate-key drops it): refused, reads and writes.
     edit_retired_meta(&p, |m| m["successor"]["mac"] = "00".repeat(32).into());
     let out = project::fails(p.run(&["plan", "-json"], &[]));
     assert!(
@@ -1722,9 +1760,8 @@ fn succession(db: &Db) {
     );
     p.ok(&["plan", "-detailed-exitcode"]);
     assert!(leaks(&p, &[&secret]).is_empty());
-
     // Values the unverified key sealed are refused, and nothing changes.
-    killed_rekey(&mut p, PASS3, PASS, "resealed");
+    kms_rekey(&mut p, "c", "d", "resealed");
     edit_retired_meta(&p, |m| {
         m.as_object_mut().unwrap().remove("successor");
     });
@@ -1738,15 +1775,35 @@ fn succession(db: &Db) {
     assert!(p.fails(&["plan"]).contains("does not vouch"));
 }
 
-#[test]
-fn test_key_succession_sqlite() {
-    succession(&Db::Sqlite);
+/// #102, passphrase keys: a row that unwraps with the configured passphrase proves its maker
+/// held it, so a rekey interrupted the way 0.11.3 leaves one (retired rows without
+/// `successor`) is resumed and finished with every value intact (design 0010, 12.2).
+fn passphrase_rekey_without_successor(db: &Db) {
+    let (mut p, secret) = project(db);
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    let before = p.stdout(&["output", "-json"]);
+    killed_rekey(&mut p, PASS, PASS2, "key-written");
+    edit_retired_meta(&p, |m| {
+        m.as_object_mut().unwrap().remove("successor");
+    });
+    p.ok(&["plan", "-detailed-exitcode"]);
+    p.ok(&["state", "encryption", "rekey", "-auto-approve"]);
+    assert_eq!(p.query("SELECT kid FROM encryption_keys").len(), 1);
+    p.ok(&["plan", "-detailed-exitcode"]);
+    assert_eq!(p.stdout(&["output", "-json"]), before);
+    assert!(leaks(&p, &[&secret]).is_empty());
 }
 
 #[test]
-fn test_key_succession_postgres() {
+fn test_passphrase_rekey_without_successor_sqlite() {
+    passphrase_rekey_without_successor(&Db::Sqlite);
+}
+
+#[test]
+fn test_passphrase_rekey_without_successor_postgres() {
     if let Some(db) = Db::pg() {
-        succession(&db);
+        passphrase_rekey_without_successor(&db);
     }
 }
 

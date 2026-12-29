@@ -422,10 +422,12 @@ fn put_sqlite(
 }
 
 /// The SQL condition of an encryption event run (design 0010, 12.1): a `plan` run whose
-/// provenance has an `encryption_event` with a `kind`, or a disable run.
+/// provenance details (the `provenance_json` column) have an `encryption_event` with a `kind`
+/// and no `status` other than succeeded, or a disable run.
 const ENCRYPTION_EVENT_SQLITE: &str = "workspace_id = ?1 AND status = ?2 AND (
     (operation = ?3 AND json_valid(provenance_json)
-        AND json_type(provenance_json, '$.encryption_event.kind') = 'text')
+        AND json_type(provenance_json, '$.encryption_event.kind') = 'text'
+        AND coalesce(json_extract(provenance_json, '$.encryption_event.status'), ?2) = ?2)
     OR operation IN (?4, ?5))";
 
 /// The event of a run found by the encryption event query (which a `plan` run passes only with
@@ -552,7 +554,7 @@ impl SqliteBackend {
                 "SELECT {RUN_COLUMNS}, provenance_json FROM runs
                  WHERE workspace_id = ?1 AND json_valid(provenance_json)
                    AND json_type(provenance_json, ?2) IS NOT NULL
-                 ORDER BY started_at DESC LIMIT ?3"
+                 ORDER BY rowid DESC LIMIT ?3"
             ))?;
             // The column after RUN_COLUMNS.
             let entry = RUN_COLUMNS.split(',').count();
@@ -632,7 +634,7 @@ impl SqliteBackend {
                 .query_row(
                     &format!(
                         "SELECT id, started_at, operation, provenance_json FROM runs
-                         WHERE {ENCRYPTION_EVENT_SQLITE} ORDER BY started_at DESC LIMIT 1"
+                         WHERE {ENCRYPTION_EVENT_SQLITE} ORDER BY rowid DESC LIMIT 1"
                     ),
                     params![
                         ws,
@@ -1019,7 +1021,8 @@ impl PostgresBackend {
             "SELECT id, started_at, operation, provenance_json::text AS provenance FROM runs
              WHERE workspace_id = $1 AND status = $2 AND (
                 (operation = $3
-                    AND jsonb_typeof(provenance_json -> 'encryption_event' -> 'kind') = 'string')
+                    AND jsonb_typeof(provenance_json -> 'encryption_event' -> 'kind') = 'string'
+                    AND coalesce(provenance_json -> 'encryption_event' ->> 'status', $2) = $2)
                 OR operation IN ($4, $5))
              ORDER BY started_at DESC LIMIT 1",
         )
