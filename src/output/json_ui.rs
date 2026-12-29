@@ -39,6 +39,8 @@ struct Ui {
     imported: std::sync::atomic::AtomicUsize,
     /// The warnings of the latest `check` results ([`check_results`]).
     checks: Mutex<Vec<(String, String)>>,
+    /// Ephemeral instances opened so far, each planned as `open` ([`plan`]).
+    opened: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// An object's id attribute and value (`("id", "i-123")`).
@@ -79,6 +81,7 @@ pub fn start_to(out: std::fs::File) -> Result<()> {
         reported: Default::default(),
         imported: Default::default(),
         checks: Default::default(),
+        opened: Default::default(),
     };
     if UI.set(ui).is_err() {
         bail!("the JSON UI is already on");
@@ -147,8 +150,13 @@ struct ResourceAddr {
 }
 
 fn resource_addr(address: &str) -> ResourceAddr {
-    use crate::config::address::{Address, Key};
-    match Address::parse(address) {
+    use crate::config::address::{ephemeral_as_data, Address, Key};
+    let parsed = Address::parse(address).or_else(|e| {
+        ephemeral_as_data(address)
+            .ok_or(e)
+            .and_then(|d| Address::parse(&d))
+    });
+    match parsed {
         Ok(a) => {
             let resource = match a.module.is_empty() {
                 true => address.to_string(),
@@ -468,9 +476,26 @@ pub fn plan(plan: &PlanSummary, saved: bool) {
         return;
     };
     drift(ui);
-    let mut changes: Vec<&PlannedChange> = plan.changes.iter().collect();
-    changes.sort_by_cached_key(|c| crate::output::formatter::tofu_order(&c.address));
-    for c in changes {
+    // Each ephemeral instance the plan opened is planned as `open`, as OpenTofu 1.11.5 does.
+    let opened: Vec<String> = lock(&ui.opened).iter().cloned().collect();
+    let mut changes: Vec<(&str, Option<&PlannedChange>)> = (plan.changes.iter())
+        .map(|c| (c.address.as_str(), Some(c)))
+        .chain(opened.iter().map(|a| (a.as_str(), None)))
+        .collect();
+    changes.sort_by_cached_key(|(a, _)| crate::output::formatter::tofu_order(a));
+    for (address, c) in changes {
+        let Some(c) = c else {
+            let change = Change {
+                resource: resource_addr(address),
+                previous_resource: None,
+                action: "open",
+                reason: None,
+                importing: None,
+            };
+            let msg = format!("{address}: Plan to open");
+            emit("info", &msg, "planned_change", &[("change", js(&change))]);
+            continue;
+        };
         let action = change_action(c);
         // Data sources read during the plan are not changes.
         // A saved plan's import that changes nothing is not reported, as OpenTofu applies it.
@@ -772,6 +797,64 @@ pub fn refresh_complete(address: &str, refreshed: Option<&Json>, masked: &[Strin
         let msg = format!("{address}: Refresh complete{}", id_suffix(&id));
         hook("refresh_complete", msg, address, None, &id, None);
     }
+}
+
+/// An ephemeral resource instance's open, renew or close.
+#[derive(Debug, Clone, Copy)]
+pub enum EphemeralOp {
+    Open,
+    Renew,
+    Close,
+}
+
+/// OpenTofu 1.11.5's `ephemeral_action_started` / `_complete` message (`Msg`, as it names it).
+fn ephemeral_hook(kind: &str, address: &str, msg: &str) {
+    #[derive(Serialize)]
+    struct Ephemeral<'a> {
+        resource: ResourceAddr,
+        #[serde(rename = "Msg")]
+        msg: &'a str,
+    }
+    let h = Ephemeral {
+        resource: resource_addr(address),
+        msg,
+    };
+    emit(
+        "info",
+        &format!("{address}: {msg}"),
+        kind,
+        &[("hook", js(&h))],
+    );
+}
+
+/// `ephemeral_action_started`: `Opening...`, `Renewing...` or `Closing...`.
+pub fn ephemeral_start(address: &str, op: EphemeralOp) {
+    if !enabled() {
+        return;
+    }
+    let msg = match op {
+        EphemeralOp::Open => "Opening...",
+        EphemeralOp::Renew => "Renewing...",
+        EphemeralOp::Close => "Closing...",
+    };
+    ephemeral_hook("ephemeral_action_started", address, msg);
+}
+
+/// `ephemeral_action_complete` once the call succeeded. A failed one has no message of its own
+/// (OpenTofu 1.11.5 has no errored type): its error is the diagnostic.
+pub fn ephemeral_complete(address: &str, op: EphemeralOp) {
+    let Some(ui) = UI.get() else {
+        return;
+    };
+    let msg = match op {
+        EphemeralOp::Open => {
+            lock(&ui.opened).insert(address.to_string());
+            "Open complete"
+        }
+        EphemeralOp::Renew => "Renew complete",
+        EphemeralOp::Close => "Close complete",
+    };
+    ephemeral_hook("ephemeral_action_complete", address, msg);
 }
 
 // ─── Provisioners, imports, checks, refresh-only (design 0007; filled by track D) ─
