@@ -112,8 +112,11 @@ fn deposed_objects_are_compared() {
 fn each_element_changed_by_hand_is_reported_at_its_path() {
     let state = std::fs::read_to_string(&fixtures()[0]).unwrap();
     let w = written(&state, false);
-    let at = |w: &Written, address: &str| w.rows.iter().position(|r| r.address == address).unwrap();
-    let changes: Vec<(&str, Box<dyn Fn(&mut Written)>)> = vec![
+    fn at(w: &Written, address: &str) -> usize {
+        w.rows.iter().position(|r| r.address == address).unwrap()
+    }
+    type Change = Box<dyn Fn(&mut Written)>;
+    let changes: Vec<(&str, Change)> = vec![
         (
             "terraform_data.c[0]: mode",
             Box::new(|w| {
