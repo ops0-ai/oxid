@@ -6400,8 +6400,20 @@ impl NodePlanner {
                     ephemeral_paths: Vec::new(),
                 };
 
-                // Read with `-refresh=false` too, as OpenTofu does (#199): only managed
-                // resources skip refresh.
+                // A plan with `-refresh=false` reads them too, as OpenTofu does (#199); a
+                // destroy plan with it reads none (OpenTofu's SkipRefresh), using cached state.
+                if self.destroy && !self.refresh {
+                    let cached = self.prior_states.get(address).map(|c| c.state.clone());
+                    return Ok(match cached {
+                        Some(cached) => {
+                            println!("{}: {}", address, "Using cached state".dimmed());
+                            let marks = self.prior_states.get(address);
+                            let marks = marks.map(|c| c.sensitive_attrs.clone());
+                            Some(read_change(Some(cached), None, marks.unwrap_or_default()))
+                        }
+                        None => None,
+                    });
+                }
                 let data_ctx = self.instance_ctx(node);
                 let lc = &config.lifecycle;
                 if !self.destroy {
