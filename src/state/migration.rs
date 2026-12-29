@@ -5,10 +5,12 @@
 //! 22.11). Migrations only ever add (tables, columns, indexes, backfills) — never drop data.
 //! A database holding a version this binary does not know is refused.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 
-use super::error::StateError;
+use super::error::{Refused, StateError};
 use super::schema;
 
 /// SQLite migration 2: optimistic-concurrency versions, workspace lineage/serial,
@@ -215,6 +217,65 @@ pub const SQLITE_MIGRATIONS: &[(i64, &[&str])] = &[
 /// Highest schema version this binary understands (same for both backends).
 pub const LATEST_VERSION: i64 = 13;
 
+/// Every table and column this oxid knows, on either backend, side tables included (design
+/// 0010, 4.3): a column a newer oxid added reads NULL through `oxid query`, and a table it
+/// added is empty there, until an oxid that knows how to redact it shows it.
+#[rustfmt::skip]
+pub const KNOWN_COLUMNS: &[(&str, &[&str])] = &[
+    ("client_sightings", &["workspace_id", "db_user", "client", "last_seen"]),
+    ("encryption_keys", &["workspace_id", "kid", "wrapped_dek", "key_provider", "provider_meta",
+        "mode", "created_at", "retired_at"]),
+    ("enforcement", &["id", "enabled", "owner_role", "writers_role", "enabled_at", "enabled_by"]),
+    ("migration_records", &["id", "workspace_id", "state", "active", "source_json",
+        "attestation_json", "verify_json", "last_event_run_id", "last_event_at", "created_at",
+        "updated_at", "state_changed_at", "version"]),
+    ("modules", &["id", "workspace_id", "name", "source", "version", "config_hash", "status",
+        "last_plan_at", "last_apply_at"]),
+    ("pending_ops", &["id", "workspace_id", "run_id", "address", "action", "planned_json",
+        "created_at"]),
+    ("plan_keys", &["workspace_id", "key", "created_at"]),
+    ("providers", &["id", "workspace_id", "source", "version", "config_hash"]),
+    ("resource_dependencies", &["resource_id", "depends_on_id", "dependency_type"]),
+    ("resource_history", &["id", "workspace_id", "address", "action", "attributes_json", "run_id",
+        "captured_at", "stored_masked", "db_user", "moved_from"]),
+    ("resource_locks", &["resource_address", "workspace_id", "locked_at", "locked_by", "lock_id",
+        "operation", "expires_at", "info", "db_role"]),
+    ("resource_outputs", &["id", "workspace_id", "module_path", "output_name", "output_value",
+        "sensitive", "output_type"]),
+    ("resources", &["id", "workspace_id", "module_path", "resource_type", "resource_name",
+        "resource_mode", "provider_source", "index_key", "address", "status", "attributes_json",
+        "sensitive_attrs", "schema_version", "created_at", "updated_at", "version", "private",
+        "skip_destroy", "config_commit", "config_dirty", "config_tree", "config_worktree",
+        "config_hash", "config_run_id"]),
+    ("run_resources", &["run_id", "resource_address", "action", "status", "started_at",
+        "completed_at", "error_message", "diff_json"]),
+    ("runs", &["id", "workspace_id", "started_at", "completed_at", "status", "operation",
+        "resources_planned", "resources_succeeded", "resources_failed", "error_message", "holder",
+        "agent_id", "error_code", "invocation_id", "initiator_kind", "actor", "actor_source",
+        "os_user", "hostname", "agent", "agent_session", "ci_system", "ci_run_url", "vcs_commit",
+        "reason", "plan_sha256", "trace_id", "oxid_version", "db_user", "provenance_json",
+        "cloud_identities", "config_commit", "config_dirty", "config_tree", "config_worktree",
+        "config_hash", "allow_stale"]),
+    ("schema_migrations", &["version", "applied_at"]),
+    ("schema_version", &["version", "applied_at", "description"]),
+    ("workspaces", &["id", "name", "created_at", "updated_at", "lineage", "serial", "pin_commit",
+        "pin_tree", "pin_advance"]),
+    ("writer_scopes", &["id", "role_oid", "role_name", "workspace_glob", "module_prefix",
+        "type_glob", "can_pin", "created_by", "created_at"]),
+];
+
+/// Whether this oxid knows `column` of `table` ([`KNOWN_COLUMNS`]).
+pub fn known_column(table: &str, column: &str) -> bool {
+    KNOWN_COLUMNS
+        .iter()
+        .any(|(t, columns)| *t == table && columns.contains(&column))
+}
+
+/// Whether this oxid knows `table` ([`KNOWN_COLUMNS`]).
+pub fn known_table(table: &str) -> bool {
+    KNOWN_COLUMNS.iter().any(|(t, _)| *t == table)
+}
+
 /// Every schema version this binary knows, in order (the same on both backends).
 pub fn known_versions() -> Vec<i64> {
     SQLITE_MIGRATIONS.iter().map(|(v, _)| *v).collect()
@@ -270,37 +331,169 @@ pub enum SchemaAccess {
     },
 }
 
-/// Fail if the database holds a version this binary does not know (written by a newer oxid,
-/// or by a build with a migration this one lacks).
-pub fn ensure_known(applied: &[i64]) -> Result<()> {
-    let known = known_versions();
-    if let Some(&found) = applied.iter().filter(|v| !known.contains(v)).max() {
-        return Err(StateError::SchemaTooNew {
-            found,
-            supported: LATEST_VERSION,
-        }
-        .into());
+impl SchemaAccess {
+    /// Fails `schema_too_new` (mode `read_only`) when this oxid may only read the database:
+    /// every state, lock, run and key write calls this first.
+    pub fn refuse_write(&self) -> Result<()> {
+        let Self::ReadOnly {
+            versions,
+            min_write,
+        } = self
+        else {
+            return Ok(());
+        };
+        let list: Vec<String> = versions.iter().map(i64::to_string).collect();
+        Err(Refused::with_details(
+            "schema_too_new",
+            format!(
+                "The state database has schema version {}, written by oxid {min_write} or later, \
+                 which this oxid ({}) may read but not write: upgrade oxid to {min_write} to \
+                 change state.",
+                list.join(", "),
+                env!("CARGO_PKG_VERSION")
+            ),
+            serde_json::json!({"mode": "read_only", "versions": versions, "min_write": min_write}),
+        ))
     }
-    Ok(())
+}
+
+/// A newer migration's row in `schema_version` (design 0010, 4.1): `description` holds this as
+/// JSON.
+#[derive(serde::Deserialize)]
+struct Marker {
+    oxid_compat: i64,
+    min_read: String,
+    min_write: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// `major.minor.patch` of an oxid version; a pre-release or build suffix counts as its release.
+fn release(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
+/// What this oxid may do with a database that applied `applied`, from the marker rows of
+/// `schema_version` (`marks`: version to `description`): refused (`SchemaTooNew`) for any
+/// version it does not know without a marker that lets it read.
+pub fn ensure_known(
+    applied: &[i64],
+    marks: &BTreeMap<i64, Option<String>>,
+) -> Result<SchemaAccess> {
+    ensure_known_as(applied, marks, env!("CARGO_PKG_VERSION"))
+}
+
+/// [`ensure_known`] for an oxid of version `this`.
+pub fn ensure_known_as(
+    applied: &[i64],
+    marks: &BTreeMap<i64, Option<String>>,
+    this: &str,
+) -> Result<SchemaAccess> {
+    let known = known_versions();
+    let ours = release(this).with_context(|| format!("oxid version {this} is not x.y.z"))?;
+    let mut unknown: Vec<i64> = applied
+        .iter()
+        .copied()
+        .filter(|v| !known.contains(v))
+        .collect();
+    unknown.sort_unstable();
+    let mut min_write: Option<(String, (u64, u64, u64))> = None;
+    // Highest first, so a refusal names the newest version, as before markers.
+    for &version in unknown.iter().rev() {
+        let description = marks.get(&version).cloned().flatten();
+        let marker = description
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<Marker>(d).ok())
+            .filter(|m| m.oxid_compat == 1);
+        let readable = marker.as_ref().and_then(|m| {
+            let (read, write) = (release(&m.min_read)?, release(&m.min_write)?);
+            (ours >= read).then_some((m.min_write.clone(), write))
+        });
+        let Some((text, write)) = readable else {
+            let e = anyhow::Error::from(StateError::SchemaTooNew {
+                found: version,
+                supported: LATEST_VERSION,
+            });
+            return Err(match marker.and_then(|m| m.note) {
+                Some(note) => e.context(format!(
+                    "state database schema version {version} ({note}) is newer than this oxid \
+                     reads; upgrade oxid"
+                )),
+                None => e,
+            });
+        };
+        if min_write.as_ref().is_none_or(|(_, w)| write > *w) {
+            min_write = Some((text, write));
+        }
+    }
+    Ok(match min_write {
+        Some((text, write)) if write > ours => SchemaAccess::ReadOnly {
+            versions: unknown,
+            min_write: text,
+        },
+        _ => SchemaAccess::ReadWrite,
+    })
+}
+
+/// The marker rows of `schema_version` (design 0010, 4.1) of a SQLite database: none before
+/// the table exists.
+fn sqlite_marks(tx: &rusqlite::Transaction<'_>) -> Result<BTreeMap<i64, Option<String>>> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(BTreeMap::new());
+    }
+    Ok(tx
+        .prepare("SELECT version, description FROM schema_version")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether a database that applied `applied` holds a version this oxid does not know (a newer
+/// oxid's): it then applies no migration and makes no table or view there.
+pub fn is_newer(applied: &[i64]) -> bool {
+    let known = known_versions();
+    applied.iter().any(|v| !known.contains(v))
 }
 
 /// Apply pending SQLite migrations in one IMMEDIATE transaction (serializes
 /// concurrent processes migrating the same file) and return their versions; `dry_run` only
 /// reads them, in a read transaction (a read-only file will do).
 pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> {
-    if dry_run {
+    migrate_sqlite_access(conn, dry_run).map(|(pending, _)| pending)
+}
+
+/// [`migrate_sqlite`], with what this oxid may do with the database (design 0010, 4.2).
+pub fn migrate_sqlite_access(
+    conn: &mut Connection,
+    dry_run: bool,
+) -> Result<(Vec<i64>, SchemaAccess)> {
+    // Read first: a dry run, and a newer oxid's database (no copy, table or migration of
+    // this one's there), go no further.
+    let (applied, marks) = {
         let tx = conn.transaction()?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
             [],
             |r| r.get(0),
         )?;
-        let applied = match exists {
-            true => sqlite_applied(&tx)?,
-            false => Vec::new(),
-        };
-        ensure_known(&applied)?;
-        return Ok(pending_versions(SQLITE_MIGRATIONS, &applied));
+        match exists {
+            true => (sqlite_applied(&tx)?, sqlite_marks(&tx)?),
+            false => Default::default(),
+        }
+    };
+    let access = ensure_known(&applied, &marks)?;
+    if is_newer(&applied) {
+        return Ok((Vec::new(), access));
+    }
+    if dry_run {
+        return Ok((pending_versions(SQLITE_MIGRATIONS, &applied), access));
     }
     backup_before_upgrade(conn);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -311,7 +504,11 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
         )",
     )?;
     let applied = sqlite_applied(&tx)?;
-    ensure_known(&applied)?;
+    let access = ensure_known(&applied, &sqlite_marks(&tx)?)?;
+    if is_newer(&applied) {
+        // A newer oxid migrated it meanwhile.
+        return Ok((Vec::new(), access));
+    }
     let pending = pending_versions(SQLITE_MIGRATIONS, &applied);
 
     for (version, stmts) in SQLITE_MIGRATIONS
@@ -338,7 +535,7 @@ pub fn migrate_sqlite(conn: &mut Connection, dry_run: bool) -> Result<Vec<i64>> 
     tx.commit()?;
     crate::executor::kill_at("migrate sqlite", "committed");
     announce_upgrade(applied.iter().max().copied().unwrap_or(0), &pending);
-    Ok(pending)
+    Ok((pending, access))
 }
 
 /// The first schema version only 0.11 and later open (migration 11, design 0008 21.10).

@@ -5,14 +5,16 @@ use colored::Colorize;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Column, PgPool, Row};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::backend::StateBackend;
 use super::crypto::{self, KeyCache, KeyRow, Reseal, ResealReport};
 use super::error::{redact_url, CommitUnknown, Refused, StateError};
 use super::keys;
 use super::lock::lock_expiry;
-use super::migration;
+use super::migration::{self, SchemaAccess};
 use super::models::*;
 use super::postgres_schema;
 use super::side_tables;
@@ -40,6 +42,11 @@ pub struct PostgresBackend {
     /// Workspace keys of state encryption (`state::keys`); encrypted workspaces never use
     /// pgcrypto or `encryption_key`.
     keys: KeyCache,
+    /// What the last open found this oxid may do (design 0010, 4.2).
+    access: Mutex<SchemaAccess>,
+    /// Whether this login may write state (not a read-only login or a standby; design 0010,
+    /// 4.4), as the last open found.
+    login_writes: AtomicBool,
 }
 
 /// The `oxid query` role for a database and schema: `oxid_query_<database>_<schema>`, lowercase
@@ -334,18 +341,24 @@ async fn query_view_select(
     schema: &str,
     table: &str,
 ) -> Result<String> {
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT column_name::text FROM information_schema.columns
-         WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+    // `format_type` names every type as SQL writes it (information_schema says `ARRAY`).
+    let typed: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a
+         WHERE a.attrelid = to_regclass(quote_ident($1) || '.' || quote_ident($2))
+           AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
     )
     .bind(schema)
     .bind(table)
     .fetch_all(&mut *conn)
     .await
     .with_context(|| format!("Failed to read the columns of {schema}.{table}"))?;
-    let select: Vec<String> = columns
-        .iter()
-        .map(|c| query_view_column(views, schema, table, c, &columns))
+    let columns: Vec<String> = typed.iter().map(|(c, _)| c.clone()).collect();
+    // A column a newer oxid added reads NULL: this one does not know what in it to redact.
+    let select: Vec<String> = (typed.iter())
+        .map(|(c, ty)| match migration::known_column(table, c) {
+            true => query_view_column(views, schema, table, c, &columns),
+            false => format!("NULL::{ty} AS \"{}\"", c.replace('"', "\"\"")),
+        })
         .collect();
     Ok(format!(
         "SELECT {} FROM {schema}.{table} r",
@@ -494,11 +507,11 @@ impl PostgresBackend {
     }
 
     /// [`Self::connect`]; `create_schema` is false for an open that changes no state (design
-    /// 0010, 4.4), which still creates a missing schema until `initialize_read` stops migrating.
+    /// 0010, 4.4): a missing schema is then left missing.
     pub async fn connect_with(
         connection_string: &str,
         schema: &str,
-        _create_schema: bool,
+        create_schema: bool,
     ) -> Result<Self> {
         // The schema name is interpolated into SQL and the URL, so allow identifiers only.
         if !schema.is_empty() && !is_identifier(schema) {
@@ -598,7 +611,7 @@ impl PostgresBackend {
         }
 
         // Create schema if non-public
-        if schema != "public" && !schema.is_empty() {
+        if create_schema && schema != "public" && !schema.is_empty() {
             // Only when absent: a writer login may not create one (design 0008, 22.11).
             let absent: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NULL")
                 .bind(schema.to_lowercase())
@@ -627,7 +640,43 @@ impl PostgresBackend {
                 .ok()
                 .filter(|k| !k.is_empty()),
             keys: KeyCache::default(),
+            access: Mutex::new(SchemaAccess::ReadWrite),
+            login_writes: AtomicBool::new(true),
         })
+    }
+
+    /// Fails `schema_too_new` when a newer oxid's migration lets this one only read.
+    fn writable(&self) -> Result<()> {
+        self.access
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refuse_write()
+    }
+
+    /// The applied versions and the marker rows (design 0010, 4.1), read in one transaction;
+    /// `access` is then what this oxid may do, remembered with whether this login may write.
+    async fn read_versions(&self) -> Result<(Vec<i64>, BTreeMap<i64, Option<String>>)> {
+        let mut tx = self.pool.begin().await?;
+        let applied = applied_versions(&mut tx).await?;
+        let marks = schema_marks(&mut tx).await?;
+        let writes: bool = sqlx::query_scalar(
+            "SELECT current_setting('transaction_read_only') = 'off' AND NOT pg_is_in_recovery()
+               AND (COALESCE(has_table_privilege(to_regclass('resources'), 'INSERT'), false)
+                 OR COALESCE(has_function_privilege(to_regprocedure($1), 'EXECUTE'), false))",
+        )
+        .bind(format!("{}.{OXID_COMMIT_SIGNATURE}", self.schema))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.login_writes.store(writes, Ordering::Relaxed);
+        Ok((applied, marks))
+    }
+
+    /// Remember what [`migration::ensure_known`] found for `applied`.
+    fn know(&self, applied: &[i64], marks: &BTreeMap<i64, Option<String>>) -> Result<()> {
+        let access = migration::ensure_known(applied, marks)?;
+        *self.access.lock().unwrap_or_else(PoisonError::into_inner) = access;
+        Ok(())
     }
 
     /// Run `oxid query` over its own login (`OXID_QUERY_DATABASE_URL`, normally the query
@@ -680,6 +729,17 @@ impl PostgresBackend {
     pub async fn setup_query_role(&self, password: Option<&str>) -> Result<()> {
         let (role, schema) = (&self.query_role, &self.schema);
         self.require_admin_login("setup-query-role").await?;
+        // Views over tables a newer oxid changed are that oxid's to make (design 0010, 4.3).
+        if migration::is_newer(&applied_versions(&mut *self.pool.acquire().await?).await?) {
+            return Err(Refused::error(
+                "schema_too_new",
+                format!(
+                    "The state database in schema {schema} has a schema version from a newer \
+                     oxid, which knows what its tables hold: run `oxid state setup-query-role` \
+                     with that oxid. Nothing was changed."
+                ),
+            ));
+        }
         // DDL takes no bind parameters: let the server quote the password (correct whatever
         // standard_conforming_strings is).
         let login: Option<String> = match password {
@@ -857,7 +917,7 @@ impl PostgresBackend {
         ops: Vec<serde_json::Value>,
     ) -> Result<()> {
         sqlx::query(&format!(
-            "SELECT {}($1, NULL, $2, $3, $4)",
+            "SELECT {}($1, NULL, $2, $3, $4) FROM {OXID_CLIENT}",
             self.function("oxid_set_outputs")
         ))
         .bind(workspace_id)
@@ -883,7 +943,7 @@ impl PostgresBackend {
     ) -> Result<()> {
         let lineage = state.lineage.as_deref().filter(|l| adopt && !l.is_empty());
         sqlx::query(&format!(
-            "SELECT {}($1, $2, $3, $4, $5, $6, true)",
+            "SELECT {}($1, $2, $3, $4, $5, $6, true) FROM {OXID_CLIENT}",
             self.function("oxid_adopt_lineage")
         ))
         .bind(workspace_id)
@@ -919,7 +979,7 @@ impl PostgresBackend {
         ops: Vec<serde_json::Value>,
     ) -> Result<Vec<serde_json::Value>> {
         let out: serde_json::Value = sqlx::query_scalar(&format!(
-            "SELECT {}($1, $2, $3, $4, $5)",
+            "SELECT {}($1, $2, $3, $4, $5) FROM {OXID_CLIENT}",
             self.function("oxid_commit")
         ))
         .bind(workspace_id)
@@ -1204,7 +1264,11 @@ impl PostgresBackend {
         .await?;
         // Again under the lock: another runner may have migrated meanwhile.
         let applied = applied_versions(&mut tx).await?;
-        migration::ensure_known(&applied)?;
+        self.know(&applied, &schema_marks(&mut tx).await?)?;
+        if migration::is_newer(&applied) {
+            // A newer oxid's: nothing of this one's is made there.
+            return Ok((applied, Vec::new()));
+        }
         let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
         for (version, stmts) in postgres_schema::PG_MIGRATIONS
             .iter()
@@ -1854,6 +1918,68 @@ fn read_jsonb_as_string(row: &sqlx::postgres::PgRow, col: &str, default: &str) -
 impl StateBackend for PostgresBackend {
     // ─── Initialization ─────────────────────────────────────────────────────
 
+    async fn initialize_read(&self) -> Result<()> {
+        let not_initialized = || {
+            Refused::error(
+                "not_initialized",
+                format!(
+                    "There is no oxid state in PostgreSQL schema {}: run `oxid init` first. \
+                     Nothing was created.",
+                    self.schema
+                ),
+            )
+        };
+        let absent: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NULL")
+            .bind(&self.schema)
+            .fetch_one(&self.pool)
+            .await?;
+        if absent {
+            return Err(not_initialized());
+        }
+        let (applied, marks) = self.read_versions().await?;
+        if applied.is_empty() {
+            return Err(not_initialized());
+        }
+        self.know(&applied, &marks)?;
+        if migration::is_newer(&applied) {
+            return Ok(());
+        }
+        let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
+        if !pending.is_empty() {
+            let list: Vec<String> = pending.iter().map(i64::to_string).collect();
+            return Err(Refused::error(
+                "migration_required",
+                format!(
+                    "The state database in schema {} needs migration(s) {} before this oxid can \
+                     read it. Run `oxid state migrate` once, as the owner of oxid's tables, after \
+                     taking a backup (docs/postgresql.md, Upgrading). Nothing was changed.",
+                    self.schema,
+                    list.join(", ")
+                ),
+            ));
+        }
+        let installed = functions_version(&mut *self.pool.acquire().await?, &self.schema).await?;
+        if installed < postgres_schema::PG_FUNCTIONS_VERSION {
+            tracing::debug!(
+                installed,
+                bundled = postgres_schema::PG_FUNCTIONS_VERSION,
+                "Older write functions: a write command (or `oxid state migrate`) installs these"
+            );
+        }
+        Ok(())
+    }
+
+    fn schema_access(&self) -> SchemaAccess {
+        self.access
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn may_write(&self) -> bool {
+        self.login_writes.load(Ordering::Relaxed)
+    }
+
     async fn functions_update(&self) -> Result<Option<(i64, i64)>> {
         let mut conn = self.pool.acquire().await?;
         if !applied_versions(&mut conn).await?.contains(&13) {
@@ -1887,22 +2013,27 @@ impl StateBackend for PostgresBackend {
 
         // Reads only until a version is pending, so a writer's open runs no DDL and needs no
         // CREATE on the schema (design 0008, 22.11).
-        let applied = applied_versions(&mut *self.pool.acquire().await?)
-            .await
-            .map_err(|e| match is_permission_denied(&e) {
-                true => Refused::error(
-                    "write_not_permitted",
-                    format!(
-                        "This database login may not use oxid's state in schema {} (it has no \
+        let (applied, marks) =
+            self.read_versions()
+                .await
+                .map_err(|e| match is_permission_denied(&e) {
+                    true => Refused::error(
+                        "write_not_permitted",
+                        format!(
+                            "This database login may not use oxid's state in schema {} (it has no \
                          privilege on its tables; `oxid state setup-roles` revokes those of \
                          every login but the owner role): an administrator grants it a scope \
                          with `oxid state grant-writer`.",
-                        self.schema
+                            self.schema
+                        ),
                     ),
-                ),
-                false => e,
-            })?;
-        migration::ensure_known(&applied)?;
+                    false => e,
+                })?;
+        self.know(&applied, &marks)?;
+        if migration::is_newer(&applied) {
+            // A newer oxid's database: no migration, functions or views of this one's there.
+            return Ok(Vec::new());
+        }
         let pending = migration::pending_versions(postgres_schema::PG_MIGRATIONS, &applied);
         let installed = match applied.contains(&13) {
             true => functions_version(&mut *self.pool.acquire().await?, &self.schema).await?,
@@ -2013,6 +2144,7 @@ impl StateBackend for PostgresBackend {
     // ─── Workspace Operations ───────────────────────────────────────────────
 
     async fn create_workspace(&self, name: &str) -> Result<String> {
+        self.writable()?;
         let id = uuid::Uuid::new_v4().to_string();
         let created = sqlx::query(&format!(
             "SELECT {}($1, $2, $3)",
@@ -2065,6 +2197,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn delete_workspace(&self, name: &str) -> Result<()> {
+        self.writable()?;
         sqlx::query(&format!(
             "SELECT {}($1)",
             self.function("oxid_delete_workspace")
@@ -2083,8 +2216,9 @@ impl StateBackend for PostgresBackend {
         only_if: Option<&str>,
         fence: &str,
     ) -> Result<bool> {
+        self.writable()?;
         Ok(sqlx::query_scalar(&format!(
-            "SELECT {}($1, $2, $3, $4, $5, $6)",
+            "SELECT {}($1, $2, $3, $4, $5, $6) FROM {OXID_CLIENT}",
             self.function("oxid_set_pin")
         ))
         .bind(workspace_id)
@@ -2304,6 +2438,7 @@ impl StateBackend for PostgresBackend {
         depends_on: &[(String, String)],
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let ws: String = sqlx::query_scalar("SELECT workspace_id FROM resources WHERE id = $1")
             .bind(resource_id)
             .fetch_optional(&self.pool)
@@ -2342,6 +2477,7 @@ impl StateBackend for PostgresBackend {
         workspace_id: &str,
         info: &LockInfo,
     ) -> Result<Lock> {
+        self.writable()?;
         let mut locks = self
             .acquire_locks_inner(
                 workspace_id,
@@ -2356,6 +2492,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn release_lock(&self, lock_id: &str) -> Result<()> {
+        self.writable()?;
         if self.unlock(&[lock_id.to_string()]).await? == 0 {
             anyhow::bail!("Lock {} not found", lock_id);
         }
@@ -2363,6 +2500,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<bool> {
+        self.writable()?;
         Ok(sqlx::query_scalar(&format!(
             "SELECT {}($1, $2)",
             self.function("oxid_force_unlock")
@@ -2405,6 +2543,7 @@ impl StateBackend for PostgresBackend {
         holder: &str,
         ttl_secs: u64,
     ) -> Result<Vec<Lock>> {
+        self.writable()?;
         let locks = self
             .acquire_locks_inner(workspace_id, addresses, holder, "run", None, Some(ttl_secs))
             .await;
@@ -2414,10 +2553,12 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn release_locks(&self, lock_ids: &[String]) -> Result<()> {
+        self.writable()?;
         self.unlock(lock_ids).await.map(drop)
     }
 
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
+        self.writable()?;
         // A TTL with no expiry (0, out of range) would turn the locks permanent: refused.
         let ttl = ttl_interval(Some(ttl_secs))
             .with_context(|| format!("invalid lock TTL {ttl_secs}s for a renewal"))?;
@@ -2451,6 +2592,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn release_holder(&self, workspace_id: &str, holder: &str) -> Result<usize> {
+        self.writable()?;
         let released: i32 = sqlx::query_scalar(&format!(
             "SELECT {}($1, $2)",
             self.function("oxid_release_holder")
@@ -2601,6 +2743,7 @@ impl StateBackend for PostgresBackend {
         expected_version: Option<i64>,
         fence: &str,
     ) -> Result<i64> {
+        self.writable()?;
         let k = keys::write_keys(self, &r.workspace_id).await?;
         let r = &*crypto::seal_resource(k.as_deref(), r)?;
         let op = row_op(r, serde_json::json!(expected_version), None);
@@ -2617,6 +2760,7 @@ impl StateBackend for PostgresBackend {
         expected_version: i64,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let op = serde_json::json!({
             "op": "change", "address": address, "write": "delete", "expected": expected_version,
         });
@@ -2631,6 +2775,7 @@ impl StateBackend for PostgresBackend {
         moves: &[Move],
         fence: &str,
     ) -> Result<Vec<i64>> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         let mut ops = Vec::with_capacity(moves.len());
         let mut rebound = Vec::new();
@@ -2701,6 +2846,7 @@ impl StateBackend for PostgresBackend {
     // ─── Intent journal ─────────────────────────────────────────────────────
 
     async fn add_pending_op(&self, op: &PendingOp, fence: &str) -> Result<()> {
+        self.writable()?;
         let k = keys::write_keys(self, &op.workspace_id).await?;
         let op = &*crypto::seal_op(k.as_deref(), op)?;
         let add = serde_json::json!({"op": "journal_add", "journal": journal_op(op)});
@@ -2710,6 +2856,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn remove_pending_op(&self, id: &str, fence: &str) -> Result<()> {
+        self.writable()?;
         // Its workspace, for the function's checks (gone: nothing to remove).
         let ws: Option<String> =
             sqlx::query_scalar("SELECT workspace_id FROM pending_ops WHERE id = $1")
@@ -2750,6 +2897,7 @@ impl StateBackend for PostgresBackend {
         all: bool,
         fence: &str,
     ) -> Result<usize> {
+        self.writable()?;
         let clear = serde_json::json!({"op": "journal_clear", "address": address, "all": all});
         let out = self
             .commit(&self.pool, workspace_id, None, fence, vec![clear])
@@ -2758,6 +2906,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn commit_change(&self, c: &ChangeCommit<'_>, fence: &str) -> Result<Option<i64>> {
+        self.writable()?;
         let sealed = keys::seal_batch(self, &[BatchWrite::Change(*c)]).await?;
         let c = &crypto::sealed_commit(&sealed[0], c);
         let out = self
@@ -2777,6 +2926,7 @@ impl StateBackend for PostgresBackend {
         writes: &[BatchWrite<'_>],
         fence: &str,
     ) -> Result<Vec<Option<i64>>> {
+        self.writable()?;
         let sealed = keys::seal_batch(self, writes).await?;
         let writes = &crypto::sealed_batch(&sealed, writes);
         let Some(first) = writes.first() else {
@@ -2830,6 +2980,7 @@ impl StateBackend for PostgresBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<Vec<String>> {
+        self.writable()?;
         let (from, to) = provider_pair(from, to)?;
         // The rows are read under the caller's locks; each op checks the value read (an
         // unfenced write in between fails the whole replacement).
@@ -2872,6 +3023,7 @@ impl StateBackend for PostgresBackend {
         to: &str,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         // The write `replace_provider` makes, for one row.
         let op = serde_json::json!({"op": "provider", "address": address, "from": from, "to": to});
         self.commit(&self.pool, workspace_id, None, fence, vec![op])
@@ -2897,6 +3049,7 @@ impl StateBackend for PostgresBackend {
         output_type: Option<&str>,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         // Without one given, the type an import stored is kept while the value stays the
         // same (compared in plain text: sealed values never compare equal).
@@ -2986,6 +3139,7 @@ impl StateBackend for PostgresBackend {
         keep: &[String],
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let op = serde_json::json!({"op": "retain", "module_path": module_path, "keep": keep});
         self.set_outputs(
             &mut *self.pool.acquire().await?,
@@ -3012,6 +3166,7 @@ impl StateBackend for PostgresBackend {
         fence: &str,
         serial: i64,
     ) -> Result<bool> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         let mut conn = self.pool.acquire().await?;
         let mut ops = Vec::new();
@@ -3023,7 +3178,7 @@ impl StateBackend for PostgresBackend {
             );
         }
         Ok(sqlx::query_scalar(&format!(
-            "SELECT {}($1, NULL, $2, $3, $4, $5)",
+            "SELECT {}($1, NULL, $2, $3, $4, $5) FROM {OXID_CLIENT}",
             self.function("oxid_set_outputs")
         ))
         .bind(workspace_id)
@@ -3042,6 +3197,7 @@ impl StateBackend for PostgresBackend {
         module_path: &str,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let op = serde_json::json!({"op": "clear", "module_path": module_path});
         self.set_outputs(
             &mut *self.pool.acquire().await?,
@@ -3062,6 +3218,7 @@ impl StateBackend for PostgresBackend {
         resources_planned: i32,
         provenance: &RunProvenance,
     ) -> Result<String> {
+        self.writable()?;
         self.insert_run(
             Some(run_id),
             workspace_id,
@@ -3083,6 +3240,7 @@ impl StateBackend for PostgresBackend {
         error_code: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<()> {
+        self.writable()?;
         self.finish_run(
             &self.pool,
             run_id,
@@ -3102,6 +3260,7 @@ impl StateBackend for PostgresBackend {
         error_code: &str,
         message: &str,
     ) -> Result<String> {
+        self.writable()?;
         self.insert_run(
             None,
             workspace_id,
@@ -3120,6 +3279,7 @@ impl StateBackend for PostgresBackend {
         provenance: &RunProvenance,
         resources_planned: i32,
     ) -> Result<String> {
+        self.writable()?;
         self.insert_run(
             None,
             workspace_id,
@@ -3137,6 +3297,7 @@ impl StateBackend for PostgresBackend {
         run_id: &str,
         results: &[ResourceResult],
     ) -> Result<()> {
+        self.writable()?;
         // One statement, which may change a row only once. A repeated address ends as
         // row-by-row upserts leave it: inserted from its first result, updated by its last.
         let mut first: HashMap<&str, usize> = HashMap::new();
@@ -3244,6 +3405,7 @@ impl StateBackend for PostgresBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         let attributes_json = crypto::seal_history(k.as_deref(), address, attributes_json, &[])?;
         // The server stamps the time, the login and the run (a scoped login: `deposed` only).
@@ -3457,6 +3619,7 @@ impl StateBackend for PostgresBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<ImportResult> {
+        self.writable()?;
         let state = TfState::parse(state_json)?;
         let k = keys::write_keys(self, workspace_id).await?;
         // Also the workspace's stored secrets: an import evaluates no configuration.
@@ -3502,6 +3665,7 @@ impl StateBackend for PostgresBackend {
                 .collect();
         let mut ops = Vec::new();
         let mut added = std::collections::HashSet::new();
+        let mut addresses = Vec::new();
         for (address, r, instance) in state.instances() {
             super::models::fail_tfstate_row(&address)?;
             if existing.contains(&address) || !added.insert(address.clone()) {
@@ -3511,6 +3675,7 @@ impl StateBackend for PostgresBackend {
             }
             imported += 1;
             let marks = instance.marks();
+            addresses.push(address.clone());
             let row = tfstate_row(workspace_id, &address, r, instance, &marks, &now, k, &extra)?;
             let history =
                 crypto::seal_history(k, &address, Some(&instance.history(&marks)?), &extra)?;
@@ -3559,8 +3724,9 @@ impl StateBackend for PostgresBackend {
         for op in &mut known {
             crypto::open_op(k, op)?;
         }
-        for op in state.new_deposed_ops(workspace_id, run_id, &known) {
-            let op = crypto::seal_op(k, &op)?;
+        let deposed = state.new_deposed_ops(workspace_id, run_id, &known);
+        for op in &deposed {
+            let op = crypto::seal_op(k, op)?;
             ops.push(serde_json::json!({"op": "journal_add", "journal": journal_op(&op)}));
         }
         if !ops.is_empty() {
@@ -3584,12 +3750,13 @@ impl StateBackend for PostgresBackend {
             fence,
         )
         .await?;
+        let written = written(&mut tx, workspace_id, &addresses, k, &state, deposed).await?;
         tx.commit().await?;
         Ok(ImportResult {
             imported,
             skipped,
             warnings,
-            written: Written::default(),
+            written,
         })
     }
 
@@ -3600,6 +3767,7 @@ impl StateBackend for PostgresBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<SyncResult> {
+        self.writable()?;
         let state = TfState::parse(state_json)?;
         let k = keys::write_keys(self, workspace_id).await?;
         let mut extra = state.sensitive_strings();
@@ -3719,8 +3887,9 @@ impl StateBackend for PostgresBackend {
         let mut journal: Vec<serde_json::Value> = (deposed.iter())
             .map(|id| serde_json::json!({"op": "journal_clear", "id": id}))
             .collect();
-        for op in state.deposed_ops(workspace_id, run_id) {
-            let op = crypto::seal_op(k, &op)?;
+        let deposed = state.deposed_ops(workspace_id, run_id);
+        for op in &deposed {
+            let op = crypto::seal_op(k, op)?;
             journal.push(serde_json::json!({"op": "journal_add", "journal": journal_op(&op)}));
         }
         // Rows no longer in the state file are removed.
@@ -3748,12 +3917,14 @@ impl StateBackend for PostgresBackend {
             .context("Failed to sync the state's outputs")?;
         self.adopt_lineage(&mut tx, workspace_id, run_id, &state, adopt, fence)
             .await?;
+        let seen: Vec<String> = seen.into_iter().collect();
+        let written = written(&mut tx, workspace_id, &seen, k, &state, deposed).await?;
         tx.commit().await?;
         Ok(SyncResult {
             updated: added,
             added,
             removed,
-            written: Written::default(),
+            written,
         })
     }
 
@@ -3765,6 +3936,7 @@ impl StateBackend for PostgresBackend {
         source: &str,
         version: &str,
     ) -> Result<String> {
+        self.writable()?;
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(&format!(
             "SELECT {}($1, $2, $3, $4)",
@@ -3801,9 +3973,10 @@ impl StateBackend for PostgresBackend {
         serial: i64,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let mut conn = self.pool.acquire().await?;
         sqlx::query(&format!(
-            "SELECT {}($1, NULL, $2, $3, $4, false, true)",
+            "SELECT {}($1, NULL, $2, $3, $4, false, true) FROM {OXID_CLIENT}",
             self.function("oxid_adopt_lineage")
         ))
         .bind(workspace_id)
@@ -3827,6 +4000,7 @@ impl StateBackend for PostgresBackend {
         row: &MigrationRecordRow,
         expected_version: Option<i64>,
     ) -> Result<i64> {
+        self.writable()?;
         self.side_put_migration_record(row, expected_version).await
     }
 
@@ -3924,6 +4098,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn put_encryption_keys(&self, current: &KeyRow, retired: &[KeyRow]) -> Result<()> {
+        self.writable()?;
         let mut tx = self.pool.begin().await?;
         for r in retired {
             sqlx::query(
@@ -3961,6 +4136,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn update_encryption_keys(&self, rows: &[KeyRow]) -> Result<()> {
+        self.writable()?;
         let mut tx = self.pool.begin().await?;
         for row in rows {
             sqlx::query(
@@ -3982,6 +4158,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn delete_encryption_keys(&self, workspace_id: &str, kids: &[String]) -> Result<()> {
+        self.writable()?;
         sqlx::query("DELETE FROM encryption_keys WHERE workspace_id = $1 AND kid = ANY($2)")
             .bind(workspace_id)
             .bind(kids)
@@ -3992,6 +4169,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn reseal_workspace(&self, workspace_id: &str, plan: &Reseal) -> Result<ResealReport> {
+        self.writable()?;
         let mut report = ResealReport::default();
         let mut batch = 0;
         for table in [
@@ -4023,6 +4201,7 @@ impl StateBackend for PostgresBackend {
     }
 
     async fn compact(&self) -> Result<bool> {
+        self.writable()?;
         // The plain copies rewritten rows leave in the tables' pages; it takes each table's
         // lock while it runs (`enable` says so first).
         let mut done = true;
@@ -4075,6 +4254,40 @@ impl StateBackend for PostgresBackend {
 }
 
 // ─── Helper functions ───────────────────────────────────────────────────────
+
+/// What an import or sync of `state` wrote, in its transaction `tx`: the rows at `addresses` as
+/// stored and opened, the state's root outputs and the `deposed` journal rows (design 0010, 7).
+async fn written(
+    tx: &mut sqlx::PgConnection,
+    workspace_id: &str,
+    addresses: &[String],
+    k: Option<&crypto::WorkspaceKeys>,
+    state: &TfState,
+    deposed: Vec<PendingOp>,
+) -> Result<Written> {
+    let mut rows: Vec<ResourceState> = sqlx::query(
+        "SELECT id, workspace_id, module_path, resource_type, resource_name,
+                resource_mode, provider_source, index_key, address, status,
+                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+             config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
+         FROM resources WHERE workspace_id = $1 AND address = ANY($2) ORDER BY address",
+    )
+    .bind(workspace_id)
+    .bind(addresses)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(resource_from_row)
+    .collect();
+    for row in &mut rows {
+        crypto::open_resource(k, row)?;
+    }
+    Ok(Written {
+        rows,
+        outputs: super::backend::written_outputs(workspace_id, state),
+        deposed,
+    })
+}
 
 fn output_from_row(r: &sqlx::postgres::PgRow) -> OutputValue {
     OutputValue {
@@ -4476,6 +4689,7 @@ fn write_error(e: sqlx::Error) -> anyhow::Error {
         }
         "OXW03" => Refused::error("state_write_failed", message),
         "OXW06" => Refused::error("pin_not_satisfied", message),
+        "OXW10" => Refused::error("migration_in_progress", message),
         _ => e.into(),
     }
 }
@@ -4512,6 +4726,16 @@ fn is_refused(e: &anyhow::Error, code: &str) -> bool {
 
 /// How long a migration waits for another session's lock on a table before it gives up.
 const MIGRATION_LOCK_TIMEOUT: &str = "10s";
+
+/// Before a write function's call, in its statement's transaction: this oxid's version as
+/// `oxid.client`, transaction-local, so a pooler in transaction mode keeps it with the write
+/// (the functions note writes without it as an older oxid's; design 0010, 5.5). A subquery with
+/// a volatile function is never merged into its query, so it runs before the call.
+const OXID_CLIENT: &str = concat!(
+    "(SELECT set_config('oxid.client', '",
+    env!("CARGO_PKG_VERSION"),
+    "', true)) oxid_client"
+);
 
 /// `oxid_commit`'s argument types: the function whose comment records the bundle version.
 const OXID_COMMIT_SIGNATURE: &str = "oxid_commit(text, text, text, boolean, jsonb)";
@@ -4554,6 +4778,22 @@ async fn applied_versions(conn: &mut sqlx::PgConnection) -> Result<Vec<i64>> {
         }
         false => Vec::new(),
     })
+}
+
+/// The rows of `schema_version` (version to `description`), whose descriptions a newer oxid's
+/// migrations make markers (design 0010, 4.1); none before the table exists.
+async fn schema_marks(conn: &mut sqlx::PgConnection) -> Result<BTreeMap<i64, Option<String>>> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('schema_version') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !exists {
+        return Ok(BTreeMap::new());
+    }
+    let rows: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT version::bigint, description FROM schema_version")
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// A resource row by column name, as `oxid_commit` reads it.

@@ -577,15 +577,27 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
         {"mode":"managed","type":"null_resource","name":"n","instances":[
             {"index_key":0,"attributes":{"id":"3"}}]},
         {"mode":"data","type":"null_data_source","name":"d","instances":[
-            {"attributes":{"id":"4"}}]}]}"#;
+            {"attributes":{"id":"4"}}]}],
+        "outputs":{"o":{"value":"v","type":"string"}}}"#;
     let want = [
         "data.null_data_source.d",
         "null_resource.n[0]",
         "null_resource.x[\"a\"]",
         "null_resource.x[\"b\"]",
     ];
-    b.import_tfstate(&ws, tfstate, None, H).await.unwrap();
+    let imported = b.import_tfstate(&ws, tfstate, None, H).await.unwrap();
     assert_eq!(addresses(b, &ws).await, want);
+    // What it wrote, for the fidelity report (design 0010, 7).
+    let written: Vec<&str> = (imported.written.rows.iter())
+        .map(|r| r.address.as_str())
+        .collect();
+    assert_eq!(written, want);
+    assert_eq!(imported.written.rows[2].attributes_json, r#"{"id":"1"}"#);
+    let o = &imported.written.outputs[0];
+    assert_eq!(
+        (o.output_name.as_str(), o.output_value.as_str()),
+        ("o", "\"v\"")
+    );
     let a = b
         .get_resource(&ws, "null_resource.x[\"a\"]")
         .await
@@ -595,6 +607,7 @@ async fn check_tfstate_addresses(b: &dyn StateBackend, ws_name: &str) {
     // Syncing the same state finds every row where it is: nothing removed or added.
     let synced = b.sync_tfstate(&ws, tfstate, None, H).await.unwrap();
     assert_eq!((synced.added, synced.removed), (0, 0));
+    assert_eq!(synced.written.rows.len(), want.len());
     assert_eq!(addresses(b, &ws).await, want);
 }
 
@@ -1767,6 +1780,18 @@ async fn check_commit_batch(b: &dyn StateBackend, ws_name: &str) {
             .unwrap()
             .len()
     };
+
+    // A batch writes one workspace (its migration guard checks the first write's).
+    let mut elsewhere = op("z");
+    elsewhere.workspace_id = "another".into();
+    let e = b
+        .commit_batch(
+            &[BatchWrite::Journal(&op_a), BatchWrite::Journal(&elsewhere)],
+            H,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("one workspace"), "{e:#}");
 
     // A stale change fails the batch: nothing of it is written, the others' writes neither.
     let stale = [
@@ -3623,17 +3648,53 @@ async fn sqlite_upgrades_v9_to_v10() {
     // 10, refuses 11), even below the highest it knows: versions are a set (design 0008, 22.11).
     let known = oxid::state::migration::known_versions();
     let latest = oxid::state::migration::LATEST_VERSION;
-    let e = oxid::state::migration::ensure_known(&[latest + 1]).unwrap_err();
+    let e = oxid::state::migration::ensure_known(&[latest + 1], &Default::default()).unwrap_err();
     assert!(
         matches!(state_err(&e), StateError::SchemaTooNew { found, supported } if *found == latest + 1 && *supported == latest),
         "{e:#}"
     );
     let gap = (1..latest).find(|v| !known.contains(v));
     if let Some(gap) = gap {
-        let e = oxid::state::migration::ensure_known(&[1, gap]).unwrap_err();
+        let e = oxid::state::migration::ensure_known(&[1, gap], &Default::default()).unwrap_err();
         assert!(matches!(state_err(&e), StateError::SchemaTooNew { found, .. } if *found == gap));
     }
-    oxid::state::migration::ensure_known(&known).unwrap();
+    oxid::state::migration::ensure_known(&known, &Default::default()).unwrap();
+}
+
+/// `workspace delete` takes the workspace's ended and `assessed` migration records with it, in
+/// one transaction, and refuses while a later one is active (design 0010, 16.2).
+#[tokio::test]
+async fn sqlite_delete_workspace_with_migration_records() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("oxid.db");
+    let b = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+    b.initialize().await.unwrap();
+    let ws = b.create_workspace("w").await.unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS migration_records (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL
+            REFERENCES workspaces(id) ON DELETE RESTRICT, state TEXT NOT NULL, active INTEGER NOT NULL,
+            source_json TEXT NOT NULL, attestation_json TEXT, verify_json TEXT, last_event_run_id TEXT,
+            last_event_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            state_changed_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
+         INSERT INTO migration_records VALUES ('m1', '{ws}', 'aborted', 0, '{{}}', NULL, NULL, NULL, 'x', 'x', 'x', 'x', 1);
+         INSERT INTO migration_records VALUES ('m2', '{ws}', 'source_frozen', 1, '{{}}', NULL, NULL, NULL, 'x', 'x', 'x', 'x', 1)"
+    ))
+    .unwrap();
+    let e = b.delete_workspace("w").await.unwrap_err();
+    assert!(format!("{e:#}").contains("source_frozen"), "{e:#}");
+    assert!(b.get_workspace("w").await.unwrap().is_some());
+    conn.execute(
+        "UPDATE migration_records SET state = 'assessed' WHERE id = 'm2'",
+        [],
+    )
+    .unwrap();
+    b.delete_workspace("w").await.unwrap();
+    assert!(b.get_workspace("w").await.unwrap().is_none());
+    let left: i64 = conn
+        .query_row("SELECT count(*) FROM migration_records", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ use super::models::{
     BatchWrite, ChangeCommit, ClientSighting, EncryptionEvent, ImportResult, Lock, LockInfo,
     MigrationRecordRow, Move, Origin, OutputValue, PendingOp, Pin, RemoteReads, ResourceFilter,
     ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance, RunRecord, RunWriter,
-    RunnerSeen, SyncResult, Workspace,
+    RunnerSeen, SyncResult, TfState, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -716,4 +716,20 @@ pub trait StateBackend: Send + Sync {
     async fn pgcrypto_outputs(&self, _workspace_id: &str) -> Result<usize> {
         Ok(0)
     }
+}
+
+/// The root outputs an import or sync of `state` wrote, as plain values (design 0010, 7).
+pub(crate) fn written_outputs(workspace_id: &str, state: &TfState) -> Vec<OutputValue> {
+    (state.outputs.iter())
+        .map(|(name, output)| OutputValue {
+            id: String::new(),
+            workspace_id: workspace_id.to_string(),
+            module_path: String::new(),
+            output_name: name.clone(),
+            output_value: output.value.to_string(),
+            sensitive: output.sensitive.unwrap_or(false),
+            output_type: output.type_json(),
+            decrypt_error: None,
+        })
+        .collect()
 }
