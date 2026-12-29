@@ -1,10 +1,16 @@
 //! `oxid migration bulk <assess|verify|cutover>` (design 0010, 9.3): one step for many
-//! workspaces, canary first. Filled in by track M.
+//! workspaces, each a child `oxid -chdir DIR` with `OXID_WORKSPACE`, canary first; any failure
+//! stops new children from starting (running ones finish).
 
-use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
 use clap::Subcommand;
+use colored::Colorize;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
-use super::not_built;
 use crate::Cli;
 
 #[derive(Subcommand)]
@@ -41,10 +47,177 @@ impl BulkCommands {
     }
 }
 
+/// One line of the inventory.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    name: String,
+    dir: std::path::PathBuf,
+    /// The oxid workspace (`OXID_WORKSPACE`).
+    workspace: String,
+}
+
+/// The inventory's entries, the canary first.
+fn inventory(args: &BulkArgs) -> Result<Vec<Entry>> {
+    let text = std::fs::read_to_string(&args.inventory)
+        .with_context(|| format!("Failed to read {}", args.inventory.display()))?;
+    let mut entries: Vec<Entry> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let e: Entry = serde_json::from_str(line).with_context(|| {
+            format!(
+                "{} line {}: not {{\"name\", \"dir\", \"workspace\"}}",
+                args.inventory.display(),
+                n + 1
+            )
+        })?;
+        crate::check_workspace_name(&e.workspace)?;
+        anyhow::ensure!(
+            !entries.iter().any(|o| o.name == e.name),
+            "{}: entry {:?} is listed twice",
+            args.inventory.display(),
+            e.name
+        );
+        entries.push(e);
+    }
+    anyhow::ensure!(
+        !entries.is_empty(),
+        "{} lists no workspace",
+        args.inventory.display()
+    );
+    if let Some(canary) = &args.canary {
+        let i = (entries.iter().position(|e| &e.name == canary))
+            .with_context(|| format!("-canary {canary}: not in the inventory"))?;
+        let c = entries.remove(i);
+        entries.insert(0, c);
+    }
+    Ok(entries)
+}
+
 pub async fn run(_cli: &Cli, command: &BulkCommands) -> Result<()> {
-    Err(not_built(match command {
-        BulkCommands::Assess(_) => "oxid migration bulk assess",
-        BulkCommands::Verify(_) => "oxid migration bulk verify",
-        BulkCommands::Cutover(_) => "oxid migration bulk cutover",
-    }))
+    let (step, args) = match command {
+        BulkCommands::Assess(a) => ("assess", a),
+        BulkCommands::Verify(a) => ("verify", a),
+        BulkCommands::Cutover(a) => ("cutover", a),
+    };
+    let entries = inventory(args)?;
+    let exe = std::env::current_exe().context("Could not find the oxid binary")?;
+    // For cutover a child that needs attention (exit 2) stops the rest too.
+    let failed = move |code: Option<i32>| match code {
+        Some(0) => false,
+        Some(2) => step == "cutover",
+        _ => true,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(tokio::sync::Semaphore::new(args.concurrency.max(1)));
+    let mut results: Vec<Option<Value>> = vec![None; entries.len()];
+
+    let (canary, rest) = entries.split_first().expect("not empty");
+    let first = child(&exe, step, canary).await;
+    let canary_failed = failed(first["exit"].as_i64().map(|c| c as i32));
+    results[0] = Some(first);
+    let stopped_after = if canary_failed {
+        Some(canary.name.clone())
+    } else {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (i, e) in rest.iter().enumerate() {
+            let (gate, stop, exe, e) = (gate.clone(), stop.clone(), exe.clone(), e.clone());
+            tasks.spawn(async move {
+                let _permit = gate.acquire_owned().await.ok()?;
+                if stop.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let r = child(&exe, step, &e).await;
+                if failed(r["exit"].as_i64().map(|c| c as i32)) {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                Some((i + 1, r))
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            if let Some((i, r)) = done.context("a bulk child task panicked")? {
+                results[i] = Some(r);
+            }
+        }
+        // The first to fail, by finishing time.
+        (results.iter().flatten())
+            .filter(|r| failed(r["exit"].as_i64().map(|c| c as i32)))
+            .min_by_key(|r| r["finished_at"].as_str().unwrap_or_default().to_string())
+            .and_then(|r| r["name"].as_str().map(String::from))
+    };
+    let entries_out: Vec<Value> = (entries.iter().zip(results))
+        .map(|(e, r)| r.unwrap_or_else(|| json!({ "name": e.name, "exit": null, "skipped": true })))
+        .collect();
+    let mut worst = 0;
+    for r in &entries_out {
+        let code = r["exit"].as_i64();
+        let label = match code {
+            Some(0) => "ok".green(),
+            Some(2) => "needs attention".yellow(),
+            None => "not run".normal(),
+            Some(_) => "failed".red(),
+        };
+        println!(
+            "  {} {}: {label}",
+            "→".blue(),
+            r["name"].as_str().unwrap_or_default()
+        );
+        worst = match code {
+            None | Some(0) => worst,
+            Some(2) => worst.max(2),
+            Some(_) => 3,
+        };
+    }
+    if let Some(name) = &stopped_after {
+        println!("  stopped after {name}: no other entry started after it failed");
+    }
+    crate::cli_json::emit(json!({ "entries": entries_out, "stopped_after": stopped_after }));
+    match worst {
+        0 => Ok(()),
+        2 => Err(crate::ExitStatus(2).into()),
+        _ => Err(crate::ExitStatus(1).into()),
+    }
+}
+
+/// Run one entry: its exit code, document and times.
+async fn child(exe: &std::path::Path, step: &str, e: &Entry) -> Value {
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let out = tokio::process::Command::new(exe)
+        .arg("--chdir")
+        .arg(&e.dir)
+        .args(["migration", step, "-json"])
+        .env("OXID_WORKSPACE", &e.workspace)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    let finished_at = chrono::Utc::now().to_rfc3339();
+    let (exit, document, error) = match out {
+        Ok(o) => (
+            o.status.code(),
+            serde_json::from_slice::<Value>(&o.stdout).unwrap_or(Value::Null),
+            (!o.status.success()).then(|| String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        ),
+        Err(err) => (
+            None,
+            Value::Null,
+            Some(format!("could not run oxid: {err}")),
+        ),
+    };
+    // A child that could not run counts as failed.
+    let exit = exit.unwrap_or(1);
+    let mut r = json!({
+        "name": e.name, "dir": e.dir, "workspace": e.workspace, "exit": exit,
+        "document": document, "started_at": started_at, "finished_at": finished_at,
+    });
+    if step == "cutover" {
+        r["moved"] = (exit == 0).into();
+    }
+    if let Some(err) = error.filter(|s| !s.is_empty()) {
+        // The last lines: the child's error, not its progress.
+        let tail: Vec<&str> = err.lines().rev().take(5).collect();
+        r["stderr"] = tail.into_iter().rev().collect::<Vec<_>>().join("\n").into();
+    }
+    r
 }
