@@ -1,0 +1,49 @@
+# OpenTofu 1.11.5's language constructs: top-level block types, resource and module
+# meta-arguments, lifecycle arguments, and `terraform` block settings, as
+# `kind:name` (the keys of tests/capabilities.csv). Written by hand from the OpenTofu 1.11
+# language reference (opentofu.org/docs/v1.11/language) and checked against `tofu validate`
+# 1.11.5 where unsure (`lifecycle { destroy }` and `terraform { language }` are 1.12, not here).
+# Assumption: this list is complete; a construct missing here and from the parser goes
+# unaudited. tests/language_audit_test.rs reads it.
+block:terraform
+block:provider
+block:resource
+block:data
+block:ephemeral
+block:variable
+block:output
+block:locals
+block:module
+block:moved
+block:import
+block:removed
+block:check
+meta:count
+meta:for_each
+meta:provider
+meta:depends_on
+meta:lifecycle
+meta:provisioner
+meta:connection
+meta:dynamic
+module:source
+module:version
+module:count
+module:for_each
+module:providers
+module:depends_on
+module:lifecycle
+lifecycle:create_before_destroy
+lifecycle:prevent_destroy
+lifecycle:ignore_changes
+lifecycle:replace_triggered_by
+lifecycle:precondition
+lifecycle:postcondition
+lifecycle:enabled
+terraform:required_version
+terraform:required_providers
+terraform:backend
+terraform:cloud
+terraform:experiments
+terraform:provider_meta
+terraform:encryption
