@@ -53,33 +53,47 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     if !again {
         guard::refuse_old_runner(backend, &ws).await?;
     }
+    let stored = guard::stored_source(backend, &ws).await?;
+    let kept = rec.watched_fingerprint().and_then(|f| f.partial.clone());
+    let (flags, _kept_file) = guard::flags_or_kept(backend_config, &stored, kept.as_ref())?;
     let options = crate::ExportOptions {
         out_file: out_file.clone(),
         unencrypted: *unencrypted,
         force: *force,
-        backend_config: backend_config.clone(),
+        backend_config: flags,
     };
     let all = [WORKSPACE_LOCK_ADDRESS.to_string()];
     let locks = crate::acquire_run_locks(backend, &ws.id, &all, cli.lock_timeout).await?;
     let work = async {
         let rec = match again {
-            // Run again: export again (an interrupted export), no record write.
-            true => rec,
+            // Run again: export again (an interrupted export), no record write; the record
+            // must still be the one read (not cancelled or ended meanwhile).
+            true => {
+                let now = guard::active(backend, &ws).await?;
+                if !now.as_ref().is_some_and(|n| {
+                    n.row.id == rec.row.id
+                        && n.row.version == rec.row.version
+                        && n.state == MigrationState::HandBackPending
+                }) {
+                    return Err(crate::state::error::Refused::error(
+                        "record_changed",
+                        "The migration record changed meanwhile: run the command again. Nothing \
+                         was exported.",
+                    ));
+                }
+                rec
+            }
             false => {
                 refuse_pending(cli, backend, &ws).await?;
                 let stored = guard::stored_source(backend, &ws).await?;
                 let kept = rec.watched_fingerprint().and_then(|f| f.partial.clone());
                 let located = guard::locate(cli, backend_config, &ws, &stored, kept.as_ref())
                     .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
-                let version = located
-                    .version()
+                // The full read: its body hash decides where an ETag alone cannot (azurerm).
+                let read = located
+                    .read()
                     .await
                     .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
-                let read = crate::state::backends::Read {
-                    source: stored.label.clone(),
-                    version,
-                    ..Default::default()
-                };
                 let mut rec = rec;
                 let fp = located.fingerprint(&read, &stored);
                 rec.fingerprints.insert(step::HANDBACK.into(), fp.clone());
@@ -139,13 +153,32 @@ async fn refuse_pending(cli: &Cli, backend: &dyn StateBackend, ws: &Workspace) -
     ))
 }
 
-/// `-cancel`: `hand_back_pending -> oxid_owned`, unless the source moved since the handback.
+/// `-cancel`: `hand_back_pending -> oxid_owned`, under the workspace lock, only while the
+/// source is still the state object oxid took over (compared as the watch compares, reading
+/// the body where the metadata cannot tell): a push of the export, or a Terraform write before
+/// the handback, refuses it.
 async fn cancel_handback(
     cli: &Cli,
     backend: &dyn StateBackend,
     ws: &Workspace,
     backend_config: &[String],
 ) -> Result<()> {
+    let all = [WORKSPACE_LOCK_ADDRESS.to_string()];
+    let locks = crate::acquire_run_locks(backend, &ws.id, &all, cli.lock_timeout).await?;
+    let work = cancel_locked(cli, backend, ws, backend_config);
+    let done = crate::hold_run_locks(backend, &locks, work).await;
+    crate::release_run_locks(backend, &locks).await;
+    let rec = done?;
+    show(&rec, false, "Handback cancelled", json!({}));
+    Ok(())
+}
+
+async fn cancel_locked(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &Workspace,
+    backend_config: &[String],
+) -> Result<crate::migration::record::Record> {
     let Some(rec) =
         (guard::active(backend, ws).await?).filter(|r| r.state == MigrationState::HandBackPending)
     else {
@@ -158,32 +191,19 @@ async fn cancel_handback(
     };
     let fp = rec
         .fingerprints
-        .get(step::HANDBACK)
+        .get(step::OWNED)
         .cloned()
-        .context("the record holds no handback fingerprint")?;
-    // A handback begun in source_written: going back to oxid_owned would trust the cut-over's
-    // fingerprint over the Terraform write it saw. Push the export and sync instead.
-    let owned = rec.fingerprints.get(step::OWNED);
-    if owned.and_then(|o| o.version.same_object(&fp.version)) != Some(true) {
-        return Err(guard::precondition(
-            "fingerprint",
-            format!(
-                "The handback of workspace \"{}\" began after Terraform wrote {} \
-                 (source_written): it cannot be cancelled back to oxid_owned. Push the export \
-                 (`tofu state push FILE`) and run `oxid sync`. Nothing was changed.",
-                ws.name, fp.source.label
-            ),
-            json!({}),
-        ));
-    }
+        .context("the record holds no cut-over fingerprint")?;
     match guard::compare_source(cli, backend_config, ws, &fp).await {
         Watched::Same => {}
         Watched::Written(now) => {
             return Err(guard::precondition(
                 "fingerprint",
                 format!(
-                    "{} is at {} since the handback ({} then): the export may have been pushed. \
-                     Run `oxid sync` to end the migration instead. Nothing was changed.",
+                    "{} is at {}, not the state oxid took over ({}): the export may have been \
+                     pushed, or Terraform wrote it before the handback. Push the export (`tofu \
+                     state push FILE`) and run `oxid sync` to end the migration. Nothing was \
+                     changed.",
                     fp.source.label,
                     guard::describe(&now),
                     guard::describe(&fp.version)
@@ -192,7 +212,8 @@ async fn cancel_handback(
             ))
         }
         Watched::Gone => eprintln!(
-            "{} {} holds no state: no push can have landed there; cancelling.",
+            "{} {} holds no state: the export was not pushed there, but if Terraform's \
+             configuration now names another backend, Terraform may be writing there. Cancelling.",
             "warning:".yellow().bold(),
             fp.source.label
         ),
@@ -210,14 +231,12 @@ async fn cancel_handback(
             ))
         }
     }
-    let rec = guard::put(
+    guard::put(
         backend,
         ws,
         &rec,
         MigrationState::OxidOwned,
         json!({ "cancel": true }),
     )
-    .await?;
-    show(&rec, false, "Handback cancelled", json!({}));
-    Ok(())
+    .await
 }

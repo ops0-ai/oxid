@@ -573,3 +573,146 @@ fn a_write_during_verify_is_not_recorded() {
         written_during_verify(db);
     }
 }
+
+/// A reference wrapper that runs `oxid sync FILE` (a stray state) before its first plan.
+fn stray_sync_wrapper(r: &Root, base: &std::path::Path, stray: &std::path::Path) -> String {
+    let tofu = common::require("tofu", "verify's reference").expect("tofu on PATH");
+    let wrapper = base.join("tofu-stray");
+    let mark = base.join("stray-synced");
+    let mut env = String::new();
+    for (k, v) in &r.env {
+        env.push_str(&format!("export {k}='{v}'\n"));
+    }
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = plan ] && [ ! -e '{m}' ]; then touch '{m}'; ({env}cd '{d}' && \
+             NO_COLOR=1 OXID_AGENT_DETECT=0 '{oxid}' -c . -w '{w}' sync '{s}' >/dev/null 2>&1); \
+             fi\nexec '{t}' \"$@\"\n",
+            m = mark.display(),
+            d = r.dir.display(),
+            w = r.state.display(),
+            s = stray.display(),
+            oxid = env!("CARGO_BIN_EXE_oxid"),
+            t = tofu.display(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper.display().to_string()
+}
+
+/// A `sync FILE` while the cutover verifies, or after a cutover killed past its final sync:
+/// never taken over unverified.
+fn stray_syncs(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let mut r = mirrored(base.path(), "app", &store, db);
+    frozen(&r);
+    let stray = base.path().join("stray.tfstate");
+    std::fs::write(&stray, bumped(&bumped(&store.get()))).unwrap();
+    let wrapper = stray_sync_wrapper(&r, base.path(), &stray);
+    let o = r.run(
+        &["migration", "cutover", "-json"],
+        &[("OXID_REFERENCE_BIN", &wrapper)],
+    );
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(base.path().join("stray-synced").exists());
+    assert_eq!(refused(&v).1, "record_current", "{v}");
+    assert_eq!(r.last_write("default"), "sync");
+    assert_eq!(
+        r.query("SELECT id FROM runs WHERE operation = 'apply'")
+            .len(),
+        0
+    );
+
+    // Killed after the final sync, then a stray sync: the rerun refuses.
+    let base2 = tempfile::tempdir().unwrap();
+    let store2 = Store::new(Some(tfstate(base2.path(), &["a"], "default")));
+    r = mirrored(base2.path(), "app2", &store2, db);
+    frozen(&r);
+    let o = r.run(
+        &["migration", "cutover"],
+        &[("OXID_TEST_FAULT", "kill-at:sync:finished")],
+    );
+    assert!(!o.status.success());
+    r.ok(&["state", "unlock", "__workspace__"]);
+    let stray = base2.path().join("stray.tfstate");
+    std::fs::write(&stray, bumped(&bumped(&store2.get()))).unwrap();
+    r.ok(&["sync", stray.to_str().unwrap()]);
+    let (_, v) = doc(&r, &["cutover"]);
+    assert_eq!(refused(&v).1, "record_current", "{v}");
+    assert_eq!(state(&r), "source_frozen");
+}
+
+#[test]
+fn a_stray_sync_is_never_taken_over() {
+    for db in dbs() {
+        stray_syncs(db);
+    }
+}
+
+/// A take-over killed between its commit and its end (`kill-at:apply:written`): the rerun
+/// ends the migration as oxid_owned.
+fn killed_before_end(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = mirrored(base.path(), "app", &store, db);
+    frozen(&r);
+    let o = r.run(
+        &["migration", "cutover"],
+        &[("OXID_TEST_FAULT", "kill-at:apply:written")],
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    assert_eq!(state(&r), "cutover_verified");
+    let _ = r.run(&["state", "unlock", "__workspace__"], &[]);
+    let (code, v) = doc(&r, &["cutover"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state(&r), "oxid_owned");
+}
+
+#[test]
+fn a_take_over_killed_before_its_end_is_ended() {
+    for db in dbs() {
+        killed_before_end(db);
+    }
+}
+
+/// A partial source cut over with no flags after the verify (the kept settings), then handed
+/// back: the handback without flags, the sync with them.
+fn partial_without_flags(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let mut r = Root::new(
+        base.path(),
+        "partial",
+        &format!(
+            "terraform {{\n  backend \"http\" {{}}\n}}\n{}",
+            config(&["a"])
+        ),
+        db,
+    );
+    reference(&mut r);
+    let flag = format!("-backend-config=address={}/state", store.stub.url());
+    r.ok(&["init", &flag]);
+    doc(&r, &["assess", &flag]);
+    assert_eq!(doc(&r, &["verify", &flag]).0, 0);
+    let (code, v) = doc(&r, &["freeze", "-paused", "off"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = doc(&r, &["cutover"]);
+    assert_eq!(code, 0, "{v}");
+    let _ = std::fs::remove_file(r.dir.join("back.tfstate"));
+    let (code, v) = doc(&r, &["handback", "-out", "back.tfstate"]);
+    assert_eq!(code, 0, "{v}");
+    store.set(&r.read("back.tfstate"));
+    r.ok(&["sync", &flag]);
+    assert_eq!(state(&r), "none");
+}
+
+#[test]
+fn a_partial_source_without_flags_after_the_verify() {
+    for db in dbs() {
+        partial_without_flags(db);
+    }
+}

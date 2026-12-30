@@ -246,9 +246,16 @@ pub(crate) fn locate(
         .unwrap_or(Configured::Local(Default::default()));
     let tf_ws = crate::guard_tf_workspace(ws, Some(stored));
     let partial = match (backend_config.is_empty(), kept) {
-        (false, _) => Some(record::kept(&crate::backend_config_settings(
-            backend_config,
-        )?)),
+        (false, _) => {
+            let t = match &configured {
+                Configured::Backend(t, _) => t.as_str(),
+                Configured::Local(_) => "local",
+            };
+            Some(record::kept(
+                t,
+                &crate::backend_config_settings(backend_config)?,
+            ))
+        }
         (true, Some(kept)) if stored.partial => {
             if let Configured::Backend(_, s) = &mut configured {
                 s.extend(kept.clone());
@@ -283,6 +290,28 @@ pub(crate) fn locate(
         config_dir: crate::config_dir(config).to_path_buf(),
         partial,
     })
+}
+
+/// The `-backend-config` flags a step passes on (to a sync, verify, the take-over, an export):
+/// those given, or for a partial source given none the settings its fingerprint kept, as a
+/// file (removed when the returned handle drops).
+pub(crate) fn flags_or_kept(
+    backend_config: &[String],
+    stored: &Source,
+    kept: Option<&crate::state::backends::Settings>,
+) -> Result<(Vec<String>, Option<tempfile::NamedTempFile>)> {
+    match (backend_config.is_empty(), kept) {
+        (true, Some(kept)) if stored.partial => {
+            let mut f = tempfile::Builder::new()
+                .prefix("oxid-kept-")
+                .suffix(".hcl")
+                .tempfile()?;
+            std::io::Write::write_all(&mut f, record::kept_as_hcl(kept).as_bytes())?;
+            let path = f.path().display().to_string();
+            Ok((vec![path], Some(f)))
+        }
+        _ => Ok((backend_config.to_vec(), None)),
+    }
 }
 
 impl Located {
@@ -708,7 +737,7 @@ pub(crate) async fn end_handback(
         .find(|(run, _)| run.id == run_id && run.operation == "sync" && run.status == "succeeded")
         .and_then(|(_, v)| serde_json::from_value::<Source>(v).ok());
     let ours = match (&expected, &synced) {
-        (Some(e), Some(s)) => s.backend == e.backend && e.label == s.label && e.hash == s.hash,
+        (Some(e), Some(s)) => record::same_source(e, s),
         // A record without fingerprints (written by hand): a backend read at least; `oxid
         // sync` itself refuses a file or standard input in hand_back_pending.
         (None, Some(s)) => s.backend,

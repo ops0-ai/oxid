@@ -177,6 +177,20 @@ fn agent_mode_refuses_bulk_cutover_and_a_bad_inventory_is_refused() {
     );
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("listed twice"));
+    // A relative directory is the inventory file's, wherever bulk runs from.
+    let rel = base.path().join("rel.jsonl");
+    std::fs::write(
+        &rel,
+        "{\"name\":\"r\",\"dir\":\"w1\",\"workspace\":\"default\"}\n",
+    )
+    .unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (o, v) = bulk(
+        elsewhere.path(),
+        &["assess", "-inventory", rel.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "{v}");
     let bad = base.path().join("bad.jsonl");
     std::fs::write(&bad, "{\"name\":\"x\"}\n").unwrap();
     let (o, _) = bulk(

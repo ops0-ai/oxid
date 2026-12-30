@@ -34,6 +34,12 @@ pub struct BulkArgs {
     /// The entry to run alone first (default: the first)
     #[arg(long, value_name = "NAME")]
     pub canary: Option<String>,
+    /// Given to every entry
+    #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
+    pub backend_config: Vec<String>,
+    /// Given to every entry (verify and cutover)
+    #[command(flatten)]
+    pub reference: super::verify::ReferenceArgs,
     /// Print the result as one JSON document on stdout
     #[arg(long)]
     pub json: bool,
@@ -66,7 +72,7 @@ fn inventory(args: &BulkArgs) -> Result<Vec<Entry>> {
         if line.trim().is_empty() {
             continue;
         }
-        let e: Entry = serde_json::from_str(line).with_context(|| {
+        let mut e: Entry = serde_json::from_str(line).with_context(|| {
             format!(
                 "{} line {}: not {{\"name\", \"dir\", \"workspace\"}}",
                 args.inventory.display(),
@@ -74,6 +80,11 @@ fn inventory(args: &BulkArgs) -> Result<Vec<Entry>> {
             )
         })?;
         crate::check_workspace_name(&e.workspace)?;
+        // A relative directory is the inventory file's.
+        if e.dir.is_relative() {
+            let base = args.inventory.parent().unwrap_or(std::path::Path::new(""));
+            e.dir = base.join(&e.dir);
+        }
         anyhow::ensure!(
             !entries.iter().any(|o| o.name == e.name),
             "{}: entry {:?} is listed twice",
@@ -110,13 +121,14 @@ fn inventory(args: &BulkArgs) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-pub async fn run(_cli: &Cli, command: &BulkCommands) -> Result<()> {
+pub async fn run(cli: &Cli, command: &BulkCommands) -> Result<()> {
     let (step, args) = match command {
         BulkCommands::Assess(a) => ("assess", a),
         BulkCommands::Verify(a) => ("verify", a),
         BulkCommands::Cutover(a) => ("cutover", a),
     };
     let entries = inventory(args)?;
+    let passed = Arc::new(child_args(cli, step, args));
     let exe = std::env::current_exe().context("Could not find the oxid binary")?;
     // For cutover a child that needs attention (exit 2) stops the rest too.
     let failed = move |code: Option<i32>| match code {
@@ -129,7 +141,7 @@ pub async fn run(_cli: &Cli, command: &BulkCommands) -> Result<()> {
     let mut results: Vec<Option<Value>> = vec![None; entries.len()];
 
     let (canary, rest) = entries.split_first().expect("not empty");
-    let first = child(&exe, step, canary).await;
+    let first = child(&exe, step, &passed, canary).await;
     let canary_failed = failed(first["exit"].as_i64().map(|c| c as i32));
     results[0] = Some(first);
     let stopped_after = if canary_failed {
@@ -146,10 +158,10 @@ pub async fn run(_cli: &Cli, command: &BulkCommands) -> Result<()> {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            let (stop, exe, e) = (stop.clone(), exe.clone(), e.clone());
+            let (stop, exe, e, passed) = (stop.clone(), exe.clone(), e.clone(), passed.clone());
             tasks.spawn(async move {
                 let _permit = permit;
-                let r = child(&exe, step, &e).await;
+                let r = child(&exe, step, &passed, &e).await;
                 if failed(r["exit"].as_i64().map(|c| c as i32)) {
                     stop.store(true, Ordering::SeqCst);
                 }
@@ -190,7 +202,10 @@ pub async fn run(_cli: &Cli, command: &BulkCommands) -> Result<()> {
         };
     }
     if let Some(name) = &stopped_after {
-        println!("  stopped after {name}: no other entry started after it failed");
+        match entries_out.iter().any(|r| r["skipped"] == true) {
+            true => println!("  {name} failed: the entries not yet started were not run"),
+            false => println!("  {name} failed (every entry had started by then)"),
+        }
     }
     crate::cli_json::emit(json!({ "entries": entries_out, "stopped_after": stopped_after }));
     match worst {
@@ -201,12 +216,47 @@ pub async fn run(_cli: &Cli, command: &BulkCommands) -> Result<()> {
 }
 
 /// Run one entry: its exit code, document and times.
-async fn child(exe: &std::path::Path, step: &str, e: &Entry) -> Value {
+/// The flags every child gets: this run's `-var`, `-var-file` and `-lock-timeout`, then the
+/// step's `-backend-config` and (verify, cutover) reference flags.
+fn child_args(cli: &Cli, step: &str, args: &BulkArgs) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::new();
+    for v in &cli.var {
+        out.extend(["-var".into(), v.into()]);
+    }
+    for f in &cli.var_file {
+        out.extend(["-var-file".into(), f.into()]);
+    }
+    out.push(format!("-lock-timeout={}ms", cli.lock_timeout.as_millis()).into());
+    out.extend(["migration".into(), step.into(), "-json".into()]);
+    for b in &args.backend_config {
+        out.push(format!("-backend-config={b}").into());
+    }
+    if step != "assess" {
+        let r = &args.reference;
+        if let Some(p) = &r.reference {
+            out.extend(["-reference".into(), p.into()]);
+        }
+        if let Some(v) = &r.reference_version {
+            out.extend(["-reference-version".into(), v.into()]);
+        }
+        if let Some(a) = &r.accepted {
+            out.extend(["-accepted".into(), a.into()]);
+        }
+    }
+    out
+}
+
+async fn child(
+    exe: &std::path::Path,
+    step: &str,
+    passed: &[std::ffi::OsString],
+    e: &Entry,
+) -> Value {
     let started_at = chrono::Utc::now().to_rfc3339();
     let out = tokio::process::Command::new(exe)
         .arg("--chdir")
         .arg(&e.dir)
-        .args(["migration", step, "-json"])
+        .args(passed)
         .env("OXID_WORKSPACE", &e.workspace)
         .stdin(std::process::Stdio::null())
         .output()

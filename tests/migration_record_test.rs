@@ -186,20 +186,95 @@ fn a_partial_configuration_keeps_where_never_a_credential() {
         "endpoints": { "s3": "https://u:p@minio:9000/?sig=1" },
     }))
     .unwrap();
-    let kept = serde_json::to_string(&kept(&given)).unwrap();
+    let kept = serde_json::to_string(&kept("s3", &given)).unwrap();
     for secret in [
         "AKIA", "\"s\"", "\"t\"", "pw", "token", "sig", "user", "conn_str", "profile",
     ] {
         assert!(!kept.contains(secret), "{secret} in {kept}");
     }
-    for k in [
-        "\"bucket\":\"b\"",
-        "k.tfstate",
-        "https://state.example/s",
-        "minio:9000",
-    ] {
+    for k in ["\"bucket\":\"b\"", "k.tfstate", "minio:9000"] {
         assert!(kept.contains(k), "{k} not in {kept}");
     }
+}
+
+#[test]
+fn kept_settings_per_backend_and_as_a_file() {
+    let s = |v: serde_json::Value| -> oxid::state::backends::Settings {
+        serde_json::from_value(v).unwrap()
+    };
+    // pg: a key=value conn_str can hold password=: nothing of it is kept; a URL loses its user.
+    let k = kept(
+        "pg",
+        &s(serde_json::json!({ "conn_str": "host=db user=u password=pw", "schema_name": "x" })),
+    );
+    assert_eq!(
+        serde_json::Value::Object(k),
+        serde_json::json!({ "schema_name": "x" })
+    );
+    let k = kept(
+        "pg",
+        &s(serde_json::json!({ "conn_str": "postgres://u:pw@db:5432/tf?sslmode=disable" })),
+    );
+    assert_eq!(k["conn_str"], "postgres://db:5432/tf");
+    // Only the keys of that backend, and inside an object only those listed.
+    let k = kept(
+        "http",
+        &s(serde_json::json!({ "address": "https://h/s", "bucket": "b", "username": "u" })),
+    );
+    assert_eq!(k.keys().collect::<Vec<_>>(), ["address"]);
+    let k = kept(
+        "s3",
+        &s(serde_json::json!({ "endpoints": { "s3": "http://m", "sts": "http://x" } })),
+    );
+    assert_eq!(k["endpoints"], serde_json::json!({ "s3": "http://m/" }));
+    assert!(kept("unknown", &s(serde_json::json!({ "bucket": "b" }))).is_empty());
+    // As a -backend-config file: HCL that reads back the same.
+    let text = kept_as_hcl(&s(serde_json::json!({
+        "bucket": "b${x}", "use_path_style": true, "endpoints": { "s3": "http://m/" },
+    })));
+    let back: oxid::state::backends::Settings = hcl::from_str(&text).unwrap();
+    assert_eq!(back["bucket"], "b${x}", "{text}");
+    assert_eq!(back["use_path_style"], true);
+    assert_eq!(back["endpoints"]["s3"], "http://m/");
+}
+
+#[test]
+fn a_sync_is_the_migrations_source_by_its_configured_settings() {
+    use oxid::state::source::Source;
+    let e = Source {
+        label: "s3://b/k".into(),
+        hash: Some("env-1".into()),
+        config_hash: Some("cfg".into()),
+        backend: true,
+        ..Default::default()
+    };
+    // AWS_REGION set at the handback and not at the sync: another hash, the same settings.
+    let s = Source {
+        hash: Some("env-2".into()),
+        ..e.clone()
+    };
+    assert!(same_source(&e, &s));
+    assert!(!same_source(
+        &e,
+        &Source {
+            config_hash: Some("other".into()),
+            ..e.clone()
+        }
+    ));
+    assert!(!same_source(
+        &e,
+        &Source {
+            label: "pushed.tfstate".into(),
+            backend: false,
+            ..e.clone()
+        }
+    ));
+    // Without config hashes (0.11.2 sources) the hash decides.
+    let old = Source {
+        config_hash: None,
+        ..e.clone()
+    };
+    assert!(!same_source(&old, &s));
 }
 
 // ─── Through the binary ─────────────────────────────────────────────────────

@@ -165,56 +165,125 @@ pub struct Fingerprint {
 }
 
 /// The settings a partial configuration's `-backend-config` gave that name *where* the state
-/// is (bucket, key, address, ...), kept in the fingerprint for the watch: an allow-list, so a
-/// credential (`access_key`, `password`, `conn_str`, a token in a URL) is never kept; a URL
-/// loses its user, password, query and fragment.
-pub fn kept(extra: &Settings) -> Settings {
-    const WHERE: [&str; 20] = [
-        "bucket",
-        "key",
-        "region",
-        "endpoint",
-        "endpoints",
-        "use_path_style",
-        "workspace_key_prefix",
-        "prefix",
-        "storage_custom_endpoint",
-        "address",
-        "schema_name",
-        "hostname",
-        "organization",
-        "workspaces",
-        "storage_account_name",
-        "container_name",
-        "resource_group_name",
-        "environment",
-        "path",
-        "workspace_dir",
-    ];
-    fn clean(v: &serde_json::Value) -> Option<serde_json::Value> {
+/// of a `backend_type` backend is, kept in the fingerprint for the watch: per backend, the keys
+/// the settings hash reads (`source::settings_hash`), so a credential (`access_key`,
+/// `password`, a token) is never kept. A URL loses its user, password, query and fragment; a
+/// `conn_str` is kept only as a URL (its key=value form can hold `password=`); an object keeps
+/// only the keys listed for it. What it cannot catch: a secret in a URL's path (an http address
+/// `https://host/<token>/state`) or in a bucket or key name. A partial source whose settings
+/// hash needs more than these is not located without its flags: the watch says it is blind.
+pub fn kept(backend_type: &str, extra: &Settings) -> Settings {
+    // (key, the keys kept inside it when it is an object)
+    let keys: &[(&str, &[&str])] = match backend_type {
+        "s3" => &[
+            ("bucket", &[]),
+            ("key", &[]),
+            ("workspace_key_prefix", &[]),
+            ("region", &[]),
+            ("endpoint", &[]),
+            ("endpoints", &["s3"]),
+            ("use_path_style", &[]),
+        ],
+        "gcs" => &[
+            ("bucket", &[]),
+            ("prefix", &[]),
+            ("storage_custom_endpoint", &[]),
+        ],
+        "http" => &[("address", &[])],
+        "pg" => &[("conn_str", &[]), ("schema_name", &[])],
+        "remote" | "cloud" => &[
+            ("hostname", &[]),
+            ("organization", &[]),
+            ("workspaces", &["name", "prefix"]),
+        ],
+        "azurerm" => &[
+            ("storage_account_name", &[]),
+            ("container_name", &[]),
+            ("key", &[]),
+        ],
+        "consul" => &[
+            ("address", &[]),
+            ("scheme", &[]),
+            ("datacenter", &[]),
+            ("path", &[]),
+        ],
+        "kubernetes" => &[("secret_suffix", &[]), ("namespace", &[]), ("host", &[])],
+        "cos" | "oss" => &[
+            ("bucket", &[]),
+            ("prefix", &[]),
+            ("key", &[]),
+            ("region", &[]),
+            ("endpoint", &[]),
+        ],
+        _ => &[],
+    };
+    fn url(s: &str) -> Option<serde_json::Value> {
+        let mut u = reqwest::Url::parse(s).ok()?;
+        u.set_query(None);
+        u.set_fragment(None);
+        u.set_username("").ok()?;
+        u.set_password(None).ok()?;
+        Some(serde_json::Value::String(u.to_string()))
+    }
+    fn clean(key: &str, v: &serde_json::Value, inner: &[&str]) -> Option<serde_json::Value> {
         match v {
-            serde_json::Value::String(s) if s.contains("://") => {
-                let mut u = reqwest::Url::parse(s).ok()?;
-                u.set_query(None);
-                u.set_fragment(None);
-                u.set_username("").ok()?;
-                u.set_password(None).ok()?;
-                Some(serde_json::Value::String(u.to_string()))
-            }
+            serde_json::Value::String(s) if s.contains("://") => url(s),
+            // Not a URL: a key=value connection string, which can hold a password.
+            serde_json::Value::String(_) if key == "conn_str" => None,
             serde_json::Value::Object(m) => Some(serde_json::Value::Object(
-                m.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), clean(v)?)))
+                (m.iter())
+                    .filter(|(k, _)| inner.contains(&k.as_str()))
+                    .filter_map(|(k, v)| Some((k.clone(), clean(k, v, &[])?)))
                     .collect(),
             )),
             serde_json::Value::Array(_) => None,
             other => Some(other.clone()),
         }
     }
-    extra
-        .iter()
-        .filter(|(k, _)| WHERE.contains(&k.as_str()))
-        .filter_map(|(k, v)| Some((k.clone(), clean(v)?)))
+    (keys.iter())
+        .filter_map(|(k, inner)| Some((k.to_string(), clean(k, extra.get(*k)?, inner)?)))
         .collect()
+}
+
+/// `kept` as the arguments of a `-backend-config` file (HCL), so a command given no flags can
+/// pass them where flags go.
+pub fn kept_as_hcl(kept: &Settings) -> String {
+    fn value(v: &serde_json::Value) -> String {
+        match v {
+            // A JSON string is an HCL string once `${` and `%{` are escaped.
+            serde_json::Value::String(s) => serde_json::Value::String(s.clone())
+                .to_string()
+                .replace("${", "$${")
+                .replace("%{", "%%{"),
+            serde_json::Value::Object(m) => format!(
+                "{{ {} }}",
+                (m.iter())
+                    .map(|(k, v)| format!(
+                        "{} = {}",
+                        serde_json::Value::String(k.clone()),
+                        value(v)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            other => other.to_string(),
+        }
+    }
+    (kept.iter())
+        .filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(|(k, v)| format!("{k} = {}\n", value(v)))
+        .collect()
+}
+
+/// Whether the source a sync recorded (`synced`) is the migration's (`expected`): the same
+/// label, kind, and settings, compared as `oxid sync` compares them (the configuration's
+/// settings hash when both have one, which no environment variable changes; else the hash).
+pub fn same_source(expected: &Source, synced: &Source) -> bool {
+    let settings = match (&expected.config_hash, &synced.config_hash) {
+        (Some(a), Some(b)) => a == b,
+        _ => expected.hash == synced.hash,
+    };
+    expected.backend == synced.backend && expected.label == synced.label && settings
 }
 
 /// The fingerprint keys of `source_json`, by step.

@@ -27,11 +27,6 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     else {
         unreachable!("cutover::run runs `oxid migration cutover`")
     };
-    let options = VerifyOptions {
-        reference: reference.clone(),
-        keep: false,
-        backend_config: backend_config.clone(),
-    };
     let (backend, ws) = open(cli).await?;
     let backend = &*backend;
     let Some(rec) = guard::active(backend, &ws).await? else {
@@ -52,11 +47,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         );
         return Ok(());
     }
-    let (rec, resumed) = match resume_synced(backend, &ws, &rec).await? {
-        Some(synced) => (synced, true),
-        None => (rec, false),
-    };
-    // Step 1.
+    // Step 1 (before any resume writes the record).
     if !matches!(
         rec.state,
         MigrationState::SourceFrozen | MigrationState::FinalSync | MigrationState::CutoverVerified
@@ -96,6 +87,10 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             json!({}),
         ));
     }
+    let (rec, resumed) = match resume_synced(backend, &ws, &rec).await? {
+        Some(synced) => (synced, true),
+        None => (rec, false),
+    };
     // Steps 2 and 3.
     guard::refuse_old_runner(backend, &ws).await?;
     crate::refuse_sqlite_take_over(cli, backend, &ws)
@@ -106,6 +101,13 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let kept = rec.watched_fingerprint().and_then(|f| f.partial.clone());
     let located = guard::locate(cli, backend_config, &ws, &stored, kept.as_ref())
         .map_err(|e| fingerprint_error(&ws, &stored.label, e))?;
+    let (backend_config, kept_file) = guard::flags_or_kept(backend_config, &stored, kept.as_ref())?;
+    let backend_config = &backend_config;
+    let options = VerifyOptions {
+        reference: reference.clone(),
+        keep: false,
+        backend_config: backend_config.clone(),
+    };
     let frozen = rec
         .fingerprints
         .get(step::SOURCE_FROZEN)
@@ -160,6 +162,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let event = json!({ "verify": { "result": report.result, "serial": report.serial } });
     let rec = guard::put(backend, &ws, &rec, MigrationState::CutoverVerified, event).await?;
 
+    let verified_serial = ws.serial;
     // Step 6: the source once more, then the take-over (whose own plan must be no-op and
     // whose read of the source must be the final sync's object: `cmd_apply`'s checks).
     read_unchanged(&located, &ws, &synced, "the final sync").await?;
@@ -178,13 +181,22 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     )
     .await?;
     // Nothing may have written the workspace since the verify (a `sync FILE`, say): the
-    // take-over must adopt what was verified.
-    if guard::invalidated(backend, &ws, &rec).await? {
+    // take-over must adopt what was verified. The puts since moved the last event, so the
+    // workspace's newest write must be this final sync itself, at the serial verified.
+    let origin = backend.workspace_origin(&ws.id).await?;
+    let now = backend
+        .get_workspace(&ws.name)
+        .await?
+        .context("the workspace is gone")?;
+    let synced_last = (origin.last_write.as_ref()).map(|(id, _)| id)
+        == rec.verify.final_sync_run.as_ref().map(|r| &r.id);
+    if !synced_last || now.serial != verified_serial {
         return Err(guard::precondition(
             "record_current",
             format!(
-                "Workspace \"{}\" was written after the cut-over's verify: run `oxid migration \
-                 cutover` again (it syncs and verifies again). Nothing was taken over.",
+                "Workspace \"{}\" was written after the cut-over's verify (by something other \
+                 than its final sync): what would be taken over was not verified. `oxid \
+                 migration abort` and start again. Nothing was taken over.",
                 ws.name
             ),
             json!({}),
@@ -200,7 +212,28 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let applied = crate::cmd_apply(cli, &Default::default(), true, None).await;
     crate::CUTOVER.store(false, Ordering::Relaxed);
     crate::set_cutover_run(None);
+    drop(kept_file);
     applied?;
+    // Recorded only for the take-over this cutover stored.
+    if own_run(
+        backend,
+        &ws,
+        &rec,
+        rec.verify.take_over_run.as_ref(),
+        "apply",
+    )
+    .await?
+    .is_none()
+    {
+        anyhow::bail!(
+            "the take-over returned, but its stored run {} is not a succeeded take-over: see \
+             `oxid history`, then `oxid migration status`",
+            rec.verify
+                .take_over_run
+                .as_ref()
+                .map_or("", |r| r.id.as_str())
+        );
+    }
     let rec = owned(backend, &ws, rec, synced).await?;
     show(
         &rec,
@@ -248,6 +281,13 @@ pub(crate) async fn own_run(
         _ => backend.list_runs(&ws.id, 200).await?,
     };
     let event = crate::migration::record::parse_time(&rec.row.last_event_at);
+    // Committed: succeeded, or (killed between its commit and its end) the workspace's newest
+    // write.
+    let last = backend
+        .workspace_origin(&ws.id)
+        .await?
+        .last_write
+        .map(|(id, _)| id);
     Ok(runs.into_iter().find(|r| {
         let after = matches!(
             (crate::migration::record::parse_time(&r.started_at), event),
@@ -256,7 +296,7 @@ pub(crate) async fn own_run(
         stored.id == r.id
             && r.holder.as_deref() == Some(stored.holder.as_str())
             && r.operation == operation
-            && r.status == "succeeded"
+            && (r.status == "succeeded" || last.as_deref() == Some(r.id.as_str()))
             && after
     }))
 }
@@ -297,10 +337,14 @@ async fn resume_synced(
     {
         return Ok(None);
     }
-    if own_run(backend, ws, rec, rec.verify.final_sync_run.as_ref(), "sync")
+    // Its stored sync must be the newest write: a stray `sync FILE` after it is not resumed.
+    let last = backend
+        .workspace_origin(&ws.id)
         .await?
-        .is_none()
-    {
+        .last_write
+        .map(|(id, _)| id);
+    let own = own_run(backend, ws, rec, rec.verify.final_sync_run.as_ref(), "sync").await?;
+    if !own.is_some_and(|r| last.as_deref() == Some(r.id.as_str())) {
         return Ok(None);
     }
     let event = json!({ "resumed": true });
@@ -368,7 +412,7 @@ async fn final_sync(
     let json =
         crate::state::remote::prepare_tfstate(json, Some(std::path::Path::new(&cli.config)))?;
     let mut source = fp.source.clone();
-    source.partial = !backend_config.is_empty();
+    source.partial = stored.partial || !backend_config.is_empty();
     rec.fingerprints.insert(step::FINAL_SYNC.into(), fp.clone());
     // A rerun after a failed take-over: that take-over is not this one's.
     rec.verify.take_over_run = None;

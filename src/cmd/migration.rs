@@ -715,9 +715,15 @@ async fn retire(cli: &Cli, attest: &str, backend_config: &[String]) -> Result<()
             Some(fp) => guard::compare_source(cli, backend_config, &ws, fp).await,
             None => Watched::Gone,
         };
-        // A decommissioned backend: no state there, or a reader error (credentials revoked).
-        // Not knowing where it is (another configuration) proves nothing: refused.
-        if !matches!(found, Watched::Gone | Watched::Unreadable(_)) {
+        // A decommissioned backend: no state there, or a reader error (credentials revoked,
+        // the bucket gone). A backend that did not answer in time, or a configuration that
+        // cannot say where it is, proves nothing: refused.
+        let decommissioned = match &found {
+            Watched::Gone => true,
+            Watched::Unreadable(why) => !why.contains("no answer from"),
+            _ => false,
+        };
+        if !decommissioned {
             return Err(guard::precondition(
                 "state",
                 format!(
@@ -819,7 +825,7 @@ async fn reconfirm(cli: &Cli, adopt: bool, accept: bool, options: &VerifyOptions
             }
             report
         }
-        true => adopt_source(cli, &*backend, &ws, &owned, &fp, json, accept, options).await?,
+        true => adopt_source(cli, &*backend, &ws, &rec, &fp, json, accept, options).await?,
     };
     let run = verify_run(&*backend, &ws, verify_event(&report)["verify"].clone()).await?;
     let mut rec = with_verify(rec, &report, Some(run));
@@ -843,12 +849,16 @@ async fn adopt_source(
     cli: &Cli,
     backend: &dyn StateBackend,
     ws: &Workspace,
-    owned: &crate::migration::record::Fingerprint,
+    rec: &Record,
     fp: &crate::migration::record::Fingerprint,
     json: String,
     accept: bool,
     options: &VerifyOptions,
 ) -> Result<VerifyReport> {
+    let owned = rec
+        .fingerprints
+        .get(step::OWNED)
+        .context("the record holds no cut-over fingerprint")?;
     let (lineage, serial) = (fp.version.lineage.as_deref(), fp.version.serial);
     let newer = matches!((serial, owned.version.serial), (Some(new), Some(old)) if new > old);
     if lineage != Some(ws.lineage.as_str()) || !newer {
@@ -890,6 +900,20 @@ async fn adopt_source(
     }
     let source = fp.source.clone();
     let write = async {
+        // Under the lock: still the record this reconfirm read (no other reconfirm, handback
+        // or watch moved it meanwhile).
+        let now = guard::active(backend, ws).await?;
+        if !now.as_ref().is_some_and(|n| {
+            n.row.id == rec.row.id
+                && n.row.version == rec.row.version
+                && n.state == MigrationState::SourceWritten
+        }) {
+            return Err(crate::state::error::Refused::error(
+                "record_changed",
+                "The migration record changed while this reconfirm ran: run it again. Nothing \
+                 was changed.",
+            ));
+        }
         let provenance = crate::with_state_source(crate::run_provenance(None), Some(&source));
         let run = crate::begin_run(backend, &ws.id, "sync", 0, &provenance).await?;
         let holder = crate::state::lock::process_holder();
