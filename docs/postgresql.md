@@ -143,8 +143,13 @@ From 0.11.2, oxid also sets `default_transaction_isolation = 'read committed'` a
 whose default is SERIALIZABLE or REPEATABLE READ no longer refuses every write. Behind a
 transaction pooler, set it on the role too.
 
-Every command applies pending schema migrations on first use, under an advisory lock so that two
-runners never migrate at once. From 0.10.0, `oxid state migrate` does it explicitly and prints
+Every command that writes state applies pending schema migrations on first use, under an
+advisory lock so that two runners never migrate at once. From 0.11.4 the read-only commands
+(`plan`, `show`, `query`, `output`, `history`, `drift`, `blast-radius`, `state list`, `state
+show`, `state pending inspect`, `workspace list`, and `migration assess`, `verify` and `status`)
+run no DDL: on a pending numbered migration they refuse
+with `migration_required`, naming `oxid state migrate`, instead of applying it, and older write
+functions alone do not stop them. From 0.10.0, `oxid state migrate` does it explicitly and prints
 each version (`--dry-run` lists them and changes nothing, though connecting still creates an
 `OXID_DATABASE_SCHEMA` that does not exist yet). 0.10.0 itself adds no migration: the schema
 stays at version 10.
@@ -200,6 +205,45 @@ migrations.
 
 `runs.oxid_version` shows which versions wrote runs recently:
 `SELECT oxid_version, max(started_at) FROM runs GROUP BY 1 ORDER BY 2 DESC`.
+
+### Upgrading
+
+Upgrade the way [the write functions and mixed versions](#the-write-functions-and-mixed-versions)
+describes: a backup, `oxid state migrate` once with the new binary as the owner of oxid's tables,
+then the runners. A database another, newer oxid marked as readable but not writable opens read
+only: plans and queries work, and writes are refused (`schema_too_new`, `details.mode:
+"read_only"`) until oxid is upgraded.
+
+**To 0.11.4.** No numbered migration (the schema stays at 13); `oxid state migrate` installs write
+functions version 4, which keep every version 3 function 0.11.3 calls, and creates three tables:
+
+- `migration_records`, the [workspace migrations](migrating.md#6-the-guided-migration-oxid-migration):
+  every login that holds rights on `resources` gets the same rights on it (a reporting login
+  with `SELECT` on `resources` gets `SELECT`), so the migration guard can read it; a login
+  granted table rights by hand later needs it too (the refusal names the grant);
+- `plan_keys`, the keys of saved plans without encryption at rest, private: read only through
+  `oxid_plan_key`;
+- `client_sightings`, private: each write by an oxid older than 0.11.4 notes its database login
+  there (at most once an hour), so `oxid migration freeze`, `cutover` and `handback` can refuse
+  while one is still running.
+
+Creating them takes a lock that briefly blocks writes to `workspaces`: run the first 0.11.4
+`oxid state migrate` at a quiet time. Until it has run:
+
+- after `setup-roles`, a writer that is not a member of the owner role is refused its first
+  write: "The state database needs its write functions updated (installed: version 3; this
+  oxid's: 4), which only an administrator (a member of ...) may apply: ask one to run `oxid state
+  migrate` with this oxid. Nothing was changed." Before `setup-roles`, every login that does not
+  own oxid's tables is refused the same way;
+- `plan -out` is refused (`migration_required`): `oxid_plan_key` does not exist yet.
+
+Then, if you use enforced writes, run `oxid state setup-roles` with 0.11.4 again: 0.11.3's
+`setup-roles` refuses a version 4 schema (it finds functions it did not make), and a plan-only
+group made by 0.11.3's `grant-writer -plan-only` cannot run `plan -out` until `grant-writer
+-plan-only` runs with 0.11.4 (0.11.4 warns administrators about it). A 0.11.3 runner keeps
+working on version 4 functions, except that its writes to a workspace being handed back
+(`hand_back_pending`) or written by Terraform after a cut-over (`source_written`) are refused
+(`OXW10`), and its `workspace delete` of a workspace with a migration record fails.
 
 ### Who wrote a run: `db_user`
 

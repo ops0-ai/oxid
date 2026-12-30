@@ -157,6 +157,17 @@ sensitive output copied into a resource) shows in a query of unencrypted state. 
 | `state_corrupt` | `ask_human` | The state database is damaged: a human restores it from a backup |
 | `record_changed` | `retry` | The workspace's migration record changed while the command ran: run it again |
 
+In agent mode (0.11.4), these workspace migration and recovery commands are for a person
+(`approval_required`): `oxid migration freeze`, `cutover`, `handback`, `reconfirm`, `retire`,
+`abort` and `bulk cutover`, `oxid migration verify -keep`, and `oxid state pending reconcile`.
+`verify -reference PATH` and `OXID_REFERENCE_BIN` are refused with `verify_reference`: only the
+pinned `-reference-version` download is accepted, since a binary an agent chose would read the
+state copy. Agents may run
+`oxid migration assess`, `verify`, `status`, `bulk assess` and `bulk verify`, and
+`oxid state pending inspect`, which only read (verify writes only to its temporary directory, and
+records the result when the workspace has a migration record). An agent that meets `quarantined`
+runs `oxid state pending inspect` and shows the result to a person.
+
 `oxid sync -accept-source` (mirroring a handed-back workspace whose objects Terraform's state
 holds otherwise than oxid) is refused in agent mode (`approval_required`). From 0.11.4 `oxid sync`
 takes `-json`: `{"format_version": "1", "workspace", "updated", "added", "removed", "fidelity"}`.

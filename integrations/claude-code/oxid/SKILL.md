@@ -135,10 +135,15 @@ lock file, workspace or oxid version changed after the plan was made.
 - If your checkout may be older than the change that made the plan stale, tell the
   human: a plan made from an old checkout would revert that change.
 
-**Pending operations** (`Refusing to create ...: an earlier run may already have created it`
-or `Operations were started but never saved`; `pending_operations`): an earlier run was
-killed mid-apply. Stop and show the human what `oxid plan` lists; `oxid state pending clear`
-is a human decision.
+**Pending operations** (`Operations were started but never saved`, `pending_operations`,
+or from 0.11.4 `quarantined`): an earlier run was killed mid-apply. Run `oxid state pending
+inspect` (it only reads) and show the human what it lists; `oxid state pending reconcile` and
+`oxid state pending clear` are a human's decision, and agent mode refuses reconcile.
+
+**Workspace migrations** (0.11.4, `migration_in_progress`, `migration_precondition`,
+`source_written`): `oxid migration assess`, `verify -reference-version 1.11.5` and `status` are
+yours to run; freeze, cutover, handback, reconfirm, retire and abort are a human's. Report the
+refusal and the command it names.
 
 **Anything else**: report the error as printed. Do not try flags at random.
 
@@ -165,7 +170,8 @@ in this conversation:
 
 - `oxid destroy` (and any `plan -destroy`): show the list of resources first.
 - `oxid state rm`, `oxid state mv`, `oxid state unlock`, `oxid state pending clear`,
-  `oxid state recover`, `oxid import ...`, `oxid sync`, `oxid workspace delete`.
+  `oxid state pending reconcile`, `oxid state recover`, `oxid import ...`, `oxid sync`,
+  `oxid workspace delete`, and every `oxid migration` step but `assess`, `verify` and `status`.
 - `oxid apply -auto-approve`, `-target` on an apply, and `-refresh=false`.
 - `oxid state setup-query-role` and anything that creates database logins.
 

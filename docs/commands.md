@@ -318,6 +318,19 @@ download of the state included. The default is 60 seconds; a duration such as `9
 raises it for a large state on a slow link. A value that is not a duration is ignored with a
 warning.
 
+#### `OXID_SOURCE_WATCH_TIMEOUT`
+
+New in 0.11.4. How long the source watch of a migrated workspace may take
+([migrating](migrating.md#6-the-guided-migration-oxid-migration)): the metadata call that checks
+the old backend before each write, `plan`, `drift` and `oxid migration status`, and the
+credential probe of `oxid migration assess -check-credentials`. The default is 10 seconds. Past
+it the watch warns and the command goes on. An invalid value is warned of and the default used.
+
+#### `OXID_REFERENCE_BIN`
+
+New in 0.11.4. The OpenTofu binary `oxid migration verify` compares with when `-reference` is not
+given (it must be OpenTofu 1.11 or 1.12). Refused in agent mode: use `-reference-version`.
+
 #### `OXID_PROVIDER_RPC_TIMEOUT`
 
 New in 0.11.2. How long oxid waits for a provider to answer a call other than
@@ -424,7 +437,9 @@ oxid state mv <from> <to>              # move a resource, or a module instance (
 oxid state unlock <address>            # release a lock left by a crashed run
 oxid state unlock --run <id>           # release every lock of a run (`oxid query "SELECT id, status, holder FROM runs"`)
 oxid state recover <file>              # save the objects of .oxid/errored-<run>.json
-oxid state pending clear <address>     # forget a journaled create that never happened
+oxid state pending inspect [ADDRESS]   # unfinished provider operations, their runs and locks (reads only; 0.11.4)
+oxid state pending reconcile ADDRESS   # read the object back and record what is true (-accept-read, -keep-state, -absent; 0.11.4)
+oxid state pending clear <address>     # forget a journaled operation without reading anything
 oxid state pending clear -all <address> # also forget its deposed or replaced old objects
 oxid state setup-query-role            # PostgreSQL: read-only role for `oxid query`
 oxid state export [-out=FILE] [-force] [-backend-config=...] # write the state as a Terraform .tfstate (encrypted as the `encryption` block says; -unencrypted); refused if Terraform wrote since
@@ -453,7 +468,19 @@ oxid blast-radius <resource> --reverse # upstream dependency chain
 oxid blast-radius --plan               # blast radius for planned changes
 oxid history <resource>                # resource change audit trail
 oxid drift                             # detect drift (exit 2 when found; never writes)
-oxid sync [FILE|-]                     # mirror Terraform state: the configured backend, a file or stdin (-adopt-lineage, -backend-config)
+oxid sync [FILE|-]                     # mirror Terraform state: the configured backend, a file or stdin (-adopt-lineage, -backend-config, -json)
+oxid sync -accept-source               # end a handback whose source differs from oxid's export (a person; 0.11.4)
+oxid init -strict-fidelity             # refuse a state with fields oxid does not keep (import tfstate and sync too; 0.11.4)
+oxid migration assess                  # is each workspace ready to move? (-check-credentials, -bundle FILE, -all-workspaces; 0.11.4)
+oxid migration verify -reference-version 1.11.5   # plan with OpenTofu and oxid on a copy of the state and compare
+oxid migration freeze -paused TEXT     # record that Terraform's writers are stopped (a person)
+oxid migration cutover -reference-version 1.11.5  # final sync, verify, take over (a person)
+oxid migration status                  # the record, the source watch, recent events (exit 2: source written)
+oxid migration reconfirm [-adopt-source]  # accept a Terraform write after the cut-over (a person)
+oxid migration handback -out=FILE      # refuse oxid writes, export the state for `tofu state push` (-cancel; a person)
+oxid migration retire -attest TEXT     # stop watching the decommissioned old backend (a person)
+oxid migration abort                   # abandon the migration before the cut-over (a person)
+oxid migration bulk assess|verify|cutover -inventory FILE  # many workspaces, canary first
 oxid output --json                     # show outputs (Terraform-compatible)
 oxid watch                             # watch Terraform/OpenTofu JSON output
 oxid graph                             # dependency graph (DOT format)
@@ -817,11 +844,21 @@ must be set again (`-var`, `-var-file`, `TF_VAR_*`), or the apply is refused nam
 value other than the plan's is accepted. With `encryption { plan { enforced = true } }`, `plan
 -out` is refused.
 
-The file carries a SHA-256 of its contents, so a truncated, damaged or edited file is refused.
-That is integrity, not authenticity: anyone who can write the file can also recompute the hash, so
-keep plan files where only the people and jobs that may apply can write them. Like Terraform's, a
-plan file holds sensitive values in plain text (planned attributes and variable values). Oxid
-writes it owner-only (0600 on Unix); treat it, and any CI artifact holding it, as a secret.
+From 0.11.4 plan files are `oxid-plan-v2`: the configuration and each variable value are bound
+by HMAC-SHA-256 commitments, and the whole file by a MAC, under a key per workspace (derived from
+the data key with [encryption at rest](encryption.md#saved-plans-and-errored-files); otherwise a
+random key in `<database>.plan-keys/` on SQLite or the table `plan_keys` on PostgreSQL). A
+truncated, damaged or edited file is refused, and the file holds no plain hash of a variable's
+value. Plans never cross oxid versions: 0.11.4 refuses a 0.11.3 file ("unsupported plan file
+format "oxid-plan-v1" (this oxid reads oxid-plan-v2). Re-run `oxid plan -out`."), and 0.11.3
+refuses a 0.11.4 one. On SQLite without encryption, apply needs the `.plan-keys` directory next to
+the database: a CI job that carries only `.oxid/oxid.db` from plan to apply is refused
+(`saved_plan_mismatch`) and must carry `.oxid/oxid.db.plan-keys/` too. On PostgreSQL, a planner
+login needs `oxid_plan_key` (granted by 0.11.4's `setup-roles` and `grant-writer -plan-only`),
+and `plan -out` is refused (`migration_required`) until `oxid state migrate` installed the 0.11.4
+write functions. Like Terraform's, a plan file holds sensitive values in plain text (planned
+attributes and variable values). Oxid writes it owner-only (0600 on Unix); treat it, and any CI
+artifact holding it, as a secret.
 
 The workspace a command uses is, in order: `OXID_WORKSPACE`, `TF_WORKSPACE` (both for one process,
 checked like `workspace select`, which refuses while either is set), the one `oxid workspace
@@ -853,9 +890,10 @@ run (`init`'s import, the empty-workspace check, finding dead runs).
 
 Before a create or delete is sent to a provider, a `pending_ops` row records it; saving the result
 removes it in the same transaction. If oxid is killed in between, the next `plan`/`apply`/`destroy`
-lists the address ("it may exist in reality but is not in state"), and `apply` will not create it
-again until you `oxid import resource <address> <id>` it or run `oxid state pending clear
-<address>`.
+lists the address ("it may exist in reality but is not in state"). From 0.11.4 `apply`,
+`destroy` and `refresh` refuse any change there (`quarantined`) until `oxid state pending
+reconcile <address>` reads the object back and records what is true; `oxid state pending inspect`
+lists them ([recovery](state-and-safety.md#unfinished-operations-inspect-and-reconcile)).
 
 If saving state fails mid-apply, the run starts nothing new, lets what is running finish, writes
 the objects it could not save to `.oxid/errored-<run_id>.json` (mode 0600), releases its locks and
@@ -1018,7 +1056,7 @@ until `oxid state recover` saves them.
 It refuses, writing nothing:
 
 - while operations were started but never saved (`oxid plan` lists them): the state may not match
-  the real objects. Resolve them with `oxid apply` or `oxid state pending clear <address>` first;
+  the real objects. Resolve them with `oxid state pending reconcile <address>` first;
 - a resource in a status other than created or tainted, without a provider, or without a recorded
   schema version (rows an older oxid wrote; `oxid apply` records it), or whose address disagrees
   with its module, mode, type or name;

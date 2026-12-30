@@ -5,6 +5,15 @@ configuration before relying on it: anything unsupported stops the run with an e
 Known differences from OpenTofu are listed under "Known limits" in the
 [CHANGELOG](../CHANGELOG.md#known-limits).
 
+The [capability matrix](capability-matrix.md) lists each language feature and setting as
+`tested` (with the tests that prove it), `partial`, `rejected` (refused by name) or `untested`.
+It is generated from `tests/capabilities.csv`, and a test fails when it falls out of date or
+when a construct the parser reads is in neither `tested` nor `rejected`.
+
+To compare oxid with OpenTofu on your own workspace, run `oxid migration verify`: it plans the
+same state with both, with refresh, and lists every difference
+([migrating](migrating.md#6-the-guided-migration-oxid-migration)).
+
 ## Files, variables and providers
 
 oxid reads `.tf`, `.tf.json`, `.tofu` and `.tofu.json` files, `.tfvars`, `-var`, `-var-file` and
@@ -18,8 +27,15 @@ replace arguments, nested blocks replace every block of their type, `lifecycle` 
 `create_before_destroy`, `prevent_destroy` and `ignore_changes` one by one, and each
 `required_providers` entry replaces its own. As in OpenTofu, an override file may not set
 `depends_on` or hold `moved`, `import`, `removed`, `check`, condition or validation blocks.
-Not supported yet in an override file: an `encryption` block, and a variable `type` override
-where either type has `optional()` defaults; keep them in a primary file.
+From 0.11.4 an `encryption` block in an override file is merged too (#37): key providers and
+methods of the same type and name take the override's arguments, a `state` or `plan` target
+takes the override's `method` and `fallback` and stays `enforced` if either sets it, and
+anything new is added. Not supported yet in an override file: a variable `type` override where
+either type has `optional()` defaults; keep it in a primary file.
+
+`-refresh=false` reads data sources, as OpenTofu does (from 0.11.4, #199; before, oxid skipped
+those without cached state). A destroy plan with `-refresh=false` reads none and uses cached
+state, as OpenTofu's.
 
 The built-in functions are checked against `tofu console` on 1,928 cases. The 9 known differences
 (number literals, and one refinement) are listed in
@@ -145,11 +161,27 @@ error. A provider configuration in the root module may read one: it is opened be
 provider is configured (from variables, locals and other ephemeral resources, not from
 managed resources or data sources), kept open until the providers stop, and opened again,
 with the provider configured again, for the apply. A destroy opens only what provider
-configuration reads. Not yet: the JSON UI's open and close messages, and child module
-provider configurations that read an ephemeral resource.
+configuration reads. From 0.11.4, `-json` writes OpenTofu 1.11.5's
+`ephemeral_action_started` and `ephemeral_action_complete` messages for each open, renew and
+close, and a `planned_change` with action `open` per opened instance (#38). Not yet: child
+module provider configurations that read an ephemeral resource.
 
 Azure (`azurerm`, `azapi`) has not been tested live. The `azurerm` backend reader is tested
 against the Azurite storage emulator and local stand-ins for Azure AD.
+
+## OpenTofu 1.12
+
+From 0.11.4, OpenTofu 1.12.16 is a second reference beside 1.11.5: `oxid migration verify
+-reference-version 1.12.16` compares with it, and the module corpus runs against both every
+week. oxid still follows 1.11's language and plan output. The corpus cases whose result differs
+between the two references, and why (`tests/e2e/corpus-baseline-1.12-changes.csv`):
+
+| Difference | Cases |
+|---|---|
+| OpenTofu 1.12 no longer lists ephemeral resources in `planned_values` and `resource_changes` (actions `open` and `close`); oxid does, as 1.11 | 4 ephemeral cases |
+| OpenTofu 1.12's human plan adds `# (imported from "<id>")` under an imported resource; oxid prints 1.11's text | 7 import cases |
+| OpenTofu 1.12 names `action_reason` `replace_by_triggers` in the `terraform-data-replace` case; oxid names none | 1 |
+| Resource identity (`identity`, `identity_schema_version`, `before_identity`, `after_identity`), which 1.12 writes: oxid does not store it until 0.11.5 (#137), so the corpus leaves it out of the comparison and `verify` does not compare it | every case with identity |
 
 ## Module corpus results
 

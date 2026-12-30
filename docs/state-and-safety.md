@@ -66,7 +66,7 @@ What is atomic: each resource's row, its history row and its journal entry are w
 - **Ctrl-C (or SIGTERM, or SIGHUP from a closed terminal or SSH session)** starts nothing new and asks providers to stop the operations in progress. What they report is saved; an object a create left half-made is kept as tainted. The command exits 130, releases its locks (or says so, with the unlock command, if it could not) and records the run with error code `interrupted`. A second Ctrl-C stops at once, which can leave resources that exist but are not in state; the run is still recorded as interrupted, and its last state calls wait at most a few seconds (a third Ctrl-C exits at once). While a command waits for a lock (`-lock-timeout`), an interrupt stops the wait at once: exit 130, nothing locked, no run recorded. Started with SIGHUP ignored (`nohup oxid apply &`), oxid leaves it ignored, so logging out does not interrupt the run.
 - **Lost locks** (the state could not be reached to renew them, or the machine slept past the 10 minute lease) stop the run as a first Ctrl-C does, providers asked to stop included, since another run may take the locks. The command fails; run `oxid plan` to reconcile state.
 - **A failed state write** (the database went away) keeps the objects the provider returned in `.oxid/errored-<run_id>.json`, written as soon as a write fails and again when the run ends, each time replaced whole (if the working directory cannot be written, an owner-only `oxid-errored-<run_id>.json` in the temp directory, which the error names; the objects are never printed in plain text). `oxid state recover .oxid/errored-<run_id>.json` saves them. Once PostgreSQL is unreachable, the remaining writes fail at once (a pool connection is waited for 30 s, `OXID_PG_ACQUIRE_TIMEOUT_SECS` to change it, and a write that gets no answer for 5.5 minutes is treated as of unknown outcome), so the run stops quickly.
-- **A killed process** (`kill -9`, a lost machine) leaves its operations in the journal, and its `local-exec` command is killed with it. Plans warn about every unfinished operation. Applies and destroys refuse any change at an address whose operation belongs to a run that may still be going: one still marked `running`, or one marked `crashed` with error code `lease_expired` (its locks expired without its process being seen to die, on another host or a machine asleep: the next command that takes a lock marks it so, and its process may still be running, with a provider call in flight). The refusal names the run; resolve it once its process is known to be gone with `oxid state unlock --run <id>`, or, having resolved the operation by hand, with `oxid state pending clear <address>`. Operations of any other crashed run (its process seen to die, or unlocked) block only creates: an apply that would create an object at one of those addresses is refused until you resolve it (if the object exists, import it with `oxid import`; if it does not, `oxid state pending clear <address>`); other changes there go ahead, with the warning. A dead run's locks are released by the next command on the same host, or expire 10 minutes after their last renewal elsewhere, and the run is marked `crashed`.
+- **A killed process** (`kill -9`, a lost machine) leaves its operations in the journal, and its `local-exec` command is killed with it. Plans warn about every unfinished operation. Applies and destroys refuse any change at an address whose operation belongs to a run that may still be going: one still marked `running`, or one marked `crashed` with error code `lease_expired` (its locks expired without its process being seen to die, on another host or a machine asleep: the next command that takes a lock marks it so, and its process may still be running, with a provider call in flight). The refusal names the run; once its process is known to be gone, run `oxid state unlock --run <id>`, then `oxid state pending reconcile <address>`. From 0.11.4 an operation of any other crashed run (its process seen to die, or unlocked) **quarantines** its address: an apply, destroy or refresh that would change it in any way (create, update, delete, replace, move, import, or destroy a deposed object there) is refused (`quarantined`) until `oxid state pending reconcile <address>` records what is true ([below](#unfinished-operations-inspect-and-reconcile)). In 0.11.3 only creates were refused there, and updates and deletes went ahead. A dead run's locks are released by the next command on the same host, or expire 10 minutes after their last renewal elsewhere, and the run is marked `crashed`.
 
 Run times (`started_at`, `completed_at`) come from PostgreSQL's clock on PostgreSQL (from
 0.11.2, for every login), and from each runner's own clock on SQLite: runners that share one
@@ -218,6 +218,67 @@ SQLite and PostgreSQL, and fails closed when the key is missing or wrong. What i
 commands (`oxid state encryption status|enable|rotate-key|rekey|disable`) and the limits:
 [encryption at rest](encryption.md).
 
+### Unfinished operations: inspect and reconcile
+
+New in 0.11.4. When a run dies between starting a provider call and saving its outcome, oxid
+does not know whether the object exists or what it holds. `oxid plan` warns about each such
+operation, and every change at its address is refused until a person reconciles it. oxid never
+unlocks or resolves one by itself.
+
+```bash
+oxid state pending inspect                 # every unfinished operation of the workspace (reads only)
+oxid state pending inspect aws_instance.web
+```
+
+```text
+Unfinished provider operations in workspace "default":
+  - aws_instance.web (create, run 0b7e... crashed, started 2026-12-30T10:02:11Z) [unknown]: outcome unknown, changes there are refused: `oxid state pending reconcile aws_instance.web`
+```
+
+Each operation is one of:
+
+| State | Means | Next step |
+|---|---|---|
+| `in_flight` | its run still renews a lock | wait for it |
+| `unknown`, quarantined | its run is gone | `oxid state pending reconcile <address>` |
+| `unknown`, not quarantined | its run holds no live lock, but its process may be asleep or on another machine (`running`, or `crashed` with `lease_expired`) | once its process is known to be gone, `oxid state unlock --run <id>`, then reconcile |
+| `deposed` | an old object of a replacement | none: the next apply destroys it |
+
+`inspect` also lists the workspace's locks and errored files not yet recovered (`oxid state
+recover FILE`), and on SQLite runs `PRAGMA integrity_check`. It exits 2 when any operation is
+`unknown`, else 0. Agent mode allows it. `-json`:
+
+```json
+{"format_version": "1", "workspace": "default",
+ "operations": [{"address": "aws_instance.web", "action": "create", "run_id": "0b7e...",
+   "run_status": "crashed", "started_at": "...", "state": "unknown",
+   "planned_id": null, "quarantined": true}],
+ "locks": [], "errored_files": [], "integrity": []}
+```
+
+`oxid state pending reconcile ADDRESS` takes the address's lock, reads the object back from the
+provider (read-only) when the operation has an id, and shows the stored row, the journaled plan
+and the provider's read side by side, with sensitive values masked. Without a flag it only shows
+(exit 2). Then a person chooses:
+
+| Flag | Records | Allowed when |
+|---|---|---|
+| `-accept-read` | the provider's read becomes the row | the read found the object (the only choice when several operations are left at the address) |
+| `-keep-state` | the stored row stays as it is | a row exists |
+| `-absent` | the object does not exist: the row, if any, is removed | the read found nothing, and no errored file of that run exists |
+
+The choice and the cleared journal row are committed in one transaction, and the run is
+recorded as `state pending reconcile`. A create whose id never came back cannot be read:
+reconcile says so, and names `oxid import resource <address> <id>` for an object that exists
+(an `import` block is refused while the address is quarantined) and `-absent` for one that does
+not. `-absent` then warns that oxid could not check: if the provider made the object, nothing
+tracks it.
+
+Reconcile is refused (`pending_operations`) while the operation's run may still be going, and in
+agent mode (`approval_required`). A mirror refuses it: `oxid sync` resolves a mirror's journal.
+`oxid state pending clear <address>` still forgets an operation without reading anything, for a
+person who resolved it by hand.
+
 ### The state schema
 
 What `oxid query` reads, table by table. `oxid query --schema` lists the tables and columns of your
@@ -233,6 +294,7 @@ is answered with the real ones. On SQLite, `SELECT name FROM sqlite_master` list
 | `run_resources` | resource a run changed | `run_id`, `resource_address`, `action`, `status`, `error_message` |
 | `resource_locks` | lock held | `resource_address`, `locked_by`, `locked_at`, `expires_at` |
 | `pending_ops` | operation started but never saved (the crash journal) | `address`, `action`, `run_id`, `created_at` |
+| `migration_records` | workspace migration (0.11.4; `oxid migration`) | `workspace_id`, `state`, `active`, `attestation_json`, `verify_json`, `last_event_at`, `state_changed_at`; on SQLite only (PostgreSQL has no query view of it in 0.11.4) |
 | `resource_outputs` | output | `output_name`, `output_value` (sensitive ones read `(sensitive value)`), `sensitive` |
 
 **`resources.version`** is the row's version for optimistic concurrency, not a count of changes to
@@ -286,12 +348,16 @@ control; and the cloud's own audit log, joined to a run through the
 
 ### Backup, restore and recovery
 
+#### Backups
+
 **What to back up.** The state (`.oxid/oxid.db`, or the PostgreSQL schema named by
 `OXID_DATABASE_SCHEMA`) and, if [encryption at rest](encryption.md) is on, the key with it: the
 passphrase (`OXID_STATE_PASSPHRASE` or the `pbkdf2` one), or access to the same KMS, OpenBao or
 external key, plus the `encryption` block that names it. A backup restored without its key cannot
 be read: oxid fails closed. A backup taken before `oxid state encryption enable` holds the secrets
-in plain text.
+in plain text. On SQLite without encryption, also the plan keys next to the database
+(`.oxid/oxid.db.plan-keys/`, 0.11.4): restored without them, earlier saved plans are refused as
+stale, and you plan again.
 
 **SQLite.** oxid keeps the database in WAL mode, so recent writes can sit in `oxid.db-wal` and a
 plain `cp` of `oxid.db` can miss them. Take a consistent copy with SQLite itself, while no run
@@ -304,11 +370,17 @@ sqlite3 .oxid/oxid.db "VACUUM INTO '/backups/oxid-$(date +%Y%m%d%H%M).db'"
 (`.backup` in the `sqlite3` shell, or the SQLite backup API, works too.) The copy is a whole
 database oxid opens as it is.
 
-**PostgreSQL.** Dump oxid's schema, with the database's own tools, as a login that can read it:
+**PostgreSQL.** Dump oxid's schema and its query views, with the database's own tools (a
+`pg_dump` of the server's major version), as a login that can read them:
 
 ```bash
-pg_dump --schema="${OXID_DATABASE_SCHEMA:-public}" --format=custom --file=oxid-state.dump "$OXID_DATABASE_URL"
+s="${OXID_DATABASE_SCHEMA:-public}"
+pg_dump --format=custom --schema="$s" --schema="${s}_redacted" --file=oxid-state.dump "$OXID_DATABASE_URL"
 ```
+
+Leave out `--schema="${s}_redacted"` when `oxid state setup-query-role` never ran (there are no
+views). CI restores this dump into a schema that oxid wrote since and plans no changes
+(`tests/backup_restore_test.rs`).
 
 A dump is consistent on its own (one snapshot), runs alongside applies, and includes oxid's
 write functions and its key table. Three things it leaves out or ties down:
@@ -318,10 +390,10 @@ write functions and its key table. Three things it leaves out or ties down:
 - **Roles.** Roles live outside the schema. Create them on the new server before restoring (the
   dump's owners and grants name them), or restore with `pg_restore --no-owner --no-privileges`
   and then run `oxid state setup-roles` as the database owner.
-- **The query views and `pgcrypto`.** `--schema` dumps only oxid's schema: the query views in
-  `<schema>_redacted` and the `pgcrypto` extension (in `public` by default) are not in it.
-  After restoring, run `oxid state setup-query-role` to make the views again, and
-  `CREATE EXTENSION IF NOT EXISTS pgcrypto` if the server lacks it.
+- **The query views and `pgcrypto`.** `--schema` dumps only the schemas named: without
+  `<schema>_redacted` the query views are not in it, and the `pgcrypto` extension (in `public` by
+  default) never is. After restoring, run `oxid state setup-query-role` to make missing views
+  again, and `CREATE EXTENSION IF NOT EXISTS pgcrypto` if the server lacks it.
 
 **What restoring an older copy means.** State goes back to the moment of the backup, and the
 cloud does not:
@@ -339,12 +411,23 @@ cloud does not:
 1. Stop every runner of the workspace (CI jobs, schedules, agents), so nothing writes while you
    restore.
 2. Restore the copy: replace `.oxid/oxid.db` (and remove `oxid.db-wal` and `oxid.db-shm` next to
-   it), or restore the dump into an empty schema (`pg_restore --dbname=...`).
+   it), or restore the dump: `pg_restore --clean --if-exists --no-owner
+   --dbname="$OXID_DATABASE_URL" oxid-state.dump` (into the same schema name; add
+   `--no-privileges` on a server without the dump's roles, then run `oxid state setup-roles`).
 3. Run `oxid plan`. Objects created since the backup show as to be created; objects destroyed
    since then are found missing on refresh.
 4. For each object that exists but shows as to be created, `oxid import <address> <id>`, until
    `oxid plan` shows only the changes you expect.
 5. Discard saved plans made after the backup was taken, then start the runners again.
+
+**A damaged SQLite file.** From 0.11.4, the first read-write open after a run that ended
+uncleanly (crashed, or `running` with no live lock) runs `PRAGMA integrity_check`, once per such
+run (the checked run ids are kept in `.oxid/oxid.db.integrity-checked`), so that open is slower
+once. Any answer but `ok`, and a "file is not a database" or "malformed" error from any command,
+is refused with `state_corrupt`: restore the latest `VACUUM INTO` copy as above. Do not restore
+`oxid.db.pre-0.11` unless nothing newer exists: it is older than 0.11 and lacks every later
+change, so plans would create objects that exist. `oxid state pending inspect` runs the check on
+demand.
 
 **Incident checklist.** When a run failed, died or was cut off:
 
@@ -354,9 +437,10 @@ cloud does not:
 2. Once its process is known to be gone, release its locks: `oxid state unlock --run <id>`.
 3. If it wrote `.oxid/errored-<run_id>.json` (a failed state write), save those objects:
    `oxid state recover .oxid/errored-<run_id>.json`.
-4. Run `oxid plan`. It lists the operations the run left unfinished (the journal). For each
-   address: if the object exists, `oxid import` it; if it does not,
-   `oxid state pending clear <address>`.
+4. Run `oxid state pending inspect`. It lists the operations the run left unfinished (the
+   journal). For each address, `oxid state pending reconcile <address>` reads the object back;
+   then record what is true with `-accept-read`, `-keep-state` or `-absent`
+   ([above](#unfinished-operations-inspect-and-reconcile)).
 5. Run `oxid plan` again and apply once it shows what you expect.
 
 ### Limits and sizing

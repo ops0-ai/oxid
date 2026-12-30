@@ -236,6 +236,11 @@ instead of warning: in a shallow or partial clone, and also in a full clone when
 more than 2000 commits back. Any other value than `strict` (or unset) is an error. It is off by default, since CI
 checkouts are shallow unless told otherwise.
 
+From 0.11.4 the warning for a shallow or partial clone ends "Set OXID_STALE_GUARD=strict to
+refuse such updates now: from oxid 0.12.0 they are refused by default.", and each run that warned
+records the addresses and reasons (`provenance.details.stale_guard_warning`). Give CI the full
+history now (`fetch-depth: 0`, `git fetch --unshallow`) so its jobs keep working then.
+
 ## Pinned workspaces
 
 A pin says which commit a workspace must be at least as new as. It is for workspaces where only
