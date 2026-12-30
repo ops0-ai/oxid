@@ -67,7 +67,8 @@ show an auditor. Each section links to the details.
   and provider functions run with this environment's credentials, so run it with read-only cloud
   credentials and on a checkout you trust. It works in an owner-only temporary directory
   (`$TMPDIR/oxid-verify-<random>`, removed at the end unless `-keep`, and by a later verify after
-  24 hours when a verify is killed) holding a copy of the
+  24 hours when a verify is killed; a `-keep` directory is never removed: delete it yourself)
+  holding a copy of the
   configuration and the state; the reference gets oxid's environment without oxid's secrets
   (`OXID_STATE_*`, database URLs), without `TF_CLI_ARGS*`, `TF_DATA_DIR` and `TF_LOG*`, and with
   its backend replaced by a local one in that directory, so it never reads or writes the old

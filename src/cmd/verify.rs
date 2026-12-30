@@ -1208,6 +1208,8 @@ impl TempDir {
 
     fn keep(&self) -> PathBuf {
         self.keep.set(true);
+        // The sweep never removes a kept directory; at worst an unmarked one goes after a day.
+        let _ = std::fs::write(self.path.join(KEPT_FILE), "");
         self.path.clone()
     }
 }
@@ -1242,6 +1244,9 @@ fn private_dir(path: &Path) -> bool {
 /// The file naming the pid of the verify that made the directory.
 const PID_FILE: &str = "pid";
 
+/// The file marking a directory `-keep` kept: the person removes it, never the sweep.
+const KEPT_FILE: &str = "kept";
+
 /// Whether the verify that made `dir` still runs (its pid file names a live process).
 fn held_by_live_process(dir: &Path) -> bool {
     let pid = std::fs::read_to_string(dir.join(PID_FILE)).ok();
@@ -1260,7 +1265,8 @@ fn held_by_live_process(dir: &Path) -> bool {
     }
 }
 
-/// Remove this user's verify directories older than 24 hours (a killed verify's).
+/// Remove this user's verify directories older than 24 hours (a killed verify's), but never
+/// one `-keep` kept.
 fn sweep_stale(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
@@ -1276,7 +1282,7 @@ fn sweep_stale(parent: &Path) {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > day);
-        if old && !held_by_live_process(&path) {
+        if old && !held_by_live_process(&path) && !path.join(KEPT_FILE).exists() {
             let _ = std::fs::remove_dir_all(&path);
         }
     }

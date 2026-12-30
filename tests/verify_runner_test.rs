@@ -268,13 +268,16 @@ fn the_reference_gets_no_secret_and_the_directory_goes() {
 }
 
 /// The directory is new, 0700 and ours; another user's, a 0755 one and a symlink are never used
-/// or removed; this user's stale one (over 24 hours) is.
+/// or removed; this user's stale one (over 24 hours) is, unless `-keep` kept it.
 #[test]
 fn temporary_directories_are_private_and_stale_ones_swept() {
     let p = Project::applied();
     let mk = |name: &str, mode: u32| {
         let d = p.tmpdir.join(name);
         std::fs::create_dir(&d).unwrap();
+        if name.ends_with("dd") {
+            std::fs::write(d.join("kept"), "").unwrap();
+        }
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
         let old = Command::new("touch")
             .args(["-t", "202001010000"])
@@ -286,6 +289,7 @@ fn temporary_directories_are_private_and_stale_ones_swept() {
     };
     let stale = mk("oxid-verify-00000000000000aa", 0o700);
     let open = mk("oxid-verify-00000000000000bb", 0o755);
+    let kept = mk("oxid-verify-00000000000000dd", 0o700);
     let target = p.tmpdir.join("elsewhere");
     std::fs::create_dir(&target).unwrap();
     std::fs::write(target.join("keep"), "x").unwrap();
@@ -295,6 +299,7 @@ fn temporary_directories_are_private_and_stale_ones_swept() {
     assert_eq!(exit, 1, "{}", text(&out));
     assert!(!stale.exists(), "a killed verify's directory is removed");
     assert!(open.exists(), "a 0755 directory is not verify's");
+    assert!(kept.exists(), "a -keep directory is the person's to remove");
     assert!(target.join("keep").exists(), "a symlink is not followed");
     let dumped = p.dumped_env();
     // The reference ran in a new directory under TMPDIR: it is in no argument, so look at PWD.
