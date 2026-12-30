@@ -44,6 +44,9 @@ database, so people, CI and AI agents can plan and apply against one state at th
   encrypted on the client, on SQLite and PostgreSQL ([encryption](docs/encryption.md)).
 - **Every change is on record.** State and run history live in SQLite or PostgreSQL, and
   `oxid query` answers who changed what, and why.
+- **Move with evidence.** `oxid migration verify` plans your workspace with OpenTofu and with oxid
+  on a copy of the state and lists every difference, before you switch
+  ([migrating](docs/migrating.md#6-the-guided-migration-oxid-migration)).
 
 It runs your existing configurations and the same providers, from one binary, with no `terraform`
 or `tofu` underneath.
@@ -73,8 +76,16 @@ my-agent | apply     | succeeded
 
 On an existing project, `oxid init` imports your Terraform state (local, S3, GCS, Azure Blob
 Storage, HTTP, pg, or HCP Terraform; it only reads them); `oxid plan` works at once, and state from a
-remote backend stays a read-only mirror until you run `oxid apply -take-over`. See
-[migrating](docs/migrating.md).
+remote backend stays a read-only mirror until a person cuts it over. To move step by step:
+
+```bash
+oxid migration assess                             # ready, degraded or blocked
+oxid migration verify -reference-version 1.11.5   # OpenTofu's plan and oxid's, compared
+oxid migration freeze -paused "Terraform CI disabled"
+oxid migration cutover -reference-version 1.11.5
+```
+
+See [migrating](docs/migrating.md).
 
 <details>
 <summary><b>Other ways to install</b></summary>
@@ -104,8 +115,10 @@ configurations you trust ([state and safety](docs/state-and-safety.md#provisione
 
 Not supported yet: WinRM provisioner connections and variables in module sources,
 among others. Run `oxid init` and `oxid plan` on a copy of your project first; see
-[compatibility](docs/compatibility.md). macOS, Linux and [Windows](docs/windows.md). Upgrading from 0.10:
-[read this first](docs/migrating.md#upgrading-from-oxid-010).
+[compatibility](docs/compatibility.md). macOS, Linux and [Windows](docs/windows.md). Upgrading from 0.11.3:
+[read this first](docs/migrating.md#upgrading-from-oxid-0113) (saved plans must be made again, and
+on PostgreSQL run `oxid state migrate` first); from 0.10:
+[this](docs/migrating.md#upgrading-from-oxid-010).
 
 ## Learn more
 
@@ -136,8 +149,9 @@ configurations and the same providers from one binary, with no `terraform` or `t
 ### Can I bring my existing Terraform state?
 
 Yes. `oxid init` imports it from local, S3, GCS, Azure Blob Storage, HTTP, pg or HCP Terraform,
-reading only. Remote state stays a read-only mirror until a person runs `oxid apply -take-over`,
-and you can hand it back to Terraform with `oxid state export` ([migrating](docs/migrating.md)).
+reading only. Remote state stays a read-only mirror until a person cuts it over (`oxid migration
+cutover`, or `oxid apply -take-over`), and you can hand it back to Terraform with `oxid migration
+handback` or `oxid state export` ([migrating](docs/migrating.md)).
 
 ### How do AI agents use oxid safely?
 
