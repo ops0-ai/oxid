@@ -163,21 +163,25 @@ fn host_id() -> &'static str {
             // Unknown: matches no other process, so no lock is ever taken over early.
             return uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         }
-        // macOS: the boot session's UUID names this machine's boot by itself, and the hostname
-        // changes with the network (DHCP), which would make a crashed run's holder look like
-        // another host's and leave its locks to their lease.
+        // macOS: the machine's persistent UUID (`kern.uuid`) in place of the hostname, which
+        // changes with the network (DHCP) and would make a crashed run's holder look like
+        // another host's, leaving its locks to their lease. The boot time stays in the hash: a
+        // pid from before a reboot names no process now. A holder written by 0.11.3 (hashed
+        // with the hostname) looks like another host's to this: its locks wait for their lease
+        // instead of being taken over early, which is safe.
         #[cfg(target_os = "macos")]
-        if let Some(session) = boot_session_uuid() {
-            return hex::encode(&Sha256::digest(format!("{session}\0{boot}"))[..6]);
+        if let Some(machine) = machine_uuid() {
+            return hex::encode(&Sha256::digest(format!("{machine}\0{boot}"))[..6]);
         }
         hex::encode(&Sha256::digest(format!("{}\0{boot}", hostname()))[..6])
     })
 }
 
-/// `kern.bootsessionuuid`: a UUID macOS makes at each boot.
+/// `kern.uuid`: the machine's persistent UUID (none when it cannot be read: the hostname is
+/// used, as before).
 #[cfg(target_os = "macos")]
-fn boot_session_uuid() -> Option<String> {
-    let name = std::ffi::CString::new("kern.bootsessionuuid").ok()?;
+fn machine_uuid() -> Option<String> {
+    let name = std::ffi::CString::new("kern.uuid").ok()?;
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: `buf` and `len` describe a valid output buffer; the name is NUL-terminated.
