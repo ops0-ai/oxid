@@ -69,6 +69,10 @@ pub enum MigrationCommands {
         /// Go back to oxid_owned before the export is pushed
         #[arg(long)]
         cancel: bool,
+        /// With -cancel: cancel even though the source holds no state (Terraform may be writing
+        /// to another backend; for a human only)
+        #[arg(long)]
+        source_gone_ok: bool,
         #[arg(long = "backend-config", value_name = "PATH_OR_KEY=VALUE")]
         backend_config: Vec<String>,
         /// Print the result as one JSON document on stdout

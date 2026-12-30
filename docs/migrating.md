@@ -737,7 +737,8 @@ workspace is a mirror again.
 - A change of mind before the push: `oxid migration handback -cancel` goes back to `oxid_owned`.
   It is refused when the source moved from what oxid took over (the push may have landed: push
   and sync instead), when the source cannot be checked, and when the handback began in
-  `source_written`; it proceeds when the source holds no state.
+  `source_written`, and when the source holds no state (Terraform may be writing to another
+  backend): a person who checked passes `-source-gone-ok` (refused in agent mode).
 - A 0.11.3 `oxid sync` after the push mirrors the state but cannot end the record: the next 0.11.4
   `oxid sync` or `oxid migration status` records `source_owned`.
 

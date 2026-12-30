@@ -159,10 +159,24 @@ fn flow(db: bool) {
     store.hang.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(precondition(&v), "fingerprint", "{v}");
     assert_eq!(state(&r), "hand_back_pending");
-    // A source with no state at all: no push landed; -cancel proceeds.
+    // A source with no state at all: Terraform may write elsewhere; -cancel is refused unless
+    // a person passes -source-gone-ok (refused in agent mode).
     let held = store.get();
     *store.object.lock().unwrap() = None;
-    let (code, v) = doc(&r, &["handback", "-cancel"]);
+    let (_, v) = doc(&r, &["handback", "-cancel"]);
+    assert_eq!(precondition(&v), "source_gone", "{v}");
+    assert_eq!(state(&r), "hand_back_pending");
+    let o = r.run(
+        &["migration", "handback", "-cancel", "-source-gone-ok"],
+        &[("OXID_AGENT_ID", "test-agent")],
+    );
+    assert!(
+        !o.status.success() && text(&o).contains("is for a human to run"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(state(&r), "hand_back_pending");
+    let (code, v) = doc(&r, &["handback", "-cancel", "-source-gone-ok"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(state(&r), "oxid_owned");
     store.set(&held);

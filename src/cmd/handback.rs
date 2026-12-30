@@ -18,6 +18,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         unencrypted,
         force,
         cancel,
+        source_gone_ok,
         backend_config,
         json,
     } = command
@@ -32,7 +33,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let (backend, ws) = open(cli).await?;
     let backend = &*backend;
     if *cancel {
-        return cancel_handback(cli, backend, &ws, backend_config).await;
+        return cancel_handback(cli, backend, &ws, backend_config, *source_gone_ok).await;
     }
     let Some(rec) = guard::active(backend, &ws).await?.filter(|r| {
         matches!(
@@ -181,10 +182,17 @@ async fn cancel_handback(
     backend: &dyn StateBackend,
     ws: &Workspace,
     backend_config: &[String],
+    source_gone_ok: bool,
 ) -> Result<()> {
+    if source_gone_ok {
+        crate::agent::mode::refuse_in_agent_mode(
+            "`oxid migration handback -cancel -source-gone-ok` (Terraform may be writing to \
+             another backend)",
+        )?;
+    }
     let all = [WORKSPACE_LOCK_ADDRESS.to_string()];
     let locks = crate::acquire_run_locks(backend, &ws.id, &all, cli.lock_timeout).await?;
-    let work = cancel_locked(cli, backend, ws, backend_config);
+    let work = cancel_locked(cli, backend, ws, backend_config, source_gone_ok);
     let done = crate::hold_run_locks(backend, &locks, work).await;
     crate::release_run_locks(backend, &locks).await;
     let rec = done?;
@@ -197,6 +205,7 @@ async fn cancel_locked(
     backend: &dyn StateBackend,
     ws: &Workspace,
     backend_config: &[String],
+    source_gone_ok: bool,
 ) -> Result<crate::migration::record::Record> {
     let Some(rec) =
         (guard::active(backend, ws).await?).filter(|r| r.state == MigrationState::HandBackPending)
@@ -230,12 +239,24 @@ async fn cancel_locked(
                 json!({ "then": fp.version, "now": now }),
             ))
         }
-        Watched::Gone => eprintln!(
+        Watched::Gone if source_gone_ok => eprintln!(
             "{} {} holds no state: the export was not pushed there, but if Terraform's \
              configuration now names another backend, Terraform may be writing there. Cancelling.",
             "warning:".yellow().bold(),
             fp.source.label
         ),
+        Watched::Gone => {
+            return Err(guard::precondition(
+                "source_gone",
+                format!(
+                    "{} holds no state: if Terraform's configuration now names another backend, \
+                     Terraform may be writing there, and the export may have been pushed there. \
+                     Check, then pass -source-gone-ok to cancel anyway. Nothing was changed.",
+                    fp.source.label
+                ),
+                json!({}),
+            ))
+        }
         // Fail closed: what cannot be read may hold the pushed export.
         Watched::Unreadable(why) | Watched::NotLocated(why) => {
             return Err(guard::precondition(

@@ -477,7 +477,7 @@ oxid migration freeze -paused TEXT     # record that Terraform's writers are sto
 oxid migration cutover -reference-version 1.11.5  # final sync, verify, take over (a person)
 oxid migration status                  # the record, the source watch, recent events (exit 2: source written, or the record invalidated)
 oxid migration reconfirm [-adopt-source]  # accept a Terraform write after the cut-over (a person)
-oxid migration handback -out=FILE      # refuse oxid writes, export the state for `tofu state push` (-cancel; a person)
+oxid migration handback -out=FILE      # refuse oxid writes, export the state for `tofu state push` (-cancel [-source-gone-ok]; a person)
 oxid migration retire -attest TEXT     # stop watching the decommissioned old backend (a person)
 oxid migration abort                   # abandon the migration before the cut-over (a person)
 oxid migration bulk assess|verify|cutover -inventory FILE  # many workspaces, canary first
