@@ -281,6 +281,8 @@ pub fn kept_as_hcl(kept: &Settings) -> String {
 pub fn same_source(expected: &Source, synced: &Source) -> bool {
     let settings = match (&expected.config_hash, &synced.config_hash) {
         (Some(a), Some(b)) => a == b,
+        // No hash kept (a local file): its label names it.
+        _ if expected.hash.is_none() => true,
         _ => expected.hash == synced.hash,
     };
     expected.backend == synced.backend && expected.label == synced.label && settings
@@ -337,6 +339,16 @@ pub struct LastVerify {
     pub final_sync_run: Option<StoredRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take_over_run: Option<StoredRun>,
+    /// The handback's export run: the only export whose push ends the handback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handback_export: Option<HandbackExport>,
+}
+
+/// `verify_json.handback_export` (as `oxid sync` reads it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandbackExport {
+    pub run_id: String,
+    pub holder: String,
 }
 
 impl LastVerify {

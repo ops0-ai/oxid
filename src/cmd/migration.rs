@@ -158,8 +158,10 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     match command {
         MigrationCommands::Assess(args) => assess::run(cli, args).await,
         MigrationCommands::Verify(args) => verify_recorded(cli, args).await,
-        MigrationCommands::Cutover { .. } => cutover::run(cli, command).await,
-        MigrationCommands::Handback { .. } => handback::run(cli, command).await,
+        // Boxed: their futures hold apply's, sync's and verify's, too large for the main stack in
+        // debug builds.
+        MigrationCommands::Cutover { .. } => Box::pin(cutover::run(cli, command)).await,
+        MigrationCommands::Handback { .. } => Box::pin(handback::run(cli, command)).await,
         MigrationCommands::Status { .. } => status::run(cli, command).await,
         MigrationCommands::Bulk { command } => bulk::run(cli, command).await,
         MigrationCommands::Freeze {
@@ -321,7 +323,7 @@ async fn verify_recorded(cli: &Cli, args: &verify::VerifyArgs) -> Result<()> {
         backend_config: args.backend_config.clone(),
     };
     let started = chrono::Utc::now();
-    let report = verify::verify(cli, &options, &ws, StateCopy::Export).await?;
+    let report = Box::pin(verify::verify(cli, &options, &ws, StateCopy::Export)).await?;
     print!("{}", report.text());
     let recorded = record_verify(cli, &ws, before, &report, &args.backend_config, started);
     if let Err(e) = recorded.await {
@@ -815,7 +817,8 @@ async fn reconfirm(cli: &Cli, adopt: bool, accept: bool, options: &VerifyOptions
                      `oxid migration reconfirm -adopt-source` takes it into the workspace",
                 ));
             }
-            let report = verify::verify(cli, options, &ws, StateCopy::Source(json)).await?;
+            let report =
+                Box::pin(verify::verify(cli, options, &ws, StateCopy::Source(json))).await?;
             print!("{}", report.text());
             if report.exit_code() != 0 {
                 return Err(not_verified(&ws, &report));
@@ -949,7 +952,7 @@ async fn adopt_source(
         .get_workspace(&ws.name)
         .await?
         .context("the workspace is gone")?;
-    let report = verify::verify(cli, options, &ws, StateCopy::Export).await?;
+    let report = Box::pin(verify::verify(cli, options, &ws, StateCopy::Export)).await?;
     print!("{}", report.text());
     if report.exit_code() != 0 {
         return Err(not_verified(&ws, &report));

@@ -716,3 +716,80 @@ fn a_partial_source_without_flags_after_the_verify() {
         partial_without_flags(db);
     }
 }
+
+/// An abort's record put that lands while the take-over plans (here: when the take-over reads
+/// the source the first time, as another host's abort past the lock time would): the
+/// take-over's check under the workspace lock refuses it, and nothing is taken over.
+fn abort_during_take_over(db: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let base = tempfile::tempdir().unwrap();
+    let object = Arc::new(Mutex::new(tfstate(base.path(), &["a"], "default")));
+    let armed = Arc::new(AtomicUsize::new(0));
+    type Database = (Vec<(String, String)>, std::path::PathBuf);
+    let target: Arc<Mutex<Option<Database>>> = Arc::new(Mutex::new(None));
+    let (served, gets, at) = (object.clone(), armed.clone(), target.clone());
+    let stub = harness::Stub::start(move |req| {
+        if req.method == "GET" && gets.load(Ordering::SeqCst) > 0 {
+            // GETs of the cutover: the freeze check, the final sync's check, then the
+            // take-over's first read: the abort lands there.
+            if gets.fetch_add(1, Ordering::SeqCst) == 3 {
+                if let Some((env, state)) = at.lock().unwrap().clone() {
+                    exec_on(
+                        &env,
+                        &state,
+                        "UPDATE migration_records SET state = 'aborted', active = ACTIVE_FALSE",
+                    );
+                }
+            }
+        }
+        match req.method.as_str() {
+            "GET" => (200, "application/json", served.lock().unwrap().clone()),
+            _ => (405, "text/plain", String::new()),
+        }
+    });
+    let tf = format!(
+        "terraform {{\n  backend \"http\" {{\n    address = \"{}/state\"\n  }}\n}}\n{}",
+        stub.url(),
+        config(&["a"])
+    );
+    let mut r = Root::new(base.path(), "app", &tf, db);
+    reference(&mut r);
+    r.ok(&["init"]);
+    frozen(&r);
+    *target.lock().unwrap() = Some((r.env.clone(), r.state.clone()));
+    armed.store(1, Ordering::SeqCst);
+    let (_, v) = doc(&r, &["cutover"]);
+    // Three reads (the last the take-over's first, after its first check passed): the check
+    // under the lock refused before reading again.
+    assert_eq!(armed.load(Ordering::SeqCst), 4, "{v}");
+    assert_eq!(refused(&v).1, "state", "{v}");
+    assert_eq!(
+        r.query("SELECT id FROM runs WHERE operation = 'apply' AND status = 'succeeded'")
+            .len(),
+        0
+    );
+    assert_eq!(r.last_write("default"), "sync");
+}
+
+/// `sql` on the database of a root's `env` and state directory (`ACTIVE_FALSE` is the
+/// dialect's false).
+fn exec_on(env: &[(String, String)], state: &std::path::Path, sql: &str) {
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    match (get("OXID_DATABASE_URL"), get("OXID_DATABASE_SCHEMA")) {
+        (Some(url), Some(schema)) => {
+            project::pg_run(&url, Some(&schema), &sql.replace("ACTIVE_FALSE", "false")).unwrap();
+        }
+        _ => {
+            let c = rusqlite::Connection::open(state.join("oxid.db")).unwrap();
+            c.execute_batch(&sql.replace("ACTIVE_FALSE", "0")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_abort_landing_before_the_take_over_lock_refuses_it() {
+    for db in dbs() {
+        abort_during_take_over(db);
+    }
+}

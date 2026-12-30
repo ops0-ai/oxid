@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::guard::{self, Watched};
 use super::migration::{fingerprint_error, open, show, MigrationCommands};
-use crate::migration::record::{step, MigrationState};
+use crate::migration::record::{step, HandbackExport, MigrationState};
 use crate::state::backend::StateBackend;
 use crate::state::models::{Workspace, DEPOSED_ACTION, WORKSPACE_LOCK_ADDRESS};
 use crate::Cli;
@@ -101,7 +101,24 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
                 guard::put(backend, &ws, &rec, MigrationState::HandBackPending, event).await?
             }
         };
-        let exported = crate::export_locked(cli, backend, &ws, &locks, &options).await?;
+        let exported = Box::pin(crate::export_locked(cli, backend, &ws, &locks, &options)).await?;
+        // Under the same lock no other export ran: the newest of this holder is this one. The
+        // record names it, so only its push ends the handback.
+        let holder = crate::state::lock::process_holder();
+        let run = (backend
+            .provenance_runs(&ws.id, "export", 5)
+            .await?
+            .into_iter())
+        .map(|(r, _)| r)
+        .find(|r| r.operation == "state export" && r.holder.as_deref() == Some(holder))
+        .context("the export's run was not recorded")?;
+        let mut rec = rec;
+        rec.verify.handback_export = Some(HandbackExport {
+            run_id: run.id,
+            holder: holder.to_string(),
+        });
+        let event = json!({ "export": { "run_id": rec.verify.handback_export, "serial": exported.serial } });
+        let rec = guard::put(backend, &ws, &rec, MigrationState::HandBackPending, event).await?;
         anyhow::Ok((rec, exported))
     };
     let done = crate::hold_run_locks(backend, &locks, work).await;

@@ -605,7 +605,7 @@ async fn end_assessed(backend: &dyn StateBackend, ws: &Workspace, rec: &Record, 
 /// take-over passes).
 pub async fn refuse_take_over(backend: &dyn StateBackend, ws: &Workspace) -> Result<()> {
     let rec = active(backend, ws).await?;
-    if crate::CUTOVER.load(std::sync::atomic::Ordering::Relaxed) {
+    if crate::cutover_active() {
         // Only this process's cutover, still at cutover_verified (an abort meanwhile ends it).
         let holder = crate::state::lock::process_holder();
         let ours = rec.as_ref().is_some_and(|r| {
@@ -738,9 +738,9 @@ pub(crate) async fn end_handback(
         .and_then(|(_, v)| serde_json::from_value::<Source>(v).ok());
     let ours = match (&expected, &synced) {
         (Some(e), Some(s)) => record::same_source(e, s),
-        // A record without fingerprints (written by hand): a backend read at least; `oxid
-        // sync` itself refuses a file or standard input in hand_back_pending.
-        (None, Some(s)) => s.backend,
+        // A record without fingerprints (written by hand): `oxid sync` itself lets only a
+        // sync through the configured backend end a handback or a rollback (design 9.2).
+        (None, Some(_)) => true,
         _ => false,
     };
     if !ours {

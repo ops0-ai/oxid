@@ -1,8 +1,6 @@
 //! `oxid migration cutover` (design 0010, 9.1): final sync, verify and take-over of a frozen
 //! workspace, each step refused on its precondition, resumable after a crash (step 0).
 
-use std::sync::atomic::Ordering;
-
 use anyhow::{Context, Result};
 use serde_json::json;
 
@@ -144,7 +142,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         .get_workspace(&ws.name)
         .await?
         .context("the workspace is gone")?;
-    let report = super::verify::verify(cli, &options, &ws, StateCopy::Export).await?;
+    let report = Box::pin(super::verify::verify(cli, &options, &ws, StateCopy::Export)).await?;
     print!("{}", report.text());
     if report.exit_code() != 0 {
         return Err(not_verified(&ws, &report));
@@ -202,16 +200,15 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             json!({}),
         ));
     }
-    crate::set_cutover_run(Some(crate::CutoverRun {
+    let cutover = crate::set_cutover_run(crate::CutoverRun {
         run_id: Some(take_over_id),
         migration_id: rec.row.id.clone(),
         backend_config: backend_config.clone(),
         source_version: Some(synced.version.clone()),
-    }));
-    crate::CUTOVER.store(true, Ordering::Relaxed);
-    let applied = crate::cmd_apply(cli, &Default::default(), true, None).await;
-    crate::CUTOVER.store(false, Ordering::Relaxed);
-    crate::set_cutover_run(None);
+    });
+    let opts = Default::default();
+    let applied = on_big_stack(|| crate::cmd_apply(cli, &opts, true, None));
+    drop(cutover);
     drop(kept_file);
     applied?;
     // Recorded only for the take-over this cutover stored.
@@ -436,7 +433,27 @@ async fn final_sync(
         rollback: None,
         run_id: Some(&sync_id),
     };
-    crate::cmd_sync_into(cli, backend, &ws.name, source, json, sync).await?;
+    Box::pin(crate::cmd_sync_into(
+        cli, backend, &ws.name, source, json, sync,
+    ))
+    .await?;
     let event = json!({ "serial": fp.version.serial, "source_version": fp.version });
     guard::put(backend, ws, &rec, MigrationState::FinalSync, event).await
+}
+
+/// Run `work` to its end on a thread of its own with a large stack: the take-over's apply,
+/// nested under the cutover's frames, overflows the main thread's stack in debug builds.
+fn on_big_stack<T: Send, F: std::future::Future<Output = T>>(work: impl FnOnce() -> F + Send) -> T {
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("oxid-take-over".into())
+                .stack_size(256 << 20)
+                .spawn_scoped(s, || handle.block_on(work()))
+                .expect("a thread for the take-over")
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
+    })
 }
