@@ -1029,7 +1029,9 @@ async fn check_row(cfg: &KeyConfig, row: &KeyRow) -> Result<()> {
         return Err(mismatch(
             format!(
                 "this workspace's key {} is a {} key, and this runner is configured with {}: \
-                 configure the same key on every runner. Nothing was written.",
+                 configure the same key on every runner, or move the workspace to the \
+                 configured key with `oxid state encryption rotate-key` (the current key in \
+                 OXID_STATE_OLD_PASSPHRASE or OXID_STATE_OLD_ENCRYPTION). Nothing was written.",
                 row.kid,
                 row.key_provider,
                 cfg.provider.describe()
@@ -1054,7 +1056,9 @@ async fn check_row(cfg: &KeyConfig, row: &KeyRow) -> Result<()> {
             return Err(mismatch(
                 format!(
                     "this workspace's key {} was wrapped by {}, not the configured {}{why}: \
-                     configure the same key on every runner. Nothing was written.",
+                     configure the same key on every runner, or move the workspace to the \
+                 configured key with `oxid state encryption rotate-key` (the current key in \
+                 OXID_STATE_OLD_PASSPHRASE or OXID_STATE_OLD_ENCRYPTION). Nothing was written.",
                     row.kid,
                     stored.unwrap_or("another key"),
                     cfg.provider.describe()

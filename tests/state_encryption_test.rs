@@ -346,6 +346,17 @@ fn fail_closed(db: &Db) {
     let out = p.fails(&["plan"]);
     assert!(out.contains("encrypted in mode sensitive"), "{out}");
     p.unset_env("OXID_STATE_ENCRYPTION_MODE");
+    // Another key provider (a passphrase workspace, a KMS key configured): the refusal names
+    // the command that moves the workspace to it.
+    p.unset_env("OXID_STATE_PASSPHRASE");
+    p.set_env("OXID_STATE_ENCRYPTION", &gcp_block("a"));
+    p.set_env("OXID_TEST_GCP_KMS_ENDPOINT", "http://127.0.0.1:9");
+    p.set_env("GOOGLE_OAUTH_ACCESS_TOKEN", "unused");
+    let out = p.fails(&["plan"]);
+    assert!(out.contains("is a passphrase key"), "{out}");
+    assert!(out.contains("oxid state encryption rotate-key"), "{out}");
+    p.unset_env("OXID_STATE_ENCRYPTION");
+    p.set_env("OXID_STATE_PASSPHRASE", PASS);
     assert_eq!(checksum(&p), before, "nothing written");
     // A sealed value copied to another row does not open there.
     let db_attrs =
