@@ -3041,7 +3041,8 @@ async fn cmd_init(
         println!(
             "\nTerraform still owns workspace \"{name}\" (a read-only mirror): plan, query, \
              output and drift work. To move it to oxid, a person stops Terraform writers, then \
-             runs `oxid sync`, `oxid plan -detailed-exitcode` and `oxid apply -take-over`."
+             runs `oxid sync`, `oxid plan -detailed-exitcode` and `oxid apply -take-over`, or \
+             follows `oxid migration` for a verified, recorded cut-over."
         );
     }
     hint_gitignore(working_dir).await;
