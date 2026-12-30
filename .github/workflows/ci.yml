@@ -169,7 +169,7 @@ jobs:
         # accepted, with no destructive difference. Built-in resources only, no cloud.
         timeout-minutes: 15
         run: >
-          OXID_BIN=target/debug/oxid REFERENCES="tofu $RUNNER_TEMP/tofu-1.12.16/tofu"
+          OXID_BIN="$GITHUB_WORKSPACE/target/debug/oxid" REFERENCES="tofu $RUNNER_TEMP/tofu-1.12.16/tofu"
           tests/e2e/verify_fixtures.sh
 
       - name: Check the corpus gate logic
