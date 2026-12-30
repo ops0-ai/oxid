@@ -244,7 +244,7 @@ group made by 0.11.3's `grant-writer -plan-only` cannot run `plan -out` until `g
 -plan-only` runs with 0.11.4 (0.11.4 warns administrators about it). A 0.11.3 runner keeps
 working on version 4 functions, except that its writes to a workspace being handed back
 (`hand_back_pending`) or written by Terraform after a cut-over (`source_written`) are refused
-(`OXW10`), and its `workspace delete` of a workspace with a migration record fails.
+(`OXW10`; a sync or `state export` still goes through), and its `workspace delete` of a workspace with a migration record fails.
 
 ### Who wrote a run: `db_user`
 

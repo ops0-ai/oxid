@@ -195,8 +195,8 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
 - `oxid migration verify` exports the state under the workspace lock, so on PostgreSQL it needs a
   writer login. It runs provider reads and data sources with the environment's credentials: use
   read-only ones.
-- Resource identity (#137) and data sources in state (#32) need a numbered migration and come in
-  0.11.5; until then `verify` and the 1.12 corpus leave identity out of the comparison.
+- Resource identity (#137) is not stored yet: `verify` and the 1.12 corpus leave it out of the
+  comparison, and `oxid state export` writes states without it.
 - PostgreSQL has no query view of `migration_records`; `oxid migration status` reads it.
 - Against OpenTofu 1.12, oxid still lists ephemeral resources in the plan JSON, prints 1.11's
   text for imported resources, and names no `action_reason` where 1.12 names

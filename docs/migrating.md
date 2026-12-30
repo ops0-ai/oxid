@@ -25,7 +25,9 @@ push and one `oxid sync`.
    remote backend becomes a read-only mirror: `oxid plan`, `oxid query` (on PostgreSQL after
    `oxid state setup-query-role`), `oxid output` and `oxid drift` work, and every write is
    refused (`mirror_workspace`).
-5. **The take-over, by a person**: stop Terraform's writers, then the guided commands
+5. **The take-over, by a person**: after `oxid migration assess` and a passing
+   `oxid migration verify -reference-version 1.11.5`
+   ([section 6](#6-the-guided-migration-oxid-migration)), stop Terraform's writers, then
 
    ```bash
    oxid migration freeze -paused "what was stopped, in words"
@@ -531,9 +533,9 @@ source was written after the cut-over, or the record is invalidated).
 | `source_frozen` | `freeze` | the same |
 | `final_sync` | `cutover`: the final sync committed and the source has not moved since the freeze | the same |
 | `cutover_verified` | `cutover`: the verify at that serial passed | the same |
-| `oxid_owned` | `cutover`: the take-over committed | a bare `apply -take-over`, `init -adopt-lineage`, `workspace delete` (`retire` or `handback` ends it); the old backend is watched |
-| `source_written` | the watch saw Terraform or OpenTofu write the old backend | every oxid write (`source_written`) |
-| `hand_back_pending` | `handback` | every oxid write (`migration_in_progress`) |
+| `oxid_owned` | `cutover`: the take-over committed | a bare `apply -take-over`, `init -adopt-lineage`, `workspace delete` (`retire` ends it; `handback` starts the way back); the old backend is watched |
+| `source_written` | the watch saw Terraform or OpenTofu write the old backend | every oxid write but `oxid sync`, `oxid state export`, `state recover` and `state pending reconcile` (`source_written`) |
+| `hand_back_pending` | `handback` | every oxid write but `oxid sync` and `oxid state export` (`migration_in_progress`) |
 | `source_owned` | the `oxid sync` of the pushed export | nothing (ended) |
 | `aborted` | `abort` | nothing (ended) |
 | `retired` | `retire` | nothing (ended); the watch stops |
@@ -544,8 +546,9 @@ to `aborted`. After an ended state a new migration may start, with a new id.
 
 A record before `oxid_owned`, or in `hand_back_pending`, is **invalidated** when something other
 than the migration wrote the workspace after its last event (a `sync`, an apply). `freeze` and
-`cutover` then refuse (`record_current`). Before the freeze, a passing `verify`
-brings the record up to date again; after it, abort and start over.
+`cutover` then refuse (`record_current`). A passing `verify` brings the record up to date again,
+before or after the freeze; after the freeze, a failing one drops the freeze (back to
+`shadow_verified`).
 
 ### A worked example: an s3 backend into PostgreSQL
 
@@ -570,7 +573,8 @@ metadata call per backend (s3 `HeadObject`, gcs object metadata, azurerm blob `H
 mode, agent pool, variable names, variable sets and run triggers, all with GET and never a
 variable's value: these are listed to move by hand. `-bundle FILE` writes an owner-only tar of the
 report, the versions and this run's log, with secrets masked, for a support request.
-`-all-workspaces` assesses every workspace the backend lists; `-workspace NAME` picks some.
+`-all-workspaces` assesses every workspace oxid holds and, with `-check-credentials`, every one
+the backend lists; `-workspace NAME` picks some.
 
 **Shadow period.** Terraform still applies; oxid follows and compares.
 
@@ -615,7 +619,8 @@ Accepted differences are a JSON list kept in the repository:
   "accepted_at": "2026-12-30", "reference": "1.11.5"}]
 ```
 
-An entry without `path` covers the whole address. An entry that matches nothing is warned about
+An entry without `path` covers the whole address; `reference` (optional) limits it to that
+OpenTofu version, so leave it out to accept a difference against any. An entry that matches nothing is warned about
 as stale. In CI, keep the mirror current and verify on each run:
 
 ```bash
@@ -744,11 +749,11 @@ step in `details.precondition`:
 | Precondition | Means | Recover |
 |---|---|---|
 | `state` | the record is not in the state this command needs (or there is none) | follow the order assess, verify, freeze, cutover; `status` shows where it is |
-| `record_current` | the workspace was written after the record's last event (a sync, an apply) | before the freeze: `verify` again; after it: `abort` and start again |
+| `record_current` | the workspace was written after the record's last event (a sync, an apply) | `verify` again; a passing verify makes the record current |
 | `attestation` | no freeze attestation | `oxid migration freeze -paused TEXT` |
 | `old_runner` | an oxid older than 0.11.4 ran on the workspace recently (run history; on PostgreSQL also a write the database saw from it) | upgrade every runner, then wait until the date the message gives (below) |
 | `sqlite_ci` | the cutover runs in CI on a SQLite file | cut over from the shared PostgreSQL database |
-| `fingerprint` | the source moved since the freeze or the final sync, cannot be read, or these settings name another state | stop the writer, then `abort`, verify, freeze; pass the same `-backend-config` flags as `init` |
+| `fingerprint` | the source moved since the freeze or the final sync, cannot be read, or these settings name another state | stop the writer, then `abort`, `assess`, `verify`, `freeze`; pass the same `-backend-config` flags as `init` |
 | `verify` | the verify did not pass | fix the difference, or accept it with a reason in `-accepted FILE` |
 | `noop_plan` | oxid's plan with refresh has changes | apply them first; for `reconfirm`, `-adopt-source` |
 | `pending_operations` | unfinished provider operations or errored files | `oxid state pending inspect`, `reconcile`, `oxid state recover` ([recovery](state-and-safety.md#unfinished-operations-inspect-and-reconcile)) |
@@ -848,7 +853,7 @@ group that 0.11.3's `grant-writer -plan-only` makes cannot run `plan -out` until
 | | 0.11.3 does | 0.11.4 does |
 |---|---|---|
 | Migration records | ignores them; `oxid query` on SQLite shows the table | follows them |
-| A write during `hand_back_pending` or `source_written` | on SQLite it goes through (SQLite has no server-side guard); on PostgreSQL the version 4 functions refuse it | refuses it |
+| A write during `hand_back_pending` or `source_written` | on SQLite it goes through (SQLite has no server-side guard); on PostgreSQL the version 4 functions refuse it (`OXW10`); a sync or export goes through on both | refuses it, except a sync or export |
 | `workspace delete` of a workspace with a migration record | fails on the record and deletes nothing | refuses during a migration; deletes an `assessed` or ended record with the workspace |
 | Saved plans | refuses 0.11.4's `oxid-plan-v2` files | refuses 0.11.3's `oxid-plan-v1` files |
 | Key rows | ignores `successor` on retired rows; its `rotate-key` drops it | accepts 0.11.3's steady-state rows |
@@ -863,8 +868,8 @@ retired key row is refused at the next unlock (`key_succession_unverified`) unti
 
 **Saved plans (`oxid-plan-v2`).** A saved plan now binds the configuration and each variable value
 with keyed commitments (HMAC-SHA-256) instead of plain SHA-256 digests, so a plan file no longer
-reveals a short or guessable variable value, and the whole file carries a MAC. The key is the
-workspace's data key when encryption is on (any login that opens the key can `plan -out`).
+reveals a short or guessable variable value, and the whole file carries a MAC. The key is derived
+from the workspace's data key when encryption is on (any login that opens the key can `plan -out`).
 Without encryption it is a random key per workspace: on SQLite in
 `<database>.plan-keys/<workspace id>` (owner-only; for `.oxid/oxid.db`,
 `.oxid/oxid.db.plan-keys/`), on PostgreSQL in the private table `plan_keys`, made by the first
