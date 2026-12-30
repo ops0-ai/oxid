@@ -49,15 +49,21 @@ fn change_input(v: &mut Value, name: &str) {
 /// The record `oxid migration handback` leaves (design 0010, 9.2 step 4), written directly:
 /// track M's command is not built here.
 fn hand_back(r: &Root) {
+    hand_back_since(r, None);
+}
+
+/// [`hand_back`], the record's move dated `since` (an RFC 3339 time) instead of now.
+fn hand_back_since(r: &Root, since: Option<&str>) {
     let ws = r.query("SELECT id FROM workspaces WHERE name = 'default'");
     let now = match r.is_pg() {
         true => "clock_timestamp()",
         false => "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
     };
+    let changed = since.map(|t| format!("'{t}'")).unwrap_or(now.to_string());
     r.exec(&format!(
         "INSERT INTO migration_records (id, workspace_id, state, active, source_json,
             last_event_at, created_at, updated_at, state_changed_at)
-         VALUES ('{}', '{}', 'hand_back_pending', true, '{{}}', {now}, {now}, {now}, {now})",
+         VALUES ('{}', '{}', 'hand_back_pending', true, '{{}}', {now}, {now}, {now}, {changed})",
         uuid::Uuid::new_v4(),
         ws[0]
     ));
@@ -315,6 +321,110 @@ fn an_apply_during_an_export_is_refused_lock_held() {
     }
 }
 
+/// The exports a sync may take as the push: only those since the handback (a backup taken
+/// before it, or an export killed before it was recorded, is none), compared with oxid's state
+/// now (an older export pushed after oxid changed is `source_differs`), any of them (two
+/// exports, the first pushed), and, when the record names its export run, that run alone.
+fn hand_back_takes_only_its_exports(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let (store, r) = taken_over(base.path(), db);
+    // A backup export, then an apply, then the handback (recorded as begun before both, so the
+    // backup counts as its export): the backup pushed is not oxid's state.
+    let backup = r.stdout(&["state", "export"]);
+    let tf = r.read("main.tf");
+    r.write("main.tf", &format!("{tf}{}", config(&["e"])));
+    r.ok(&["apply", "-auto-approve"]);
+    hand_back_since(&r, Some("2000-01-01T00:00:00Z"));
+    store.set(&backup);
+    let o = r.run(&["sync", "-json"], &[]);
+    assert!(!o.status.success(), "{}", harness::text(&o));
+    let doc = document(&o);
+    assert_eq!(
+        doc["error"]["details"]["precondition"], "source_differs",
+        "{doc}"
+    );
+    assert_eq!(
+        doc["error"]["details"]["missing"],
+        serde_json::json!(["terraform_data.e"])
+    );
+    assert_eq!(r.last_write("default"), "apply");
+    // A handback now: the backup is older than it, and an export killed once it wrote its
+    // file (before its run was recorded) is no export either.
+    r.exec("DELETE FROM migration_records");
+    hand_back(&r);
+    let killed = r.run(
+        // -force: the backend holds the backup pushed above, which is not oxid's state.
+        &["state", "export", "-force", "-out", "killed.tfstate"],
+        &[("OXID_TEST_FAULT", "kill-at:state export:begun")],
+    );
+    assert!(!killed.status.success());
+    // Its lock, left by the killed process, released as the refusal says.
+    r.ok(&["state", "unlock", "__workspace__"]);
+    store.set(&r.read("killed.tfstate"));
+    let t = r.fails(&["sync"]);
+    assert!(
+        t.contains("no export of it is recorded since it was handed back"),
+        "{t}"
+    );
+    // Two exports, the first pushed: either is the push.
+    let first = r.stdout(&["state", "export"]);
+    r.stdout(&["state", "export"]);
+    store.set(&first);
+    // The record names another run as its export: no export counts.
+    let named = |id: &str, holder: &str| {
+        let v = serde_json::json!({ "handback_export": { "run_id": id, "holder": holder } });
+        r.exec(&format!("UPDATE migration_records SET verify_json = '{v}'"));
+    };
+    named("forged", "nobody");
+    let t = r.fails(&["sync"]);
+    assert!(t.contains("no export of it is recorded"), "{t}");
+    // Naming the first export's run: that one, pushed, ends it.
+    let runs = r.query(
+        "SELECT id || ' ' || holder FROM runs WHERE operation = 'state export' AND status = \
+         'succeeded' ORDER BY started_at DESC LIMIT 2",
+    );
+    let (id, holder) = runs[1].split_once(' ').unwrap();
+    named(id, holder);
+    r.ok(&["sync"]);
+    assert_eq!(r.last_write("default"), "sync");
+}
+
+#[test]
+fn hand_back_sync_takes_only_the_handbacks_exports() {
+    for db in dbs() {
+        hand_back_takes_only_its_exports(db);
+    }
+}
+
+/// The round trip through OpenTofu: oxid's export pushed with `tofu state push` to a local
+/// backend keeps its digest, so `oxid sync` takes it as the push.
+#[test]
+fn tofu_pushed_export_ends_the_handback() {
+    let Some(tofu) = project::tofu() else { return };
+    let base = tempfile::tempdir().unwrap();
+    let state = tfstate(base.path(), &["a", "b"], "default");
+    let backend = "terraform {\n  backend \"local\" {\n    path = \"tf.tfstate\"\n  }\n}\n";
+    let r = Root::new(
+        base.path(),
+        "app",
+        &format!("{backend}{}", config(&["a", "b"])),
+        false,
+    );
+    r.write("tf.tfstate", &state);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve", "-take-over"]);
+    hand_back(&r);
+    r.ok(&["state", "export", "-out", "oxid.tfstate"]);
+    let o = project::run_tofu(&tofu, &r.dir, &["init", "-input=false"]);
+    assert!(o.status.success(), "{}", project::text(&o));
+    let o = project::run_tofu(&tofu, &r.dir, &["state", "push", "oxid.tfstate"]);
+    assert!(o.status.success(), "{}", project::text(&o));
+    assert_ne!(r.read("tf.tfstate"), state, "tofu wrote the push");
+    let t = r.ok(&["sync"]);
+    assert!(!t.contains("warning: "), "{t}");
+    assert_eq!(r.last_write("default"), "sync");
+}
+
 // ─── The noop_plan stop of a cutover's take-over (9.1 step 6) ───
 
 /// A configuration with a plain data source and a check block's data source (both read at
@@ -339,25 +449,37 @@ check "reads" {
 }
 "#;
 
-fn cutover_take_over_must_be_a_no_op(db: &Db) {
-    let p = Project::new(db, &format!("{READS}{}", config(&["a"])));
-    p.ok(&["init"]);
-    p.ok(&["apply", "-auto-approve"]);
-    let cutover = [("OXID_TEST_FAULT", "cutover:apply")];
-    let refused = |p: &Project| {
-        p.query(
-            "SELECT error_code FROM runs WHERE status = 'refused' ORDER BY started_at DESC \
-             LIMIT 1",
-        )
-        .into_iter()
-        .flatten()
-        .next()
-    };
-    let resources = |p: &Project| {
-        p.query("SELECT address FROM resources WHERE address NOT LIKE 'data.%' ORDER BY address")
-    };
-    // Anything but a whole, refreshed plan made here: refused before it is applied.
-    p.ok(&["plan", "-out", "tfplan"]);
+/// A mirror of an http backend's state with `READS` and `terraform_data.a`, and the cutover
+/// run (JSON) whose take-over reads that state.
+fn mirror_with_reads(base: &std::path::Path, db: bool) -> (Store, Root, String, String) {
+    let store = Store::new(Some(tfstate(base, &["a"], "default")));
+    let tf = format!("{}{READS}{}", store.backend(), config(&["a"]));
+    let r = Root::new(base, "app", &tf, db);
+    r.ok(&["init"]);
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let version = oxid::state::source::SourceVersion::of_body(&store.get());
+    let run = serde_json::json!({
+        "run_id": run_id, "migration_id": "m-1", "source_version": version,
+    });
+    (store, r, run.to_string(), run_id)
+}
+
+/// The cutover's take-over: anything but a whole, refreshed plan is refused before planning;
+/// a plan that changes, moves or forgets anything stops before it is applied (`noop_plan`,
+/// `details.changes` in the UI stream too); reads (a data source, a check block) pass, and the
+/// take-over records the cutover's run id even on the apply path the check reads take.
+fn cutover_take_over_must_be_a_no_op(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let (store, r, run, run_id) = mirror_with_reads(base.path(), db);
+    let tf = |rest: &str| format!("{}{READS}{rest}", store.backend());
+    let cutover = [
+        ("OXID_TEST_FAULT", "cutover:apply"),
+        ("OXID_TEST_CUTOVER_RUN", &run),
+    ];
+    // The flag without the run it hands over is never a take-over.
+    let t = harness::fails(r.run(&["apply", "-auto-approve"], &cutover[..1]));
+    assert!(t.contains("needs its run"), "{t}");
+    r.ok(&["plan", "-out", "tfplan"]);
     for args in [
         &["apply", "-auto-approve", "tfplan"][..],
         &["apply", "-auto-approve", "-refresh=false"],
@@ -366,63 +488,98 @@ fn cutover_take_over_must_be_a_no_op(db: &Db) {
         &["apply", "-auto-approve", "-exclude", "terraform_data.a"],
         &["apply", "-auto-approve", "-replace", "terraform_data.a"],
     ] {
-        let t = project::fails(p.run(args, &cutover));
+        let t = harness::fails(r.run(args, &cutover));
+        // A refresh-only apply of a mirror is refused as a mirror's write first.
+        let refused = t.contains("must plan the whole configuration with refresh")
+            || (args.contains(&"-refresh-only") && t.contains("mirrors"));
+        assert!(refused, "{args:?}:\n{t}");
+        let code = refused_code(&r);
         assert!(
-            t.contains("must plan the whole configuration with refresh"),
-            "{args:?}:\n{t}"
-        );
-        assert_eq!(
-            refused(&p).as_deref(),
-            Some("migration_precondition"),
-            "{args:?}"
+            code == "migration_precondition"
+                || (args.contains(&"-refresh-only") && code == "mirror_workspace"),
+            "{args:?}: {code}"
         );
     }
-    // A resource change, then an output change alone: stopped before any provider applies.
-    for (tf, changed) in [
-        (config(&["a", "b"]), "terraform_data.b"),
+    let moved = "moved {\n  from = terraform_data.a\n  to   = terraform_data.z\n}\n";
+    let removed =
+        "removed {\n  from = terraform_data.a\n  lifecycle {\n    destroy = false\n  }\n}\n";
+    for (rest, changed, listed) in [
+        (config(&["a", "b"]), "terraform_data.b", true),
         (
             format!("{}output \"o\" {{\n  value = 1\n}}\n", config(&["a"])),
             "output.o",
+            true,
         ),
+        (
+            format!("{moved}{}", config(&["z"])),
+            "the addresses of objects",
+            false,
+        ),
+        (removed.to_string(), "it changes terraform_data.a", false),
     ] {
-        p.write("main.tf", &format!("{READS}{tf}"));
-        let t = project::fails(p.run(&["apply", "-auto-approve"], &cutover));
+        r.write("main.tf", &tf(&rest));
+        let t = harness::fails(r.run(&["apply", "-auto-approve"], &cutover));
         assert!(t.contains("is not a no-op"), "{t}");
         assert!(t.contains(changed), "{changed}:\n{t}");
         assert!(t.contains("Nothing was applied"), "{t}");
-        assert_eq!(refused(&p).as_deref(), Some("migration_precondition"));
-        assert_eq!(resources(&p), [Some("terraform_data.a".to_string())]);
-        // The UI stream's diagnostic carries the details.
-        let o = p.run(&["apply", "-auto-approve", "-json"], &cutover);
-        let out = String::from_utf8_lossy(&o.stdout).into_owned();
-        let diag = out
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .find(|v| v["diagnostic"]["code"] == "migration_precondition")
-            .unwrap_or_else(|| panic!("no diagnostic in:\n{out}"));
-        let d = &diag["diagnostic"]["details"];
-        assert_eq!(d["precondition"], "noop_plan", "{diag}");
-        assert_eq!(d["changes"], serde_json::json!([changed]), "{diag}");
+        assert_eq!(refused_code(&r).as_str(), "migration_precondition");
+        assert_eq!(r.addresses("default"), ["terraform_data.a"]);
+        assert_eq!(r.last_write("default"), "sync");
+        if listed {
+            // The UI stream's diagnostic carries the details.
+            let o = r.run(&["apply", "-auto-approve", "-json"], &cutover);
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            let diag = out
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["diagnostic"]["code"] == "migration_precondition")
+                .unwrap_or_else(|| panic!("no diagnostic in:\n{out}"));
+            let d = &diag["diagnostic"]["details"];
+            assert_eq!(d["precondition"], "noop_plan", "{diag}");
+            assert_eq!(d["changes"], serde_json::json!([changed]), "{diag}");
+        }
     }
-    // Without the cutover, the same apply goes ahead.
-    let o = p.run(&["apply", "-auto-approve"], &[]);
-    assert!(o.status.success(), "{}", project::text(&o));
-    // No change (the data sources and the check block only read): the take-over is a run of
-    // its own, recorded as one.
-    project::ok(p.run(&["apply", "-auto-approve"], &cutover));
-    let last = p.query(
+    // Reads only: the take-over, with the cutover's run id and migration.
+    r.write("main.tf", &tf(&config(&["a"])));
+    harness::ok(r.run(&["apply", "-auto-approve"], &cutover));
+    let last = r.query(&format!(
+        "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE id = '{run_id}' AND status = \
+         'succeeded'"
+    ));
+    let p0: Value = serde_json::from_str(&last[0]).unwrap();
+    assert_eq!(
+        (&p0["take_over"], &p0["migration"]),
+        (&true.into(), &"m-1".into()),
+        "{p0}"
+    );
+    assert_eq!(r.last_write("default"), "apply");
+    // Nothing of the cutover reaches a later run.
+    r.write("main.tf", &tf(&config(&["a", "b"])));
+    r.ok(&["apply", "-auto-approve"]);
+    let last = r.query(
         "SELECT CAST(provenance_json AS TEXT) FROM runs WHERE operation = 'apply' AND status = \
          'succeeded' ORDER BY started_at DESC LIMIT 1",
     );
-    let p0: Value = serde_json::from_str(last[0].as_deref().unwrap()).unwrap();
-    assert_eq!(p0["take_over"], true, "{p0}");
+    let p1: Value = serde_json::from_str(&last[0]).unwrap();
+    assert!(
+        p1["take_over"].is_null() && p1["migration"].is_null(),
+        "{p1}"
+    );
 }
 
 #[test]
 fn cutover_take_over_stops_on_any_change() {
-    for db in dbs_projects() {
-        cutover_take_over_must_be_a_no_op(&db);
+    for db in dbs() {
+        cutover_take_over_must_be_a_no_op(db);
     }
+}
+
+/// The newest refused run's error code.
+fn refused_code(r: &Root) -> String {
+    let rows = r.query(
+        "SELECT error_code FROM runs WHERE status = 'refused' ORDER BY started_at DESC LIMIT 1",
+    );
+    rows.into_iter().next().unwrap_or_default()
 }
 
 /// A cutover's take-over of a mirror: refused unless it reads the object the final sync read;
@@ -595,6 +752,36 @@ fn writes_name_their_kid(db: &Db) {
     );
     let details: Value = serde_json::from_str(rows[0].as_deref().unwrap()).unwrap();
     assert!(details["kid"].is_string(), "{details}");
+}
+
+/// A disable that failed removed no key: it does not end the evidence, so key rows deleted
+/// afterwards are still refused at the next write.
+fn failed_disable_keeps_the_evidence(db: &Db) {
+    let mut p = Project::new(db, &config(&["a"]));
+    p.set_env("OXID_STATE_PASSPHRASE", "first-passphrase-long-enough");
+    p.set_env("OXID_TEST_PBKDF2_ROUNDS", "1000");
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    p.set_env("OXID_STATE_PASSPHRASE", "a-wrong-passphrase-entirely");
+    p.fails(&["state", "encryption", "disable", "-auto-approve"]);
+    let failed = p.query(
+        "SELECT status FROM runs WHERE operation = 'encryption disable' ORDER BY started_at DESC",
+    );
+    assert_eq!(failed, [Some("failed".to_string())]);
+    p.set_env("OXID_STATE_PASSPHRASE", "first-passphrase-long-enough");
+    p.exec("DELETE FROM encryption_keys");
+    p.write("main.tf", &config(&["a", "b"]));
+    let o = p.run(&["apply", "-auto-approve", "-json"], &[]);
+    let t = project::text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("\"code\":\"encryption_downgrade\""), "{t}");
+}
+
+#[test]
+fn a_failed_disable_does_not_end_the_downgrade_evidence() {
+    for db in dbs_projects() {
+        failed_disable_keeps_the_evidence(&db);
+    }
 }
 
 #[test]

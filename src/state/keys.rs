@@ -2264,8 +2264,15 @@ async fn downgrade_evidence(
     // `begin_run` in main.rs records on every state-writing run of an encrypted workspace and
     // on 0.11.4's disable runs, before they remove the key; insertion order on SQLite, the
     // server's clock on PostgreSQL). A disable after the last run naming a kid is that run.
-    let Some((run, kid)) = (b.provenance_runs(ws, "kid", 1).await?)
+    // A disable that failed (it returned an error; the key rows go last, so they stayed) is
+    // passed over, not taken as the end of the evidence. One killed midway (running or
+    // crashed) may have deleted them after writing every value plain: it still ends it.
+    let Some((run, kid)) = (b.provenance_runs(ws, "kid", 50).await?)
         .into_iter()
+        .filter(|(run, _)| {
+            !run.operation.starts_with("encryption disable")
+                || run.status != crate::state::models::run_status::FAILED
+        })
         .find_map(|(run, kid)| Some((run, kid.as_str()?.to_string())))
     else {
         return Ok(None);
