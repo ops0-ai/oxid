@@ -798,17 +798,40 @@ impl PostgresBackend {
             {
                 Ok(None)
             }
-            Err(e) if sqlstate(&e).as_deref() == Some("42501") => Err(e).context(format!(
-                "This database login may not read the migration record: it needs EXECUTE on \
+            // No EXECUTE (a login granted SELECT on oxid's tables after the version 4 install
+            // ran its grants): the record has no secret, so a login that may SELECT the table
+            // reads it there, as the INVOKER function would.
+            Err(e) if sqlstate(&e).as_deref() == Some("42501") => {
+                if let Ok(found) = self.side_record_by_select(workspace_id).await {
+                    return Ok(found);
+                }
+                Err(e).context(format!(
+                    "This database login may not read the migration record: it needs EXECUTE on \
                  {} (and SELECT on {}.migration_records before `oxid state setup-roles`), \
                  granted as on resources. Before setup-roles, `oxid state migrate` with this oxid, \
                  run by the owner of oxid's tables, copies them; after it, `oxid state \
                  grant-writer` does",
-                self.function("oxid_migration_record(text)"),
-                self.schema
-            )),
+                    self.function("oxid_migration_record(text)"),
+                    self.schema
+                ))
+            }
             Err(e) => Err(e).context("Failed to read the workspace's migration record"),
         }
+    }
+
+    /// The active record read from `migration_records` directly (the caller's SELECT).
+    async fn side_record_by_select(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<MigrationRecordRow>> {
+        let read = sqlx::query_scalar::<_, Option<serde_json::Value>>(&format!(
+            "SELECT to_jsonb(m) FROM {}.migration_records m WHERE m.workspace_id = $1 AND m.active",
+            self.schema
+        ))
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        read.flatten().map(record_from_jsonb).transpose()
     }
 
     /// Whether `function` (a signature) or `table` is missing from oxid's schema: a database no

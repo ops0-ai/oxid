@@ -799,6 +799,11 @@ impl StateBackend for Bounded {
         self.read(self.0.holds_sealed_values(workspace_id)).await
     }
 
+    async fn holds_values_sealed_with(&self, workspace_id: &str, kid: &str) -> Result<bool> {
+        self.read(self.0.holds_values_sealed_with(workspace_id, kid))
+            .await
+    }
+
     async fn put_encryption_keys(&self, current: &KeyRow, retired: &[KeyRow]) -> Result<()> {
         self.0.put_encryption_keys(current, retired).await
     }

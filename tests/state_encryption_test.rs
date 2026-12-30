@@ -1777,6 +1777,78 @@ fn test_key_succession_with_kms() {
     assert!(p.fails(&["plan"]).contains("does not vouch"));
 }
 
+/// #102, `lost_key` (design 0010, 12.2): a retired row `disable -lost-key` flagged never
+/// vouches and is never asked to. A current KMS key whose retired rows are all `lost_key`
+/// opens while no value is sealed with theirs; the flag set by hand on a row that still seals
+/// values is refused like any unverified succession.
+#[test]
+fn test_lost_key_rows_need_no_succession() {
+    let url = gcp_stub();
+    let mut p = Project::new(&Db::Sqlite, &config());
+    let adc = serde_json::json!({
+        "type": "authorized_user", "client_id": "c", "client_secret": "s",
+        "refresh_token": "stub-refresh", "token_uri": format!("{url}/token"),
+    });
+    p.write("adc.json", &adc.to_string());
+    p.set_env("TF_VAR_db_password", &canary());
+    p.set_env("OXID_TEST_GCP_KMS_ENDPOINT", &url);
+    let adc_path = p.join("adc.json").display().to_string();
+    p.set_env("GOOGLE_APPLICATION_CREDENTIALS", &adc_path);
+    p.unset_env("GOOGLE_OAUTH_ACCESS_TOKEN");
+    p.set_env("OXID_STATE_ENCRYPTION", &gcp_block("a"));
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    let lost = |m: &mut serde_json::Value| {
+        m.as_object_mut().unwrap().remove("successor");
+        m["lost_key"] = true.into();
+    };
+    for (step, opens) in [("key-written", false), ("resealed", true)] {
+        let (old, new) = match step {
+            "key-written" => ("a", "b"),
+            _ => ("b", "c"),
+        };
+        p.set_env("OXID_STATE_OLD_ENCRYPTION", &gcp_block(old));
+        p.set_env("OXID_STATE_ENCRYPTION", &gcp_block(new));
+        let fault = format!("kill-at:encryption rekey:{step}");
+        let o = p.run(
+            &["state", "encryption", "rekey", "-auto-approve"],
+            &[
+                ("OXID_TEST_FAULT", &fault),
+                ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
+            ],
+        );
+        assert!(!o.status.success(), "{}", project::text(&o));
+        killed_run_locks_expire();
+        p.unset_env("OXID_STATE_OLD_ENCRYPTION");
+        let meta =
+            p.query("SELECT provider_meta FROM encryption_keys WHERE retired_at IS NOT NULL");
+        let kept = meta.clone();
+        edit_retired_meta(&p, lost);
+        let o = p.run(&["plan", "-json"], &[]);
+        let out = project::text(&o);
+        match opens {
+            // Every value is sealed with the new key: the lost rows vouch for nothing needed.
+            true => assert!(o.status.success(), "{step}: {out}"),
+            // Values still sealed with the flagged row's key: refused.
+            false => assert!(
+                out.contains("\"code\":\"key_succession_unverified\""),
+                "{step}: {out}"
+            ),
+        }
+        // Put the rows back as the rekey left them and finish it.
+        let kids = p.query("SELECT kid FROM encryption_keys WHERE retired_at IS NOT NULL");
+        for (kid, meta) in kids.iter().flatten().zip(kept.iter().flatten()) {
+            p.exec(&format!(
+                "UPDATE encryption_keys SET provider_meta = '{meta}' WHERE kid = '{kid}'"
+            ));
+        }
+        p.set_env("OXID_STATE_OLD_ENCRYPTION", &gcp_block(old));
+        p.ok(&["state", "encryption", "rekey", "-auto-approve"]);
+        p.unset_env("OXID_STATE_OLD_ENCRYPTION");
+        p.ok(&["plan", "-detailed-exitcode"]);
+    }
+}
+
 /// #102, passphrase keys: a row that unwraps with the configured passphrase proves its maker
 /// held it, so a rekey interrupted the way 0.11.3 leaves one (retired rows without
 /// `successor`) is resumed and finished with every value intact (design 0010, 12.2).

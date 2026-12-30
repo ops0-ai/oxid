@@ -56,7 +56,7 @@ pub trait StateBackend: Send + Sync {
         true
     }
 
-    /// The SQLite file's integrity problems, as `PRAGMA integrity_check` lists them (none: it is
+    /// The SQLite file's integrity problems, as `PRAGMA quick_check` lists them (none: it is
     /// sound; design 0010, 10.6).
     async fn integrity_check(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
@@ -685,6 +685,10 @@ pub trait StateBackend: Send + Sync {
     /// Whether any stored value of the workspace is sealed (`oxenc:1:`): a workspace with such
     /// values and no key row was changed by hand, and is refused.
     async fn holds_sealed_values(&self, workspace_id: &str) -> Result<bool>;
+
+    /// Whether any stored value of the workspace is sealed with key `kid` (`oxenc:1:<kid>:`):
+    /// a retired `lost_key` row vouches for nothing while one is (design 0010, 12.2).
+    async fn holds_values_sealed_with(&self, workspace_id: &str, kid: &str) -> Result<bool>;
 
     /// In one transaction: each of `retired` written over the row of its kid, then `current`
     /// inserted. Fails, writing nothing, when the workspace already has another current key.

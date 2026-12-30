@@ -1160,8 +1160,12 @@ async fn unlock_rows(
     };
     check_row(cfg, current).await?;
     let mut deks = Vec::new();
-    // A row the recovery rekey retired as untrusted never opens a value.
-    for row in (rows.iter()).filter(|r| r.retired_at.is_none() || !meta_flag(r, UNTRUSTED)) {
+    // A row the recovery rekey retired as untrusted never opens a value; nor does one a
+    // `disable -lost-key` retired (its key is lost: there is nothing to unwrap it with).
+    let lost = |r: &KeyRow| r.retired_at.is_some() && meta_flag(r, LOST_KEY);
+    for row in
+        (rows.iter()).filter(|r| (r.retired_at.is_none() || !meta_flag(r, UNTRUSTED)) && !lost(r))
+    {
         let dek = unwrap_cached(b, &cfg.provider, row).await.map_err(|e| {
             match row.retired_at.is_some() && e.downcast_ref::<Refused>().is_some() {
                 true => mismatch(
@@ -1180,9 +1184,26 @@ async fn unlock_rows(
     if rows.iter().any(|r| r.retired_at.is_some()) && kms_wrapped(current) {
         let dek = |kid: &str| deks.iter().find_map(|(k, d)| (k == kid).then_some(d));
         let new = dek(&current.kid).context("the current data key is not unwrapped")?;
-        let vouched = (rows.iter())
+        let retired: Vec<&KeyRow> = (rows.iter())
             .filter(|r| r.retired_at.is_some() && !meta_flag(r, UNTRUSTED))
+            .collect();
+        let vouched = (retired.iter())
             .any(|r| dek(&r.kid).is_some_and(|old| vouches(ws, r, old, current, new)));
+        // Design 0010, 12.2: a `lost_key` row never vouches and is never asked to. A current
+        // key whose retired rows are all `lost_key` passes while no value is sealed with any of
+        // theirs (the lost-key run drops every such value); a flag set by hand on a row that
+        // still seals values is refused like any unverified succession.
+        let all_lost = !retired.is_empty() && retired.iter().all(|r| meta_flag(r, LOST_KEY));
+        let mut lost_clear = all_lost;
+        if all_lost {
+            for r in &retired {
+                if b.holds_values_sealed_with(ws, &r.kid).await? {
+                    lost_clear = false;
+                    break;
+                }
+            }
+        }
+        let vouched = vouched || lost_clear;
         if !vouched {
             return Err(Refused::with_details(
                 UNVERIFIED,
@@ -1210,6 +1231,9 @@ async fn unlock_rows(
 
 /// The refusal of a current key no retired key vouches for.
 const UNVERIFIED: &str = "key_succession_unverified";
+
+/// The flag `disable -lost-key` sets on the rows it retires (their key is lost).
+const LOST_KEY: &str = "lost_key";
 
 /// Whether `row`'s data key comes from a key service (a cloud KMS, openbao's transit, an
 /// external command), where a login may make a wrapped key without being able to unwrap one
@@ -2345,20 +2369,23 @@ pub async fn disable(b: &dyn StateBackend, ws: &str, lost_key: bool) -> Result<R
                  them would orphan every object. Import the resources into a new workspace instead."
             );
         }
-        // A key that still opens the workspace (after an interrupted rekey too) is not lost.
-        let lost = match unlock(b, ws, &rows, cfg.as_ref()).await {
-            Ok(_) => bail!(
-                "the configured key opens this workspace: nothing is lost. Use `oxid state \
-                 encryption disable` to decrypt it, or `rekey` to change its key"
-            ),
-            Err(e) => e,
-        };
         // A key -lost-key made earlier (resumed): the current row, the rest retired by it.
         let resumed = rows
             .iter()
             .filter(|r| r.retired_at.is_some())
-            .all(|r| meta_flag(r, "lost_key"))
+            .all(|r| meta_flag(r, LOST_KEY))
             && rows.len() > 1;
+        // A key that still opens the workspace (after an interrupted rekey too) is not lost;
+        // one an interrupted -lost-key made opens it (its retired rows open nothing) and is
+        // resumed below.
+        let lost = match unlock(b, ws, &rows, cfg.as_ref()).await {
+            Ok(_) if !resumed => bail!(
+                "the configured key opens this workspace: nothing is lost. Use `oxid state \
+                 encryption disable` to decrypt it, or `rekey` to change its key"
+            ),
+            Ok(_) => anyhow::anyhow!("an interrupted `disable -lost-key` is resumed"),
+            Err(e) => e,
+        };
         let row_ok = match &cfg {
             Some(c) if resumed => check_row(c, &current).await.is_ok(),
             _ => false,

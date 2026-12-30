@@ -252,7 +252,8 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn integrity_check(&self) -> Result<Vec<String>> {
-        self.call(|conn| sqlite_integrity::problems(conn)).await
+        self.call(|conn| sqlite_integrity::quick_problems(conn))
+            .await
     }
 
     // ─── Workspace Operations ───────────────────────────────────────────────
@@ -2664,6 +2665,30 @@ impl StateBackend for SqliteBackend {
                      OR EXISTS (SELECT 1 FROM resource_outputs WHERE workspace_id = ?1
                         AND output_value LIKE 'oxenc:1:%')",
                 params![ws],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    async fn holds_values_sealed_with(&self, workspace_id: &str, kid: &str) -> Result<bool> {
+        anyhow::ensure!(
+            kid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "a key id oxid did not make: {kid:?}"
+        );
+        let (ws, plain) = (workspace_id.to_string(), format!("oxenc:1:{kid}:%"));
+        let quoted = format!("%\"{}", plain);
+        self.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM resources WHERE workspace_id = ?1
+                        AND (attributes_json LIKE ?3 OR CAST(private AS TEXT) LIKE ?2))
+                     OR EXISTS (SELECT 1 FROM resource_history WHERE workspace_id = ?1
+                        AND attributes_json LIKE ?3)
+                     OR EXISTS (SELECT 1 FROM pending_ops WHERE workspace_id = ?1
+                        AND planned_json LIKE '\"' || ?2)
+                     OR EXISTS (SELECT 1 FROM resource_outputs WHERE workspace_id = ?1
+                        AND output_value LIKE ?2)",
+                params![ws, plain, quoted],
                 |r| r.get(0),
             )?)
         })

@@ -4193,6 +4193,29 @@ impl StateBackend for PostgresBackend {
         .await?)
     }
 
+    async fn holds_values_sealed_with(&self, workspace_id: &str, kid: &str) -> Result<bool> {
+        anyhow::ensure!(
+            kid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "a key id oxid did not make: {kid:?}"
+        );
+        let plain = format!("oxenc:1:{kid}:%");
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM resources WHERE workspace_id = $1
+                    AND (attributes_json::text LIKE '%\"' || $2
+                         OR position(convert_to(rtrim($2, '%'), 'UTF8') in private) = 1))
+                 OR EXISTS (SELECT 1 FROM resource_history WHERE workspace_id = $1
+                    AND attributes_json::text LIKE '%\"' || $2)
+                 OR EXISTS (SELECT 1 FROM pending_ops WHERE workspace_id = $1
+                    AND planned_json::text LIKE '\"' || $2)
+                 OR EXISTS (SELECT 1 FROM resource_outputs WHERE workspace_id = $1
+                    AND output_value LIKE $2)",
+        )
+        .bind(workspace_id)
+        .bind(plain)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn put_encryption_keys(&self, current: &KeyRow, retired: &[KeyRow]) -> Result<()> {
         self.writable()?;
         let mut tx = self.pool.begin().await?;
