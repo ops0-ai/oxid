@@ -140,6 +140,8 @@ jobs:
         # tests/backup_restore_test.rs runs the backup runbook (pg_dump, pg_restore) and fails
         # under CI without them; a pg_dump newer than the server writes settings it rejects.
         run: |
+          set -euo pipefail
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-client-16
           echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
 
