@@ -171,7 +171,7 @@ in this conversation:
 - `oxid destroy` (and any `plan -destroy`): show the list of resources first.
 - `oxid state rm`, `oxid state mv`, `oxid state unlock`, `oxid state pending clear`,
   `oxid state pending reconcile`, `oxid state recover`, `oxid import ...`, `oxid sync`,
-  `oxid workspace delete`, and every `oxid migration` step but `assess`, `verify` and `status`.
+  `oxid workspace delete`, and every `oxid migration` step but `assess`, `verify`, `status`, `bulk assess` and `bulk verify`.
 - `oxid apply -auto-approve`, `-target` on an apply, and `-refresh=false`.
 - `oxid state setup-query-role` and anything that creates database logins.
 

@@ -13,7 +13,8 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
 ### Changed
 
 - Behaviour change: on PostgreSQL the read-only commands (`plan`, `show`, `query`, `output`,
-  `history`, `drift`, `blast-radius`, `state list`, `state show`, `workspace list`) run no DDL.
+  `history`, `drift`, `blast-radius`, `state list`, `state show`, `workspace list`, `state pending
+  inspect`, and `migration assess`, `verify` and `status`) run no DDL.
   On a pending numbered migration they refuse with `migration_required`, naming `oxid state
   migrate`, instead of applying it; write functions older than this oxid's alone do not stop them.
 - Behaviour change: on PostgreSQL the first 0.11.4 write to a database whose write functions are

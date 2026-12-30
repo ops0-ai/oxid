@@ -475,7 +475,7 @@ oxid migration assess                  # is each workspace ready to move? (-chec
 oxid migration verify -reference-version 1.11.5   # plan with OpenTofu and oxid on a copy of the state and compare
 oxid migration freeze -paused TEXT     # record that Terraform's writers are stopped (a person)
 oxid migration cutover -reference-version 1.11.5  # final sync, verify, take over (a person)
-oxid migration status                  # the record, the source watch, recent events (exit 2: source written)
+oxid migration status                  # the record, the source watch, recent events (exit 2: source written, or the record invalidated)
 oxid migration reconfirm [-adopt-source]  # accept a Terraform write after the cut-over (a person)
 oxid migration handback -out=FILE      # refuse oxid writes, export the state for `tofu state push` (-cancel; a person)
 oxid migration retire -attest TEXT     # stop watching the decommissioned old backend (a person)

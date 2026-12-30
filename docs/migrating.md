@@ -531,7 +531,7 @@ source was written after the cut-over, or the record is invalidated).
 | `source_frozen` | `freeze` | the same |
 | `final_sync` | `cutover`: the final sync committed and the source has not moved since the freeze | the same |
 | `cutover_verified` | `cutover`: the verify at that serial passed | the same |
-| `oxid_owned` | `cutover`: the take-over committed | nothing; the old backend is watched |
+| `oxid_owned` | `cutover`: the take-over committed | a bare `apply -take-over`, `init -adopt-lineage`, `workspace delete` (`retire` or `handback` ends it); the old backend is watched |
 | `source_written` | the watch saw Terraform or OpenTofu write the old backend | every oxid write (`source_written`) |
 | `hand_back_pending` | `handback` | every oxid write (`migration_in_progress`) |
 | `source_owned` | the `oxid sync` of the pushed export | nothing (ended) |
@@ -543,8 +543,8 @@ workspace. A bare `apply -take-over` or `init -adopt-lineage` over an `assessed`
 to `aborted`. After an ended state a new migration may start, with a new id.
 
 A record before `oxid_owned`, or in `hand_back_pending`, is **invalidated** when something other
-than the migration wrote the workspace after its last event (a `sync`, an apply). `freeze`,
-`cutover` and `handback` then refuse (`record_current`). Before the freeze, a passing `verify`
+than the migration wrote the workspace after its last event (a `sync`, an apply). `freeze` and
+`cutover` then refuse (`record_current`). Before the freeze, a passing `verify`
 brings the record up to date again; after it, abort and start over.
 
 ### A worked example: an s3 backend into PostgreSQL
@@ -559,7 +559,7 @@ oxid migration assess -check-credentials       # one HeadObject on the state key
 ```
 
 ```text
-default  ready     0 finding(s)
+default  ready     0 findings
 ```
 
 `assess` checks, without a provider or a state download: what `oxid validate` would warn of, the
@@ -868,7 +868,7 @@ workspace's data key when encryption is on (any login that opens the key can `pl
 Without encryption it is a random key per workspace: on SQLite in
 `<database>.plan-keys/<workspace id>` (owner-only; for `.oxid/oxid.db`,
 `.oxid/oxid.db.plan-keys/`), on PostgreSQL in the private table `plan_keys`, made by the first
-writer's `plan -out`. Back up the `.plan-keys` directory with the database: restored without it,
+`plan -out` of a writer or planner login. Back up the `.plan-keys` directory with the database: restored without it,
 earlier plans are refused as stale (`saved_plan_mismatch`); plan again. A CI job that carries
 only the database file between plan and apply must carry `.oxid/oxid.db.plan-keys/` too, and
 anyone who can download that artifact holds the plan key: in CI prefer PostgreSQL or encryption

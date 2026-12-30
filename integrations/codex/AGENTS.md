@@ -60,6 +60,7 @@ machine). If a planned resource has one, show its command when asking for approv
 `oxid destroy`, `plan -destroy`, `state rm`, `state mv`, `state unlock`,
 `state pending clear`, `state pending reconcile`, `state recover`, `import`, `sync`,
 `workspace delete`, `migration freeze|cutover|handback|reconfirm|retire|abort`,
+`migration bulk cutover`, `migration verify -keep`,
 `apply -auto-approve`, `apply -target`, `-refresh=false`, `state setup-query-role`.
 
 Use credentials scoped to this workspace: read-only for plan, write only for an approved

@@ -147,7 +147,8 @@ Every command that writes state applies pending schema migrations on first use, 
 advisory lock so that two runners never migrate at once. From 0.11.4 the read-only commands
 (`plan`, `show`, `query`, `output`, `history`, `drift`, `blast-radius`, `state list`, `state
 show`, `state pending inspect`, `workspace list`, and `migration assess`, `verify` and `status`)
-run no DDL: on a pending numbered migration they refuse
+run no DDL (`verify` opens for writing when it records into a migration record, and `status`
+when it ends a handback): on a pending numbered migration they refuse
 with `migration_required`, naming `oxid state migrate`, instead of applying it, and older write
 functions alone do not stop them. From 0.10.0, `oxid state migrate` does it explicitly and prints
 each version (`--dry-run` lists them and changes nothing, though connecting still creates an

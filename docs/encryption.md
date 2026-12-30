@@ -253,8 +253,8 @@ value with HMAC-SHA-256 commitments, and the whole file with a MAC, under a key 
   PostgreSQL login included. A plan made before a finished `rekey` is refused as stale
   (`saved_plan_mismatch`): plan again;
 - with encryption off, 32 random bytes: on SQLite in `<database>.plan-keys/<workspace id>`
-  (owner-only), on PostgreSQL in the private table `plan_keys`, made by the first writer's
-  `plan -out` ([migrating](migrating.md#upgrading-from-oxid-0113)).
+  (owner-only), on PostgreSQL in the private table `plan_keys`, made by the first
+  `plan -out` of a writer or planner login ([migrating](migrating.md#upgrading-from-oxid-0113)).
 
 A plan file holds no plain digest of a variable value any more, so a short or guessable value
 (`"prod"`, `"10"`) cannot be found by hashing candidates. The values themselves are still in the
