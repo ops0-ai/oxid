@@ -1181,6 +1181,9 @@ async fn unlock_rows(
         })?;
         deks.push((row.kid.clone(), dek));
     }
+    if !rows.iter().any(|r| r.retired_at.is_some()) && kms_wrapped(current) {
+        check_key_by_runs(b, ws, current).await?;
+    }
     if rows.iter().any(|r| r.retired_at.is_some()) && kms_wrapped(current) {
         let dek = |kid: &str| deks.iter().find_map(|(k, d)| (k == kid).then_some(d));
         let new = dek(&current.kid).context("the current data key is not unwrapped")?;
@@ -1228,6 +1231,46 @@ async fn unlock_rows(
 }
 
 // ─── Data-key succession (design 0010, 12.2) ────────────────────────────────
+
+/// A current KMS key with no retired row to vouch for it: it must be the key the newest run
+/// recorded, or one an `enable`, `rotate-key` or `rekey` event names, unless that run is a
+/// rekey or disable (they replace the key rows). Else a writer swapped in a key row of its own.
+async fn check_key_by_runs(b: &dyn StateBackend, ws: &str, current: &KeyRow) -> Result<()> {
+    use crate::state::models::run_status::{FAILED, RUNNING};
+    let replaces_keys =
+        |op: &str| op.starts_with("encryption rekey") || op.starts_with("encryption disable");
+    let newest = (b.provenance_runs(ws, "kid", 50).await?)
+        .into_iter()
+        // A running run (this process's own) records the key it found: no evidence.
+        .filter(|(run, _)| match replaces_keys(&run.operation) {
+            true => run.status != FAILED,
+            false => run.status != RUNNING,
+        })
+        .find_map(|(run, kid)| Some((run, kid.as_str()?.to_string())));
+    let Some((run, kid)) = newest else {
+        return Ok(());
+    };
+    if kid == current.kid || replaces_keys(&run.operation) {
+        return Ok(());
+    }
+    let named = (b.latest_encryption_event(ws).await?).is_some_and(|e| {
+        matches!(e.kind.as_str(), "enable" | "rotate-key" | "rekey")
+            && e.kid.as_deref() == Some(current.kid.as_str())
+    });
+    if named {
+        return Ok(());
+    }
+    Err(Refused::with_details(
+        UNVERIFIED,
+        format!(
+            "workspace {ws}'s current key {} is not the key {kid} its run {} recorded, and no \
+             retired key vouches for it: someone changed encryption_keys. Restore the key rows \
+             from a backup. Nothing was written.",
+            current.kid, run.id
+        ),
+        serde_json::json!({ "workspace_id": ws, "kid": current.kid, "run_id": run.id }),
+    ))
+}
 
 /// The refusal of a current key no retired key vouches for.
 const UNVERIFIED: &str = "key_succession_unverified";

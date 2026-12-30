@@ -1942,3 +1942,47 @@ fn test_plain_history_value_refused_in_full_mode() {
     let out = p.fails(&["history", "terraform_data.db"]);
     assert!(out.contains("stored in plain"), "{out}");
 }
+
+/// A current KMS key with no retired row is checked against the kid the newest run recorded:
+/// a key row swapped in by hand (every row deleted, one fresh current row inserted) is refused
+/// `key_succession_unverified`, not trusted for lack of a retired row to ask.
+#[test]
+fn test_swapped_in_kms_key_without_retired_row_is_refused() {
+    let url = gcp_stub();
+    let mut p = Project::new(&Db::Sqlite, &config());
+    let adc = serde_json::json!({
+        "type": "authorized_user", "client_id": "c", "client_secret": "s",
+        "refresh_token": "stub-refresh", "token_uri": format!("{url}/token"),
+    });
+    p.write("adc.json", &adc.to_string());
+    p.set_env("TF_VAR_db_password", &canary());
+    p.set_env("OXID_TEST_GCP_KMS_ENDPOINT", &url);
+    let adc_path = p.join("adc.json").display().to_string();
+    p.set_env("GOOGLE_APPLICATION_CREDENTIALS", &adc_path);
+    p.unset_env("GOOGLE_OAUTH_ACCESS_TOKEN");
+    p.set_env("OXID_STATE_ENCRYPTION", &gcp_block("a"));
+    p.ok(&["init"]);
+    p.ok(&["apply", "-auto-approve"]);
+    // A second valid KMS row (a rekey killed once every value is resealed with it).
+    p.set_env("OXID_STATE_OLD_ENCRYPTION", &gcp_block("a"));
+    p.set_env("OXID_STATE_ENCRYPTION", &gcp_block("b"));
+    let o = p.run(
+        &["state", "encryption", "rekey", "-auto-approve"],
+        &[
+            ("OXID_TEST_FAULT", "kill-at:encryption rekey:resealed"),
+            ("OXID_TEST_LOCK_TTL_SECS", KILLED_TTL),
+        ],
+    );
+    assert!(!o.status.success(), "{}", project::text(&o));
+    killed_run_locks_expire();
+    p.unset_env("OXID_STATE_OLD_ENCRYPTION");
+    p.ok(&["plan", "-detailed-exitcode"]);
+    // The writer's edit: the retired row gone, and no rekey run to explain the new key.
+    p.exec("DELETE FROM encryption_keys WHERE retired_at IS NOT NULL");
+    p.exec("UPDATE runs SET status = 'failed' WHERE operation LIKE 'encryption rekey%'");
+    let out = project::fails(p.run(&["plan", "-json"], &[]));
+    assert!(
+        out.contains("\"code\":\"key_succession_unverified\"") && out.contains("is not the key"),
+        "{out}"
+    );
+}
