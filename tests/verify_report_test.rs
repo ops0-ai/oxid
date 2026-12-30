@@ -366,3 +366,31 @@ fn a_sensitivity_mark_prints_as_the_mark() {
     assert_eq!((&p.oxid, &p.reference), (&json!(true), &json!(false)));
     assert!(!serde_json::to_string(&got).unwrap().contains(CANARY));
 }
+
+#[test]
+fn a_sensitive_number_variable_is_redacted_where_it_appears() {
+    let pin = 790_413_265_u64;
+    let o = rc(
+        "terraform_data.s",
+        &["update"],
+        json!({"input": 1}),
+        json!({"input": pin}),
+    );
+    let r = rc(
+        "terraform_data.s",
+        &["update"],
+        json!({"input": 1}),
+        json!({"input": 2}),
+    );
+    let vars = |mut p: Value| {
+        p["configuration"] = json!({"root_module": {"variables": {"pin": {"sensitive": true}}}});
+        p["variables"] = json!({"pin": {"value": pin}});
+        p
+    };
+    let got = report(&vars(plan(vec![o])), &vars(plan(vec![r])), &[]);
+    let input = &got.addresses[0].paths[0];
+    assert_eq!(input.oxid, json!(REDACTED), "{input:?}");
+    assert_eq!(input.reference, json!(2));
+    let doc = serde_json::to_string(&got).unwrap();
+    assert!(!doc.contains(&pin.to_string()), "{doc}");
+}

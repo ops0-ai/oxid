@@ -255,7 +255,8 @@ fn redact_path(p: &mut PathDiff, secrets: &BTreeSet<String>) {
     redact(&mut p.reference, secrets);
 }
 
-/// Replace each string in `v` that holds one of `secrets` with [`REDACTED`].
+/// Replace each string in `v` that holds one of `secrets`, and each number or bool that is one,
+/// with [`REDACTED`].
 pub fn redact(v: &mut Value, secrets: &BTreeSet<String>) {
     match v {
         Value::String(s)
@@ -263,6 +264,10 @@ pub fn redact(v: &mut Value, secrets: &BTreeSet<String>) {
                 .iter()
                 .any(|x| !x.is_empty() && s.contains(x.as_str())) =>
         {
+            *v = Value::from(REDACTED);
+        }
+        // A sensitive number or bool is kept by its string form (normalize's `to_string`).
+        Value::Number(_) | Value::Bool(_) if secrets.contains(&v.to_string()) => {
             *v = Value::from(REDACTED);
         }
         Value::Array(a) => a.iter_mut().for_each(|e| redact(e, secrets)),
