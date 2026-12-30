@@ -209,6 +209,10 @@ pub struct PlannedChange {
     /// planned anew, and plan JSON lists the deletion in `resource_drift`, as OpenTofu does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone: Option<serde_json::Value>,
+    /// A plan's refresh found the stored object (this, as stored) changed outside oxid: plan
+    /// JSON lists the change in `resource_drift`, as OpenTofu does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drifted: Option<serde_json::Value>,
     /// The paths that held an ephemeral value (write-only paths once the sink check passed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ephemeral_paths: Vec<String>,
@@ -5387,6 +5391,7 @@ fn orphan_change(
         refreshed: false,
         refreshed_gone: false,
         gone: None,
+        drifted: None,
         ephemeral_paths: Vec::new(),
     }
 }
@@ -6097,6 +6102,7 @@ impl NodePlanner {
                 // Refresh: call ReadResource to get actual cloud state (a destroy plan
                 // refreshed it already). Plan never writes state.
                 let mut gone = None;
+                let mut drifted = None;
                 let prior_state = match prior_state_padded {
                     Some(padded) if self.refresh && !self.destroy => {
                         let masked = stored
@@ -6119,6 +6125,9 @@ impl NodePlanner {
                                 // it if nothing else changes it, as Terraform saves refreshes.
                                 // shortcut: new private data alone is not saved; compare it
                                 // too if a provider relies on it.
+                                if padded != refreshed {
+                                    drifted = Some(padded.clone());
+                                }
                                 if stored_current.as_ref() != Some(&refreshed) {
                                     upgraded_schema_version = upgraded_schema_version
                                         .or(stored.and_then(|s| s.schema_version))
@@ -6364,6 +6373,7 @@ impl NodePlanner {
                     refreshed: false,
                     refreshed_gone: false,
                     gone,
+                    drifted,
                     ephemeral_paths,
                 }))
             }
@@ -6414,6 +6424,7 @@ impl NodePlanner {
                     refreshed: false,
                     refreshed_gone: false,
                     gone: None,
+                    drifted: None,
                     ephemeral_paths: Vec::new(),
                 };
 

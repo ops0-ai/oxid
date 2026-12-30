@@ -904,3 +904,25 @@ fn plan_json_reports_the_schema_version() {
         );
     }
 }
+
+/// A plan lists what its refresh found changed outside in `resource_drift`, as OpenTofu does
+/// (AWS reads back `tags = {}` for `null` right after an apply): `migration verify` compares it.
+#[test]
+fn plan_json_lists_in_place_drift() {
+    let mut c: PlannedChange = serde_json::from_value(json!({
+        "address": "aws_vpc.main", "action": "NoOp", "resource_type": "aws_vpc",
+        "provider_source": "hashicorp/aws", "requires_replace": [], "planned_private": [],
+        "drifted": {"id": "vpc-1", "tags": null},
+    }))
+    .unwrap();
+    c.prior_state = Some(json!({"id": "vpc-1", "tags": {}}));
+    c.planned_state = c.prior_state.clone();
+    let mut plan = summary(vec![c]);
+    plan.no_ops = 1;
+    let json = formatter::plan_json(&plan);
+    let drift = &json["resource_drift"][0];
+    assert_eq!(drift["address"], "aws_vpc.main", "{json:#}");
+    assert_eq!(drift["change"]["actions"], json!(["update"]));
+    assert_eq!(drift["change"]["before"]["tags"], Json::Null);
+    assert_eq!(drift["change"]["after"]["tags"], json!({}));
+}

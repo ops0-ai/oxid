@@ -5463,6 +5463,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         refreshed: false,
         refreshed_gone: false,
         gone: None,
+        drifted: None,
         ephemeral_paths: Vec::new(),
     };
     let plan = PlanSummary {
