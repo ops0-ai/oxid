@@ -802,8 +802,17 @@ impl PostgresBackend {
             // ran its grants): the record has no secret, so a login that may SELECT the table
             // reads it there, as the INVOKER function would.
             Err(e) if sqlstate(&e).as_deref() == Some("42501") => {
-                if let Ok(found) = self.side_record_by_select(workspace_id).await {
-                    return Ok(found);
+                // Only a refused EXECUTE on the function itself; a refusal from inside it (on
+                // the table) is the login's, and stays an error.
+                let on_function = e.as_database_error().is_some_and(|d| {
+                    d.message()
+                        .contains("permission denied for function oxid_migration_record")
+                });
+                if on_function {
+                    return self.side_record_by_select(workspace_id).await.context(
+                        "This database login may not run oxid_migration_record, and reading \
+                         migration_records directly failed",
+                    );
                 }
                 Err(e).context(format!(
                     "This database login may not read the migration record: it needs EXECUTE on \
