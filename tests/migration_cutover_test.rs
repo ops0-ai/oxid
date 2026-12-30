@@ -153,6 +153,28 @@ fn http_flow(db: bool) {
     assert_eq!(state(&r), "oxid_owned");
     r.ok(&["apply", "-auto-approve"]);
 
+    // A Terraform write that added a resource and an output: reconfirm names both.
+    let before = store.get();
+    let mut v: Value = serde_json::from_str(&before).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    let mut b = v["resources"][0].clone();
+    b["name"] = "b".into();
+    v["resources"].as_array_mut().unwrap().push(b);
+    v["outputs"]["extra"] = serde_json::json!({ "value": "x", "type": "string" });
+    store.set(&v.to_string());
+    r.fails(&["apply", "-auto-approve"]);
+    let (code, v) = doc(&r, &["reconfirm"]);
+    assert_eq!(refused(&v).1, "noop_plan", "{v}");
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["error"]["details"]["extra"][0], "terraform_data.b", "{v}");
+    assert_eq!(v["error"]["details"]["outputs"][0], "extra", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("terraform_data.b") && message.contains("extra"),
+        "{v}"
+    );
+    store.set(&bumped(&bumped(&before)));
+
     // A Terraform write that changed a resource: reconfirm refuses, -adopt-source takes it.
     let mut v: Value = serde_json::from_str(&store.get()).unwrap();
     v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();

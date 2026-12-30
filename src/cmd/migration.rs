@@ -857,17 +857,19 @@ async fn reconfirm(cli: &Cli, adopt: bool, accept: bool, options: &VerifyOptions
             // own), and oxid's own plan has no changes.
             let ours = String::from_utf8(crate::export_tfstate(cli, &*backend, &ws).await?)?;
             if !crate::migration::fidelity::same_content(&ours, &json) {
-                let (lacks, differs) = source_changes(&ours, &json);
+                let (lacks, differs, extra, outputs) = source_changes(&ours, &json);
                 return Err(not_noop(
                     &ws,
                     &format!(
                         "the source's new state holds other resources or outputs than oxid's \
-                         (lacks {}; holds otherwise {}); `oxid migration reconfirm \
-                         -adopt-source` takes it into the workspace",
+                         (lacks {}; holds otherwise {}; adds {}; outputs differ {}); `oxid \
+                         migration reconfirm -adopt-source` takes it into the workspace",
                         none_or(&lacks),
-                        none_or(&differs)
+                        none_or(&differs),
+                        none_or(&extra),
+                        none_or(&outputs)
                     ),
-                    json!({ "missing": lacks, "differs": differs }),
+                    json!({ "missing": lacks, "differs": differs, "extra": extra, "outputs": outputs }),
                 ));
             }
             let report =
@@ -939,7 +941,7 @@ async fn adopt_source(
     // What the source would replace: resources oxid holds that it lacks or holds otherwise
     // (oxid may have created or changed them since the cut-over).
     let ours = String::from_utf8(crate::export_tfstate(cli, backend, ws).await?)?;
-    let (lacks, differs) = source_changes(&ours, &json);
+    let (lacks, differs, ..) = source_changes(&ours, &json);
     if !accept && !(lacks.is_empty() && differs.is_empty()) {
         return Err(guard::precondition(
             "source_differs",
@@ -1013,11 +1015,18 @@ async fn adopt_source(
     Ok(report)
 }
 
-/// The resources of `ours` that `theirs` lacks, and those it holds otherwise, as addresses.
-fn source_changes(ours: &str, theirs: &str) -> (Vec<String>, Vec<String>) {
+/// The resources of `ours` that `theirs` lacks, those it holds otherwise and those only it
+/// holds, as addresses; then the names of the outputs that differ.
+fn source_changes(
+    ours: &str,
+    theirs: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let content = crate::migration::fidelity::content_of;
-    let (Some((ours, _)), Some((theirs, _))) = (content(ours), content(theirs)) else {
-        return (vec!["(the states could not be read)".into()], Vec::new());
+    let (Some((ours, our_outputs)), Some((theirs, their_outputs))) =
+        (content(ours), content(theirs))
+    else {
+        let unread = vec!["(the states could not be read)".into()];
+        return (unread, Vec::new(), Vec::new(), Vec::new());
     };
     let address = |key: &str| {
         let parts: Vec<&str> = key.split('|').collect();
@@ -1038,7 +1047,19 @@ fn source_changes(ours: &str, theirs: &str) -> (Vec<String>, Vec<String>) {
             Some(_) => {}
         }
     }
-    (lacks, differs)
+    let extra = (theirs.as_object().into_iter().flatten())
+        .filter(|(k, _)| ours.get(k).is_none())
+        .map(|(k, _)| address(k))
+        .collect();
+    let names = |o: &serde_json::Value| o.as_object().cloned().unwrap_or_default();
+    let (our_outputs, their_outputs) = (names(&our_outputs), names(&their_outputs));
+    let mut outputs: Vec<String> = (our_outputs.keys().chain(their_outputs.keys()))
+        .filter(|k| our_outputs.get(*k) != their_outputs.get(*k))
+        .cloned()
+        .collect();
+    outputs.sort();
+    outputs.dedup();
+    (lacks, differs, extra, outputs)
 }
 
 fn none_or(v: &[String]) -> String {
