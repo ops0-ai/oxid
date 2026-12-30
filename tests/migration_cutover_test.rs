@@ -166,6 +166,15 @@ fn http_flow(db: bool) {
         (1, ("migration_precondition".into(), "noop_plan".into())),
         "{v}"
     );
+    // It names what differs, as -adopt-source does.
+    assert_eq!(
+        v["error"]["details"]["differs"][0], "terraform_data.a",
+        "{v}"
+    );
+    assert!(
+        (v["error"]["message"].as_str().unwrap()).contains("terraform_data.a"),
+        "{v}"
+    );
     // The source holds terraform_data.a otherwise: refused until the person accepts it.
     let (_, v) = doc(&r, &["reconfirm", "-adopt-source"]);
     assert_eq!(refused(&v).1, "source_differs", "{v}");

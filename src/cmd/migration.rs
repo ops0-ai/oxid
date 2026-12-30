@@ -286,7 +286,7 @@ pub(crate) async fn plan_is_noop(cli: &Cli) -> Result<bool> {
 }
 
 /// `migration_precondition` `noop_plan`.
-pub(crate) fn not_noop(ws: &Workspace, what: &str) -> anyhow::Error {
+pub(crate) fn not_noop(ws: &Workspace, what: &str, details: serde_json::Value) -> anyhow::Error {
     guard::precondition(
         "noop_plan",
         format!(
@@ -294,7 +294,7 @@ pub(crate) fn not_noop(ws: &Workspace, what: &str) -> anyhow::Error {
              changed.",
             ws.name
         ),
-        json!({}),
+        details,
     )
 }
 
@@ -857,10 +857,17 @@ async fn reconfirm(cli: &Cli, adopt: bool, accept: bool, options: &VerifyOptions
             // own), and oxid's own plan has no changes.
             let ours = String::from_utf8(crate::export_tfstate(cli, &*backend, &ws).await?)?;
             if !crate::migration::fidelity::same_content(&ours, &json) {
+                let (lacks, differs) = source_changes(&ours, &json);
                 return Err(not_noop(
                     &ws,
-                    "the source's new state holds other resources or outputs than oxid's; \
-                     `oxid migration reconfirm -adopt-source` takes it into the workspace",
+                    &format!(
+                        "the source's new state holds other resources or outputs than oxid's \
+                         (lacks {}; holds otherwise {}); `oxid migration reconfirm \
+                         -adopt-source` takes it into the workspace",
+                        none_or(&lacks),
+                        none_or(&differs)
+                    ),
+                    json!({ "missing": lacks, "differs": differs }),
                 ));
             }
             let report =
@@ -870,7 +877,7 @@ async fn reconfirm(cli: &Cli, adopt: bool, accept: bool, options: &VerifyOptions
                 return Err(not_verified(&ws, &report));
             }
             if !plan_is_noop(cli).await? {
-                return Err(not_noop(&ws, "apply or plan it first"));
+                return Err(not_noop(&ws, "apply or plan it first", json!({})));
             }
             report
         }
