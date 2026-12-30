@@ -5441,6 +5441,7 @@ async fn upgraded_states_are_saved_only_when_safe() {
         prior_private: b"pp".to_vec(),
         deposed: None,
         upgraded_schema_version: Some(2),
+        schema_version: None,
         index: None,
         sensitive_attrs: vec![],
         new_sensitive: vec![],

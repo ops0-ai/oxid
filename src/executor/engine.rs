@@ -121,6 +121,10 @@ pub struct PlannedChange {
     /// changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgraded_schema_version: Option<i32>,
+    /// The provider schema's version of this resource type, which plan JSON reports for it
+    /// (`None`: no schema).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i32>,
     /// Count index (0, 1, ...) or for_each key for indexed resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<serde_json::Value>,
@@ -1104,6 +1108,7 @@ impl ResourceEngine {
                     .await
             };
             let schema = schema.ok().flatten();
+            change.schema_version = schema.as_deref().and_then(schema_version_of);
             change.schema_sensitive = schema
                 .as_deref()
                 .map(schema_sensitive_keys)
@@ -5357,6 +5362,7 @@ fn orphan_change(
         prior_private: stored.private.clone(),
         deposed: None,
         upgraded_schema_version: None,
+        schema_version: None,
         index: row.index_key.as_ref().map(|k| match k.parse::<u64>() {
             Ok(n) => serde_json::Value::from(n),
             Err(_) => serde_json::Value::String(k.trim_matches('"').to_string()),
@@ -6330,6 +6336,7 @@ impl NodePlanner {
                     prior_private,
                     deposed: None,
                     upgraded_schema_version,
+                    schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
                     // Its own marks, which `plan` completes with the schema's.
@@ -6385,6 +6392,7 @@ impl NodePlanner {
                     prior_private: vec![],
                     deposed: None,
                     upgraded_schema_version: None,
+                    schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
                     new_sensitive: own_marks,

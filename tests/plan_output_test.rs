@@ -875,3 +875,32 @@ fn a_heredoc_becoming_unknown_shows_known_after_apply() {
     );
     assert!(shown.contains("EOT -> (known after apply)"), "{shown}");
 }
+
+/// Plan JSON reports the provider schema's version of each resource, as OpenTofu does (AWS's
+/// `aws_vpc` is at 1), not 0: `migration verify` compares it.
+#[test]
+fn plan_json_reports_the_schema_version() {
+    let mut c: PlannedChange = serde_json::from_value(json!({
+        "address": "aws_vpc.main", "action": "Update", "resource_type": "aws_vpc",
+        "provider_source": "hashicorp/aws", "requires_replace": [], "planned_private": [],
+        "schema_version": 1,
+    }))
+    .unwrap();
+    c.prior_state = Some(json!({"id": "vpc-1", "cidr_block": "10.0.0.0/16"}));
+    c.planned_state = Some(json!({"id": "vpc-1", "cidr_block": "10.1.0.0/16"}));
+    let mut plan = summary(vec![c]);
+    plan.updates = 1;
+    let json = formatter::plan_json(&plan);
+    for section in ["planned_values", "prior_state"] {
+        let root = &json[section]["root_module"];
+        let root = if section == "prior_state" {
+            &json[section]["values"]["root_module"]
+        } else {
+            root
+        };
+        assert_eq!(
+            root["resources"][0]["schema_version"], 1,
+            "{section}: {json:#}"
+        );
+    }
+}
