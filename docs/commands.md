@@ -872,7 +872,8 @@ stderr, its revision pin, if any).
 
 Runs lock the resources they change, held by `user@hostname pid=N host=<host id> id=<random>`
 (plus `agent=` with `OXID_AGENT_ID`) and renewed every 2.5 minutes. A lock whose holder is a dead
-process on the same host is released by the next command there, with a warning, and that run is
+process on the same host is released by the next command there once that process has missed a
+renewal (up to about 3 minutes after it died), with a warning, and that run is
 marked `crashed`, with `completed_at` left empty (when it stopped is unknown); locks held from
 other hosts expire 10 minutes after their last renewal. `oxid state unlock --run <id>` releases all
 of a run's locks. The read-only commands `state list`, `state show`, `query` and `history` change

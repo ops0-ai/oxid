@@ -592,7 +592,9 @@ and `.git`) and an export of oxid's state into a new owner-only directory,
 own plan on an import of the same state, then compares the two plan JSON documents after
 normalizing what may differ (timestamps, versions, ordering, registry host names). The backend
 is replaced by a local one inside that directory, so neither engine reads or writes the old
-backend. The directory is removed at the end, unless `-keep` (it holds a copy of the state).
+backend. The directory is removed at the end, unless `-keep` (it holds a copy of the state). A
+verify that is killed leaves it behind until a later verify removes this user's `oxid-verify-*`
+directories older than 24 hours: delete it by hand if the state is sensitive.
 Pass this run's `-var` and `-var-file`, as for `oxid plan`.
 
 The reference is OpenTofu 1.11 or 1.12. Name it every time:

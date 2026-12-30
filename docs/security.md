@@ -66,7 +66,8 @@ show an auditor. Each section links to the details.
 - `oxid migration verify` runs OpenTofu and oxid plans with refresh: data sources, provider reads
   and provider functions run with this environment's credentials, so run it with read-only cloud
   credentials and on a checkout you trust. It works in an owner-only temporary directory
-  (`$TMPDIR/oxid-verify-<random>`, removed at the end unless `-keep`) holding a copy of the
+  (`$TMPDIR/oxid-verify-<random>`, removed at the end unless `-keep`, and by a later verify after
+  24 hours when a verify is killed) holding a copy of the
   configuration and the state; the reference gets oxid's environment without oxid's secrets
   (`OXID_STATE_*`, database URLs), without `TF_CLI_ARGS*`, `TF_DATA_DIR` and `TF_LOG*`, and with
   its backend replaced by a local one in that directory, so it never reads or writes the old
