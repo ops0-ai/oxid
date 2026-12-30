@@ -6,7 +6,7 @@ use colored::Colorize;
 use serde_json::json;
 
 use super::guard::{self, Watched};
-use super::migration::{fingerprint_error, open, show, MigrationCommands};
+use super::migration::{fingerprint_error, open, show, show_to, MigrationCommands};
 use crate::migration::record::{step, HandbackExport, MigrationState};
 use crate::state::backend::StateBackend;
 use crate::state::models::{Workspace, DEPOSED_ACTION, WORKSPACE_LOCK_ADDRESS};
@@ -132,13 +132,15 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         "→".blue(),
         ws.name
     );
-    show(
+    // Without -out the export went to standard output: nothing else goes there.
+    show_to(
         &rec,
         false,
         "Handing back",
         json!({ "export": {
             "path": exported.path, "serial": exported.serial, "lineage": exported.lineage,
         }}),
+        exported.path.is_none(),
     );
     Ok(())
 }

@@ -182,6 +182,8 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             backend_config,
             ..
         } => {
+            // Before anything is written: reconfirm's verify needs its reference.
+            verify::require_reference(reference)?;
             let options = VerifyOptions {
                 reference: reference.clone(),
                 keep: false,
@@ -206,12 +208,21 @@ pub(crate) async fn open(cli: &Cli) -> Result<(Box<dyn StateBackend>, Workspace)
 
 /// Print the record and keep it as the command's JSON document.
 pub(crate) fn show(rec: &Record, invalidated: bool, said: &str, extra: Value) {
-    println!(
+    show_to(rec, invalidated, said, extra, false)
+}
+
+/// [`show`], its line on standard error when `stderr` (standard output holds a state).
+pub(crate) fn show_to(rec: &Record, invalidated: bool, said: &str, extra: Value, stderr: bool) {
+    let line = format!(
         "\n  {} {said}: workspace migration {} is {}.",
         "✓".green().bold(),
         rec.row.id,
         rec.state
     );
+    match stderr {
+        true => eprintln!("{line}"),
+        false => println!("{line}"),
+    }
     let mut doc = json!({ "migration": rec.view(invalidated) });
     if let (Some(d), Value::Object(extra)) = (doc.as_object_mut(), extra) {
         d.extend(extra);
@@ -695,8 +706,39 @@ async fn abort(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// Whether a reader's error says the source's container is gone (an s3 `NoSuchBucket`, a gcs
+/// or azurerm 404), and nothing about credentials or permissions, which a deleted container
+/// does not explain.
+fn definitely_gone(why: &str) -> bool {
+    let w = why.to_ascii_lowercase();
+    let gone = [
+        "nosuchbucket",
+        "containernotfound",
+        "bucket does not exist",
+        "404",
+    ]
+    .iter()
+    .any(|m| w.contains(m));
+    let denied = [
+        "403",
+        "401",
+        "accessdenied",
+        "access denied",
+        "forbidden",
+        "unauthorized",
+        "credential",
+        "permission",
+        "expired",
+        "token",
+        "signature",
+    ]
+    .iter()
+    .any(|m| w.contains(m));
+    gone && !denied
+}
+
 /// `oxid migration retire`: `oxid_owned -> retired` at any time; from `source_written` only
-/// when the source is gone or unreadable.
+/// when the source is gone (no state there, or a definite not-found).
 async fn retire(cli: &Cli, attest: &str, backend_config: &[String]) -> Result<()> {
     let attest = guard::attested_text("-attest", attest)?;
     let (backend, ws) = open(cli).await?;
@@ -717,12 +759,12 @@ async fn retire(cli: &Cli, attest: &str, backend_config: &[String]) -> Result<()
             Some(fp) => guard::compare_source(cli, backend_config, &ws, fp).await,
             None => Watched::Gone,
         };
-        // A decommissioned backend: no state there, or a reader error (credentials revoked,
-        // the bucket gone). A backend that did not answer in time, or a configuration that
-        // cannot say where it is, proves nothing: refused.
+        // A decommissioned backend: no state there, or a definite not-found (the bucket or
+        // container deleted). A credentials or permission error, a backend that did not answer
+        // in time, or a configuration that cannot say where it is proves nothing: refused.
         let decommissioned = match &found {
             Watched::Gone => true,
-            Watched::Unreadable(why) => !why.contains("no answer from"),
+            Watched::Unreadable(why) => definitely_gone(why),
             _ => false,
         };
         if !decommissioned {

@@ -665,7 +665,10 @@ pub async fn refuse_lineage_or_delete(backend: &dyn StateBackend, ws: &Workspace
     }
     let out = match rec.state.before_owned() {
         true => "`oxid migration abort`",
-        false => "`oxid migration retire` (or `handback`)",
+        false => {
+            "`oxid migration retire`, or `oxid migration handback` and then `oxid sync` once \
+             the export is pushed,"
+        }
     };
     Err(Refused::with_details(
         "migration_in_progress",

@@ -425,6 +425,93 @@ fn tofu_pushed_export_ends_the_handback() {
     assert_eq!(r.last_write("default"), "sync");
 }
 
+/// A record in `state` written directly (`hand_back`'s, for another state).
+fn record_in(r: &Root, state: &str) {
+    let ws = r.query("SELECT id FROM workspaces WHERE name = 'default'");
+    let now = match r.is_pg() {
+        true => "clock_timestamp()",
+        false => "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+    };
+    r.exec(&format!(
+        "INSERT INTO migration_records (id, workspace_id, state, active, source_json,
+            last_event_at, created_at, updated_at, state_changed_at)
+         VALUES ('{}', '{}', '{state}', true, '{{}}', {now}, {now}, {now}, {now})",
+        uuid::Uuid::new_v4(),
+        ws[0]
+    ));
+}
+
+/// `migration status -no-watch` shows the record it read (and reads no source); a cutover
+/// without a reference is refused before it writes anything; a handback without -out leaves
+/// standard output to the state alone.
+fn migration_commands_before_writes(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let (store, r) = taken_over(base.path(), db);
+    record_in(&r, "oxid_owned");
+    let before = store.requests();
+    let o = r.run(&["migration", "status", "-no-watch", "-json"], &[]);
+    let doc = document(&o);
+    assert_eq!(doc["migration"]["state"], "oxid_owned", "{doc}");
+    assert_eq!(store.requests(), before, "-no-watch reads no source");
+    // The state the record moves through is the server's: no reference, nothing written.
+    let version = || r.query("SELECT CAST(version AS TEXT) FROM migration_records");
+    let was = version();
+    r.exec("UPDATE migration_records SET state = 'source_frozen'");
+    let t = r.fails(&["migration", "cutover"]);
+    assert!(t.contains("name the reference"), "{t}");
+    assert_eq!(version(), was, "nothing written");
+    r.exec("UPDATE migration_records SET state = 'oxid_owned'");
+    let o = r.run(&["migration", "handback"], &[]);
+    assert!(o.status.success(), "{}", harness::text(&o));
+    let state: Value = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("{e}: stdout is not the state:\n{}", harness::text(&o)));
+    assert!(state["lineage"].is_string(), "{state}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Handing back"));
+}
+
+#[test]
+fn migration_commands_check_before_they_write() {
+    for db in dbs() {
+        migration_commands_before_writes(db);
+    }
+}
+
+/// `-strict-fidelity` with a difference after the rows are written: refused `unsupported`, and
+/// the run is recorded as failed (it never ends a handback).
+fn strict_fidelity_fails_the_run(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = Root::new(
+        base.path(),
+        "app",
+        &format!("{}{}", store.backend(), config(&["a"])),
+        db,
+    );
+    r.ok(&["init"]);
+    // Content oxid cannot represent: a `private` that is not base64.
+    let mut v: Value = serde_json::from_str(&store.get()).unwrap();
+    v["serial"] = (v["serial"].as_i64().unwrap() + 1).into();
+    v["resources"][0]["instances"][0]["private"] = "%%not-base64%%".into();
+    store.set(&v.to_string());
+    let o = r.run(&["sync", "-strict-fidelity", "-json"], &[]);
+    assert!(!o.status.success(), "{}", harness::text(&o));
+    let doc = document(&o);
+    assert_eq!(doc["error"]["code"], "unsupported", "{doc}");
+    assert_eq!(doc["error"]["details"]["fidelity_differences"], 1, "{doc}");
+    let runs = r.query(
+        "SELECT status || ' ' || error_code FROM runs WHERE operation = 'sync' ORDER BY \
+         started_at DESC LIMIT 1",
+    );
+    assert_eq!(runs, ["failed unsupported"]);
+}
+
+#[test]
+fn strict_fidelity_records_a_failed_run() {
+    for db in dbs() {
+        strict_fidelity_fails_the_run(db);
+    }
+}
+
 // ─── The noop_plan stop of a cutover's take-over (9.1 step 6) ───
 
 /// A configuration with a plain data source and a check block's data source (both read at

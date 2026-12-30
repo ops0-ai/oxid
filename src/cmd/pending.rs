@@ -735,12 +735,17 @@ impl Facts<'_> {
                 "Its id never came back, so it cannot be read. If the object exists, import it \
                  with `oxid import resource {a} <id>` (an `import` block is refused while it is \
                  quarantined){}; if it does not, run `oxid state pending reconcile {a} -absent`.",
-                match has_row && op.action != "replace-create" {
-                    true => format!(
+                match (has_row, op.action.as_str()) {
+                    // The row is the old object's: the replacement's outcome is unknown.
+                    (true, "replace-create") => format!(
+                        ", or keep the old object's row with `oxid state pending reconcile {a} \
+                         -keep-state` (the next plan replaces it again)"
+                    ),
+                    (true, _) => format!(
                         ", or keep the stored row with `oxid state pending reconcile {a} \
                          -keep-state`"
                     ),
-                    false => String::new(),
+                    (false, _) => String::new(),
                 }
             ),
         }

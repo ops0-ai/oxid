@@ -20,6 +20,16 @@ pub(super) fn problems(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows.into_iter().filter(|r| r != "ok").collect())
 }
 
+/// [`problems`] by `PRAGMA quick_check` (no index cross-check): cheap enough for every
+/// `oxid state pending inspect`, which only reports it.
+pub(super) fn quick_problems(conn: &Connection) -> Result<Vec<String>> {
+    let rows: Vec<String> = conn
+        .prepare("PRAGMA quick_check")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows.into_iter().filter(|r| r != "ok").collect())
+}
+
 /// Runs whose process ended without finishing them, on this host or any other (a reboot, a
 /// restored copy on a fresh machine): still `running` with no unexpired lock of their holder
 /// left, or already closed as `crashed` (a reap or an expired lease, often before any open could

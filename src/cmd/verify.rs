@@ -627,6 +627,22 @@ async fn import_copy(cli: &Cli, dir: &Path, name: &str, plain: &str) -> Result<(
 
 // ─── reference binary ───────────────────────────────────────────────────────
 
+/// Refused unless a reference is named (`-reference PATH`, `OXID_REFERENCE_BIN`, or
+/// `-reference-version`): `cutover` and `reconfirm` check it before they write anything.
+pub(crate) fn require_reference(args: &ReferenceArgs) -> Result<()> {
+    let named = args.reference.is_some()
+        || std::env::var_os(REFERENCE_ENV).is_some_and(|v| !v.is_empty())
+        || args.reference_version.is_some();
+    match named {
+        true => Ok(()),
+        false => Err(refused(format!(
+            "name the reference: -reference-version {} (downloaded and checked), or \
+             -reference PATH / {REFERENCE_ENV} (an OpenTofu 1.11 or 1.12 binary)",
+            reference::PINNED_VERSIONS.join(" or ")
+        ))),
+    }
+}
+
 /// The reference binary and what it is: `-reference PATH`, else `OXID_REFERENCE_BIN`, else the
 /// pinned `-reference-version` download. In agent mode only the download.
 async fn reference_binary(

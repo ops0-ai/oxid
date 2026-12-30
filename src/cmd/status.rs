@@ -31,10 +31,13 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let mut notes: Vec<String> = Vec::new();
     let mut rec = guard::active(backend, &ws).await?;
     let mut watch = Value::Null;
-    if let (Some(r), false) = (rec.take(), *no_watch) {
-        let (r, found) = guard::run_watch(cli, backend_config, backend, &ws, r).await?;
-        watch = found.map_or(Value::Null, |f| f.json());
-        rec = Some(r);
+    // `-no-watch` keeps the record as read; the watch may move it (`source_written`).
+    if !*no_watch {
+        if let Some(r) = rec.take() {
+            let (r, found) = guard::run_watch(cli, backend_config, backend, &ws, r).await?;
+            watch = found.map_or(Value::Null, |f| f.json());
+            rec = Some(r);
+        }
     }
     // A 0.11.3 `oxid sync` mirrored the pushed export but could not end the record.
     if let Some(r) = rec

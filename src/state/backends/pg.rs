@@ -83,9 +83,13 @@ pub(super) async fn probe(settings: &Settings) -> Result<Probe> {
     }
 }
 
+/// Without the `postgres` feature nothing connects: refused, never a read of the state.
 #[cfg(not(feature = "postgres"))]
-pub(super) async fn probe(settings: &Settings) -> Result<Probe> {
-    read(settings, "default").await.map(|_| Probe::Ready)
+pub(super) async fn probe(_settings: &Settings) -> Result<Probe> {
+    anyhow::bail!(
+        "the pg backend's credential check needs oxid built with the `postgres` feature; \
+         nothing was read"
+    )
 }
 
 /// The Terraform workspaces other than `default` with state: the other `name`s.

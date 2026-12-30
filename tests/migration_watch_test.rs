@@ -178,6 +178,11 @@ fn watch(db: bool) {
     *object.lock().unwrap() = Object::At("\"e3\"".into(), "v3".into(), body);
     r.fails(&["apply", "-auto-approve"]);
     assert_eq!(state(&r), "source_written");
+    // Access denied proves nothing about the source: not retired.
+    *object.lock().unwrap() = Object::Status(403);
+    let (code, v) = doc(&r, &["retire", "-attest", "denied"]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(state(&r), "source_written");
     *object.lock().unwrap() = Object::Status(404);
     let (code, v) = doc(&r, &["retire", "-attest", "bucket deleted\u{1b}[2J"]);
     assert_eq!(code, 0, "{v}");

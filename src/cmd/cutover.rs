@@ -8,7 +8,7 @@ use super::guard;
 use super::migration::{
     fingerprint_error, not_verified, open, show, verify_run, with_verify, MigrationCommands,
 };
-use super::verify::{StateCopy, VerifyOptions};
+use super::verify::{self, StateCopy, VerifyOptions};
 use crate::migration::record::{step, Fingerprint, MigrationState, Record, StoredRun};
 use crate::state::backend::StateBackend;
 use crate::state::backends::Read;
@@ -25,6 +25,8 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     else {
         unreachable!("cutover::run runs `oxid migration cutover`")
     };
+    // Before anything is written: the verify of step 5 needs its reference.
+    verify::require_reference(reference)?;
     let (backend, ws) = open(cli).await?;
     let backend = &*backend;
     let Some(rec) = guard::active(backend, &ws).await? else {
@@ -61,9 +63,10 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         return Err(guard::precondition(
             "record_current",
             format!(
-                "Workspace \"{}\" was written after the migration's last event: `oxid migration \
-                 abort` and start again, or (before the freeze) `oxid migration verify`. Nothing \
-                 was changed.",
+                "Workspace \"{}\" was written after the migration's last event: run `oxid \
+                 migration verify` again (a passing verify makes the record current), or `oxid \
+                 migration abort` and start over (`assess`, `verify`, `freeze`). Nothing was \
+                 changed.",
                 ws.name
             ),
             json!({}),
@@ -194,7 +197,8 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             format!(
                 "Workspace \"{}\" was written after the cut-over's verify (by something other \
                  than its final sync): what would be taken over was not verified. `oxid \
-                 migration abort` and start again. Nothing was taken over.",
+                 migration abort`, then start over (`assess`, `verify`, `freeze`). Nothing was \
+                 taken over.",
                 ws.name
             ),
             json!({}),
@@ -369,7 +373,8 @@ async fn read_unchanged(
             "fingerprint",
             format!(
                 "{} changed since {when} at {}: {} then, {} now. Someone wrote it; freeze its \
-                 writers again (`oxid migration abort`, verify, freeze). Nothing was changed.",
+                 writers again: `oxid migration abort`, then `assess`, `verify` and `freeze`. \
+                 Nothing was changed.",
                 fp.source.label,
                 fp.read_at,
                 guard::describe(&fp.version),

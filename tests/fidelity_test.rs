@@ -75,7 +75,13 @@ fn every_engine_fixture_is_kept_exactly() {
                 "{path:?}: {:?}",
                 r.not_kept
             );
-            assert!(r.lines()[0].ends_with("kept exactly"), "{:?}", r.lines());
+            // A field oxid does not keep (create_before_destroy): not "kept exactly".
+            assert!(
+                r.lines()[0].contains(", kept except ")
+                    && r.lines()[0].ends_with("field(s) oxid does not keep (below)"),
+                "{:?}",
+                r.lines()
+            );
         }
     }
 }

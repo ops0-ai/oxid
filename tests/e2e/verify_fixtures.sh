@@ -40,7 +40,7 @@ for name in $NAMES; do
   for ref in $REFERENCES; do
     version=$("$ref" version | head -1)
     set +e
-    (cd "$d" && "$OXID_BIN" migration verify -json -reference "$ref" "${accepted[@]}") \
+    (cd "$d" && "$OXID_BIN" migration verify -json -reference "$ref" ${accepted[@]+"${accepted[@]}"}) \
       > "$d/report.json" 2> "$d/verify.log"
     code=$?
     set -e

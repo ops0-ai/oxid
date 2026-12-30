@@ -707,7 +707,6 @@ enum Commands {
 
     /// Move a workspace from Terraform or OpenTofu to oxid, and back (a workspace migration;
     /// a schema migration of oxid's database is `oxid state migrate`)
-    #[command(hide = true)]
     Migration {
         #[command(subcommand)]
         command: cmd::migration::MigrationCommands,
@@ -966,11 +965,9 @@ enum PendingCommands {
     },
 
     /// Show unfinished provider operations, their runs and locks (reads only)
-    #[command(hide = true)]
     Inspect(cmd::pending::InspectArgs),
 
     /// Read an unfinished operation's object back and record what is true
-    #[command(hide = true)]
     Reconcile(cmd::pending::ReconcileArgs),
 }
 
@@ -4876,9 +4873,19 @@ async fn import_in_run(
     match result {
         Ok(r) => {
             let n = r.imported as i32;
-            finish_run(backend, &run, "succeeded", n, 0, None, None).await?;
-            let fidelity = report_fidelity(cli, state_json, &r.written, r.skipped, named_before)?;
-            Ok((r, fidelity))
+            // Under -strict-fidelity a difference ends the run `failed` (the rows are written).
+            match report_fidelity(cli, state_json, &r.written, r.skipped, named_before) {
+                Ok(fidelity) => {
+                    finish_run(backend, &run, "succeeded", n, 0, None, None).await?;
+                    Ok((r, fidelity))
+                }
+                Err(e) => {
+                    let message = run_error_message(&format!("{e:#}"));
+                    let code = Some("unsupported");
+                    let _ = finish_run(backend, &run, "failed", n, 0, code, Some(&message)).await;
+                    Err(e)
+                }
+            }
         }
         Err(e) => {
             let message = run_error_message(&format!("{e:#}"));
@@ -4954,11 +4961,16 @@ fn report_fidelity(
         eprintln!("{line}");
     }
     if strict_fidelity(cli) && !report.differences.is_empty() {
-        bail!(
-            "-strict-fidelity: what oxid wrote differs from the state it read at {} place(s), \
-             listed above; the rows are written.",
-            report.differences.len()
-        );
+        return Err(state::error::Refused::with_details(
+            "unsupported",
+            format!(
+                "-strict-fidelity: what oxid wrote differs from the state it read at {} \
+                 place(s), listed above; the rows are written and the run is recorded as \
+                 failed.",
+                report.differences.len()
+            ),
+            serde_json::json!({ "fidelity_differences": report.differences.len() }),
+        ));
     }
     Ok(report)
 }
@@ -9128,7 +9140,7 @@ async fn cmd_sync_into(
     let named_before = note_not_kept(backend, &ws.id, &state_json, &mut provenance).await;
     // Under the workspace lock: sync overwrites and removes rows, so no run may be changing any,
     // and what it checks (who wrote last, the lineage) cannot change before it writes.
-    let (result, run_id) = with_workspace_lock(cli, backend, &ws.id, async {
+    let (result, run_id, fidelity) = with_workspace_lock(cli, backend, &ws.id, async {
         if let Err(e) = sync_allowed(cli, backend, &ws, &source, &state_json, &sync).await {
             return Err(record_refusal(backend, &ws.id, "sync", None, e).await);
         }
@@ -9143,19 +9155,42 @@ async fn cmd_sync_into(
                 state::lock::process_holder(),
             )
             .await;
-        let (status, succeeded) = match &synced {
-            Ok(r) => ("succeeded", (r.updated + r.removed) as i32),
-            Err(_) => ("failed", 0),
+        // The fidelity report before the run ends: under -strict-fidelity a difference ends
+        // it `failed` (the rows are written), so it never counts as the sync that ends a
+        // handback.
+        let report = (synced.as_ref().ok())
+            .map(|r| report_fidelity(cli, &state_json, &r.written, 0, named_before));
+        let strict = report.as_ref().and_then(|r| r.as_ref().err());
+        let (status, succeeded) = match (&synced, strict) {
+            (Ok(r), None) => ("succeeded", (r.updated + r.removed) as i32),
+            (Ok(r), Some(_)) => ("failed", (r.updated + r.removed) as i32),
+            (Err(_), _) => ("failed", 0),
         };
         let failed = i32::from(synced.is_err());
-        let completed = finish_run(backend, &run, status, succeeded, failed, None, None).await;
+        let (code, message) = match strict {
+            Some(e) => (
+                Some("unsupported"),
+                Some(run_error_message(&format!("{e:#}"))),
+            ),
+            None => (None, None),
+        };
+        let completed = finish_run(
+            backend,
+            &run,
+            status,
+            succeeded,
+            failed,
+            code,
+            message.as_deref(),
+        )
+        .await;
         let result = synced?;
+        let fidelity = report.context("no fidelity report")??;
         completed?;
-        Ok((result, run.id))
+        Ok((result, run.id, fidelity))
     })
     .await?;
     cmd::guard::after_sync(backend, &ws, &run_id).await?;
-    let fidelity = report_fidelity(cli, &state_json, &result.written, 0, named_before)?;
     cli_json::emit(cli_json::Sync {
         workspace: ws.name.clone(),
         updated: result.updated,
@@ -9736,9 +9771,9 @@ async fn export_tfstate_as(
                 .collect();
             bail!(
                 "Cannot export: operations were started but never saved, so the state may not \
-                 match the real objects: {}. Run `oxid plan` to see them, resolve them (`oxid \
-                 apply`, or `oxid state pending clear <address>`), then export again. Nothing \
-                 was written.",
+                 match the real objects: {}. See them with `oxid state pending inspect`, record \
+                 what is true with `oxid state pending reconcile <address>` (`oxid apply` refuses \
+                 an address whose outcome is unknown), then export again. Nothing was written.",
                 ops.join(", ")
             );
         }
@@ -11476,8 +11511,9 @@ async fn refuse_pending_at(
         return Err(state::error::Refused::error(
             "pending_operations",
             format!(
-                "Operations were started but never saved at {}. Run `oxid plan` to see them and \
-                 resolve them (`oxid apply`, or `oxid state pending clear <address>`) first. \
+                "Operations were started but never saved at {}. See them with `oxid state \
+                 pending inspect` and record what is true with `oxid state pending reconcile \
+                 <address>` (`oxid apply` refuses an address whose outcome is unknown) first. \
                  Nothing was changed.",
                 pending.join(", ")
             ),

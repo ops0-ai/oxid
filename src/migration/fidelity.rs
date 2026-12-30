@@ -56,9 +56,14 @@ impl FidelityReport {
                 self.unknown.len()
             ));
         }
-        let mut out = vec![match problems.is_empty() {
-            true => format!("{kept}, kept exactly"),
-            false => format!("warning: {kept}: {}", problems.join("; ")),
+        // Fields oxid knows it does not keep are listed below: then it was not kept exactly.
+        let mut out = vec![match (problems.is_empty(), self.not_kept.is_empty()) {
+            (true, true) => format!("{kept}, kept exactly"),
+            (true, false) => format!(
+                "{kept}, kept except {} field(s) oxid does not keep (below)",
+                self.not_kept.len()
+            ),
+            (false, _) => format!("warning: {kept}: {}", problems.join("; ")),
         }];
         out.extend(self.differences.iter().map(|d| format!("  differs: {d}")));
         out.extend(
