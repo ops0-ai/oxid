@@ -4382,11 +4382,11 @@ async fn export_locked(
     .await;
     if let Err(e) = bumped {
         eprintln!(
-            "warning: the workspace's serial was not raised ({e:#}): exporting again \
-             before a change writes the same serial, which `tofu state push` refuses; \
-             and unless an earlier export since oxid's last write was recorded, `oxid \
-             sync` will not hand the workspace back after this one is pushed: export \
-             again with a login that can write"
+            "warning: this export was not recorded and the workspace's serial was not raised \
+             ({e:#}): exporting again before a change writes the same serial, which `tofu \
+             state push` refuses; and `oxid sync` will not hand the workspace back after this \
+             file is pushed (it needs a recorded export: since the handback, or since oxid's \
+             last write): export again with a login that can write"
         );
     }
     Ok(Exported {
@@ -4453,6 +4453,42 @@ fn canonical_json(v: &serde_json::Value) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// The field of a handback record's `verify_json` naming the handback's own export run
+/// (`{"run_id", "holder"}`, set by `oxid migration handback`): only that run counts, never
+/// another export run a login could record by hand.
+const HANDBACK_EXPORT: &str = "handback_export";
+
+/// The succeeded `state export` runs that may have written what ends a handback, newest first:
+/// started at or after the record moved to `hand_back_pending`, and, when the record names its
+/// export run (`verify_json.handback_export`), that run alone.
+async fn handback_exports(
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    record: &state::models::MigrationRecordRow,
+) -> Result<Vec<(state::models::RunRecord, serde_json::Value)>> {
+    let named: Option<serde_json::Value> = (record.verify_json.as_deref())
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+        .map(|v| v[HANDBACK_EXPORT].clone())
+        .filter(|v| !v.is_null());
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let since = time(&record.state_changed_at);
+    let runs = backend.provenance_runs(&ws.id, EXPORT_KEY, 50).await?;
+    Ok(runs
+        .into_iter()
+        .filter(|(r, e)| {
+            r.operation == "state export"
+                && r.status == state::models::run_status::SUCCEEDED
+                && e["serial"].is_i64()
+                // A time that cannot be read is not after the handback.
+                && matches!((time(&r.started_at), since), (Some(r), Some(s)) if r >= s)
+                && named.as_ref().is_none_or(|n| {
+                    n["run_id"].as_str() == Some(r.id.as_str())
+                        && n["holder"].as_str() == r.holder.as_deref()
+                })
+        })
+        .collect())
 }
 
 /// The newest succeeded `state export` run's record of what it wrote, if any.
@@ -5044,10 +5080,8 @@ fn run_provenance(plan: Option<&PlanOrigin>) -> state::models::RunProvenance {
     if let Some(current) = revision::current() {
         p.revision = current.revision;
     }
-    // CUTOVER is set after startup stored TAKE_OVER, so a cutover's apply reads it here.
-    if TAKE_OVER.load(std::sync::atomic::Ordering::Relaxed)
-        || CUTOVER.load(std::sync::atomic::Ordering::Relaxed)
-    {
+    // A cutover starts after startup stored TAKE_OVER, so its apply is read here.
+    if TAKE_OVER.load(std::sync::atomic::Ordering::Relaxed) || cutover_active() {
         if let Some(d) = details.as_object_mut() {
             d.insert("take_over".into(), true.into());
             if let Some(c) = cutover_run() {
@@ -5100,11 +5134,9 @@ fn refuse_agent_override() -> Result<()> {
 /// `apply -take-over` was given: recorded in the run.
 static TAKE_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `oxid migration cutover` is applying its take-over in this process (design 0010, 9.1).
-static CUTOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// What a cutover hands its take-over apply (design 0010, 9.1 step 6), set with [`CUTOVER`]
-/// through [`set_cutover_run`].
+/// What a cutover hands its take-over apply (design 0010, 9.1 step 6). Set only through
+/// [`set_cutover_run`], whose guard clears it: a take-over is a cutover's exactly while this is
+/// set, so nothing of it (`take_over`, the migration id) reaches a later run.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(default)]
 struct CutoverRun {
@@ -5120,47 +5152,61 @@ struct CutoverRun {
 
 static CUTOVER_RUN: std::sync::Mutex<Option<CutoverRun>> = std::sync::Mutex::new(None);
 
-/// Set (before the cutover's `cmd_apply`) or clear (after it) what the take-over reads.
-fn set_cutover_run(run: Option<CutoverRun>) {
-    *CUTOVER_RUN.lock().unwrap_or_else(|e| e.into_inner()) = run;
+/// Clears the cutover's take-over settings when dropped.
+#[must_use = "the take-over is a cutover's only while the guard lives"]
+struct CutoverGuard(());
+
+impl Drop for CutoverGuard {
+    fn drop(&mut self) {
+        *CUTOVER_RUN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
-/// The cutover's take-over settings, while [`CUTOVER`] is set.
+/// `oxid migration cutover`: `cmd_apply` in this process is its take-over, with `run`, until
+/// the guard returned is dropped (hold it across `cmd_apply`).
+fn set_cutover_run(run: CutoverRun) -> CutoverGuard {
+    *CUTOVER_RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+    CutoverGuard(())
+}
+
+/// The cutover's take-over settings, while a cutover applies.
 fn cutover_run() -> Option<CutoverRun> {
-    CUTOVER
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .then(|| {
-            CUTOVER_RUN
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        })
-        .flatten()
+    CUTOVER_RUN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
-/// `migration_precondition` (`noop_plan`) for a cutover's take-over that is not a plain,
-/// refreshed, whole plan, or whose plan changes something (design 0010, 9.1 step 6): the
-/// resource and output addresses it would change. A data source's read and a check block's
-/// read change nothing.
-fn refuse_cutover_changes(
+/// Whether a cutover's take-over is applying in this process.
+fn cutover_active() -> bool {
+    cutover_run().is_some()
+}
+
+/// `migration_precondition` (`noop_plan`): a cutover's take-over that would `what`.
+fn cutover_refused(
     ws: &state::models::Workspace,
-    plan: &executor::engine::PlanSummary,
+    what: String,
+    changed: Vec<String>,
+) -> anyhow::Error {
+    state::error::Refused::with_details(
+        "migration_precondition",
+        format!(
+            "The take-over of workspace \"{}\" {what}. A cut-over moves ownership only; plan \
+             with `oxid plan`, make the configuration match what Terraform applied, verify \
+             again and rerun `oxid migration cutover`. Nothing was applied.",
+            ws.name,
+        ),
+        serde_json::json!({ "precondition": "noop_plan", "changes": changed }),
+    )
+}
+
+/// Before planning: a cutover's take-over plans the whole configuration with refresh, never
+/// from a saved plan (design 0010, 9.1 step 6).
+fn refuse_cutover_flags(
+    ws: &state::models::Workspace,
     opts: &PlanOptions,
     plan_file: Option<&str>,
 ) -> Result<()> {
-    use executor::engine::ResourceAction;
-    let refused = |what: String, changed: Vec<String>| {
-        state::error::Refused::with_details(
-            "migration_precondition",
-            format!(
-                "The take-over of workspace \"{}\" {what}. A cut-over moves ownership only; plan \
-                 with `oxid plan`, make the configuration match what Terraform applied, verify \
-                 again and rerun `oxid migration cutover`. Nothing was applied.",
-                ws.name,
-            ),
-            serde_json::json!({ "precondition": "noop_plan", "changes": changed }),
-        )
-    };
     let partial = [
         (plan_file.is_some(), "a saved plan"),
         (!opts.refresh, "-refresh=false"),
@@ -5169,12 +5215,24 @@ fn refuse_cutover_changes(
         (!opts.excludes.is_empty(), "-exclude"),
         (!opts.replace.is_empty(), "-replace"),
     ];
-    if let Some((_, flag)) = partial.iter().find(|(given, _)| *given) {
-        return Err(refused(
+    match partial.iter().find(|(given, _)| *given) {
+        Some((_, flag)) => Err(cutover_refused(
+            ws,
             format!("must plan the whole configuration with refresh, not with {flag}"),
             Vec::new(),
-        ));
+        )),
+        None => Ok(()),
     }
+}
+
+/// `migration_precondition` (`noop_plan`) for a cutover's take-over whose plan changes
+/// anything (design 0010, 9.1 step 6): the addresses it would change. A data source's read and
+/// a check block's read change nothing.
+fn refuse_cutover_changes(
+    ws: &state::models::Workspace,
+    plan: &executor::engine::PlanSummary,
+) -> Result<()> {
+    use executor::engine::ResourceAction;
     let resources = (plan.changes.iter())
         .filter(|c| !matches!(c.action, ResourceAction::NoOp | ResourceAction::Read) || c.refreshed)
         .map(|c| c.address.clone());
@@ -5191,7 +5249,8 @@ fn refuse_cutover_changes(
     if changed.is_empty() && counted == 0 {
         return Ok(());
     }
-    Err(refused(
+    Err(cutover_refused(
+        ws,
         format!(
             "is not a no-op: it changes {}",
             match changed.is_empty() {
@@ -5201,6 +5260,24 @@ fn refuse_cutover_changes(
         ),
         changed,
     ))
+}
+
+/// Just before a take-over's run is recorded (under its locks): a migration recorded since the
+/// plan refuses a bare take-over (an abort or a freeze from another host during a long plan),
+/// and a cutover's source is read again, still the final sync's object.
+async fn recheck_take_over(
+    cli: &Cli,
+    backend: &dyn StateBackend,
+    ws: &state::models::Workspace,
+    cutover: Option<&CutoverRun>,
+    backend_config: &[String],
+) -> Result<()> {
+    cmd::guard::refuse_take_over(backend, ws).await?;
+    if let Some(c) = cutover {
+        let read = refuse_backend_changed_version(cli, backend, ws, None, false, backend_config);
+        refuse_other_version(ws, c, read.await?.1.as_ref())?;
+    }
+    Ok(())
 }
 
 /// `migration_precondition` (`fingerprint`) unless the take-over read the object the final
@@ -5235,7 +5312,7 @@ fn refuse_other_version(
 
 /// This apply takes the workspace over: `-take-over`, or a cutover's take-over.
 fn take_over(cli: &Cli) -> bool {
-    cli.take_over || CUTOVER.load(std::sync::atomic::Ordering::Relaxed)
+    cli.take_over || cutover_active()
 }
 
 /// The workspaces of this state that were imported from Terraform state and are written by
@@ -6573,12 +6650,14 @@ async fn cmd_apply(
     let targets = opts.targets.as_slice();
     // Debug builds: this apply runs as a cutover's take-over (tests of its `noop_plan` stop),
     // with what the cutover would hand it as `OXID_TEST_CUTOVER_RUN` (JSON) when set.
-    if executor::test_fault("cutover", "apply") {
-        CUTOVER.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(run) = std::env::var("OXID_TEST_CUTOVER_RUN") {
-            set_cutover_run(Some(serde_json::from_str(&run)?));
-        }
-    }
+    let _cutover = match executor::test_fault("cutover", "apply") {
+        true => match std::env::var("OXID_TEST_CUTOVER_RUN") {
+            Ok(run) => Some(set_cutover_run(serde_json::from_str(&run)?)),
+            // A cutover flag without the run it hands over: never a take-over.
+            Err(_) => bail!("a cutover's take-over needs its run (OXID_TEST_CUTOVER_RUN)"),
+        },
+        false => None,
+    };
     tracing::info!(
         event = "command.apply",
         config = %cli.config,
@@ -6694,6 +6773,12 @@ async fn cmd_apply(
     if let Err(e) = mirror {
         return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
     }
+    // Before planning (provider calls): a cutover's take-over plans everything, with refresh.
+    if cutover.is_some() {
+        if let Err(e) = refuse_cutover_flags(&ws, opts, plan_file) {
+            return Err(record_refusal(&*backend, &ws.id, operation, None, e).await);
+        }
+    }
     check_state_imported(cli, &workspace, &*backend, &ws).await?;
     detect_revision(cli, &workspace).await?;
     note_managed_states(&backend).await;
@@ -6779,8 +6864,8 @@ async fn cmd_apply(
     // A cutover's take-over changes nothing but who owns the workspace (design 0010, 9.1 step
     // 6): its plan, with refresh, must have no change, resources or outputs, else it stops here,
     // before any provider applies anything.
-    if CUTOVER.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Err(e) = refuse_cutover_changes(&ws, &plan, &plan_opts, plan_file) {
+    if cutover.is_some() {
+        if let Err(e) = refuse_cutover_changes(&ws, &plan) {
             engine.shutdown().await?;
             return Err(record_refusal(&*backend, &ws.id, operation, origin.as_ref(), e).await);
         }
@@ -6868,7 +6953,11 @@ async fn cmd_apply(
         }
         let types = engine.state_types(&workspace).await;
         engine.shutdown().await?;
-        save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions, None).await;
+        // Not in a cutover's take-over: its rows stay the state verified until it is recorded
+        // (the next apply saves the upgraded forms).
+        if cutover.is_none() {
+            save_upgraded_states(&*backend, &ws.id, &plan, &planned_versions, None).await;
+        }
         // A take-over is a run of its own even when nothing changes: oxid owns it from here.
         // The whole workspace changes hands, so under its lock: a login scoped to part of it
         // (a PostgreSQL module writer) is refused. So is a moved root's whole apply, which
@@ -6880,6 +6969,10 @@ async fn cmd_apply(
         if (take_over(cli) || record_move) && !plan_opts.refresh_only {
             let run_id = cutover.as_ref().and_then(|c| c.run_id.as_deref());
             let taken = async {
+                if take_over(cli) {
+                    recheck_take_over(cli, &*backend, &ws, cutover.as_ref(), backend_config)
+                        .await?;
+                }
                 let provenance = run_provenance(None);
                 let run = begin_run_as(&*backend, &ws.id, run_id, "apply", 0, &provenance).await?;
                 finish_run(&*backend, &run, "succeeded", 0, 0, None, None).await
@@ -7098,9 +7191,15 @@ async fn cmd_apply(
                 provenance = with_pin_record(provenance, record);
             }
         }
-        let run = begin_run(
+        // A cutover's take-over reaches here only with reads to run (check blocks): its run is
+        // the one the cutover chose, after the same checks as the no-change take-over's.
+        if let Some(c) = &cutover {
+            recheck_take_over(cli, &*backend, &ws, Some(c), backend_config).await?;
+        }
+        let run = begin_run_as(
             &*backend,
             &ws.id,
+            cutover.as_ref().and_then(|c| c.run_id.as_deref()),
             operation,
             (plan.creates + plan.updates + plan.deletes + plan.replaces) as i32,
             &provenance,
@@ -8517,11 +8616,14 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>, backend_config: &[String]
         }
         None => {
             let mut tf_ws = tf_workspace(&dest);
+            let mut handing_back = false;
             // An existing workspace reads the Terraform workspace its source records.
             if state_database_exists(&cli.working_dir) {
                 let backend = open_backend_as(&cli.working_dir, false, false).await?;
                 backend.initialize().await?;
                 if let Some(ws) = backend.get_workspace(&dest).await? {
+                    handing_back = (backend.migration_record(&ws.id).await?)
+                        .is_some_and(|r| r.state == "hand_back_pending");
                     let (_, stored) = stored_source(&*backend, &ws).await?;
                     tf_ws = guard_tf_workspace(&ws, stored.as_ref());
                     // Read with -backend-config at init: without the flags, what to read is not
@@ -8532,6 +8634,10 @@ async fn cmd_sync(cli: &Cli, state_file: Option<&str>, backend_config: &[String]
                         return Err(record_refusal(&*backend, &ws.id, "sync", None, e).await);
                     }
                 }
+            }
+            // Before the read: a usage error, not a refused run (checked again under the lock).
+            if accept_source(cli) && !handing_back {
+                return Err(accept_source_unread(&dest));
             }
             let configured = configured_source(config_path, backend_config)?
                 .unwrap_or(Configured::Local(Default::default()));
@@ -8656,7 +8762,9 @@ async fn sync_allowed(
         (backend.migration_record(&ws.id).await?).filter(|r| r.state == "hand_back_pending");
     let handing_back = record.is_some();
     if let Some(record) = &record {
-        let pathless = sync.pathless && stored.as_ref().is_some_and(|s| s.backend);
+        // Read through the configured backend, where `tofu state push` writes (that it is the
+        // one the workspace was imported from is checked below, when its settings were kept).
+        let pathless = sync.pathless;
         let read = HandBackRead {
             source,
             state_json,
@@ -8664,14 +8772,7 @@ async fn sync_allowed(
         };
         hand_back_allowed(cli, backend, ws, record, read).await?;
     } else if accept_source(cli) {
-        return Err(state::error::Refused::error(
-            "usage",
-            format!(
-                "-accept-source is read only while workspace \"{}\" is handed back (`oxid \
-                 migration handback`). Nothing was changed.",
-                ws.name
-            ),
-        ));
+        return Err(accept_source_unread(&ws.name));
     }
     // A workspace oxid wrote (applied, edited, taken over) is never overwritten by a sync: a
     // leftover post-apply job after the cut-over would undo oxid's changes. An import only
@@ -8772,6 +8873,17 @@ async fn sync_allowed(
     Ok(())
 }
 
+/// `usage`: `-accept-source` outside a handback.
+fn accept_source_unread(workspace: &str) -> anyhow::Error {
+    state::error::Refused::error(
+        "usage",
+        format!(
+            "-accept-source is read only while workspace \"{workspace}\" is handed back (`oxid \
+             migration handback`). Nothing was changed."
+        ),
+    )
+}
+
 /// `sync -accept-source` was given.
 fn accept_source(cli: &Cli) -> bool {
     matches!(
@@ -8840,10 +8952,11 @@ async fn hand_back_allowed(
                 .to_string(),
         ));
     }
-    let Some((run, export)) = last_export(backend, ws).await? else {
+    let exports = handback_exports(backend, ws, record).await?;
+    let Some((run, export)) = exports.first() else {
         return Err(refused(
-            "no export of it is recorded: run `oxid migration handback` again, push the file, \
-             then sync"
+            "no export of it is recorded since it was handed back: run `oxid migration \
+             handback` again, push the file, then sync"
                 .to_string(),
         ));
     };
@@ -8863,28 +8976,35 @@ async fn hand_back_allowed(
             "holds lineage {theirs}, not the export's {lineage}"
         )));
     }
-    let same = export["sha256"].as_str().is_some()
-        && export["sha256"].as_str().map(str::to_string) == export_digest(state_json);
-    match source.serial {
-        Some(s) if s == serial && same => return Ok(()),
-        Some(s) if s == serial => {
+    // oxid's state now: an export is only what was pushed if oxid's state still is that.
+    let ours = String::from_utf8(export_tfstate_as(cli, backend, ws, true).await?)?;
+    let (theirs, now) = (export_digest(state_json), export_digest(&ours));
+    // Any recorded export since the handback whose serial and objects the source holds.
+    let pushed = exports.iter().find(|(_, e)| {
+        e["serial"].as_i64().map(|s| s.max(0) as u64) == source.serial
+            && e["sha256"].as_str().is_some()
+            && e["sha256"].as_str().map(str::to_string) == theirs
+    });
+    match (source.serial, pushed) {
+        // The push, and oxid's state is still what it exported.
+        (Some(_), Some((_, e))) if e["sha256"].as_str().map(str::to_string) == now => return Ok(()),
+        // An older export (a backup) pushed, or oxid's state moved since: compared below.
+        (Some(_), Some(_)) => {}
+        (Some(s), None) if s == serial => {
             return Err(rewrite(format!(
                 "holds serial {s}, the export's, with other content"
             )))
         }
-        Some(s) if s > serial => {}
-        Some(s) => {
+        (Some(s), None) if s > serial => {}
+        (Some(s), None) => {
             return Err(refused(format!(
                 "{} holds serial {s}, below the export's {serial} (run {}): push the export \
                  first (`tofu state push FILE`), then run `oxid sync`",
                 source.label, run.id
             )))
         }
-        None => return Err(rewrite("holds no serial".to_string())),
+        (None, _) => return Err(rewrite("holds no serial".to_string())),
     }
-    // Terraform wrote on top: compared with oxid's state now (no oxid write since the record
-    // moved, the guard refuses them), marks aside.
-    let ours = String::from_utf8(export_tfstate_as(cli, backend, ws, true).await?)?;
     let (missing, differing) = hand_back_differences(&ours, state_json);
     if missing.is_empty() && differing.is_empty() {
         return Ok(());

@@ -147,7 +147,7 @@ sensitive output copied into a resource) shows in a query of unencrypted state. 
 | Code | `next` | Meaning |
 |---|---|---|
 | `migration_required` | `ask_human` | Schema migration: oxid's database needs one only an administrator applies (`oxid state migrate`). Not a workspace migration |
-| `migration_in_progress` | `ask_human` | Workspace migration (`oxid migration ...`): the workspace's migration state refuses this command now (a handback waiting for its push, a Terraform write after the cut-over); the message names the command that ends it |
+| `migration_in_progress` | `ask_human` | Workspace migration (`oxid migration ...`): the workspace's migration state refuses this command now (a handback waiting for its push, a Terraform write after the cut-over); the message names the command that ends it; `details` has `migration` (its id), `state` and `since` (when it entered that state) |
 | `migration_precondition` | `fix` | Workspace migration (`oxid migration ...`): a step's precondition failed, named in `details.precondition` (`state`, `record_current`, `attestation`, `old_runner`, `sqlite_ci`, `fingerprint`, `verify`, `noop_plan`, `pending_operations`, `source_differs`, or `transition` with `from` and `to`). `source_differs` is a person's decision despite `next: "fix"`: agent mode refuses `oxid sync -accept-source`, so ask a human (`details.missing`, `details.differing` list the addresses) |
 | `source_written` | `ask_human` | Workspace migration: Terraform or OpenTofu wrote the source after the cut-over; a human runs `oxid migration reconfirm`, `handback` or `retire` |
 | `verify_reference` | `fix` | `oxid migration verify` cannot use its OpenTofu reference: use the pinned one (`-reference-version`) |
@@ -158,7 +158,15 @@ sensitive output copied into a resource) shows in a query of unencrypted state. 
 | `record_changed` | `retry` | The workspace's migration record changed while the command ran: run it again |
 
 `oxid sync -accept-source` (mirroring a handed-back workspace whose objects Terraform's state
-holds otherwise than oxid) is refused in agent mode (`approval_required`).
+holds otherwise than oxid) is refused in agent mode (`approval_required`). From 0.11.4 `oxid sync`
+takes `-json`: `{"format_version": "1", "workspace", "updated", "added", "removed", "fidelity"}`.
+
+A provider call that fails adds `details.provider_failure` to the error, whatever its code:
+`{"provider", "address", "stage", "retryable", "run_id"}`, `stage` one of `install`, `start`,
+`schema`, `configure`, `validate`, `plan`, `apply`, `read`, `import`, `upgrade`, `close`.
+`retryable: true` (the provider or its API was unreachable, too slow or throttled) means the same
+command may succeed if run again; otherwise it fails the same way. Details that already had a
+value other than an object keep it under `details.value`.
 
 ## Who ran it (0.9.0)
 
