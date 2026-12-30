@@ -3672,7 +3672,7 @@ impl ResourceEngine {
                         );
                         match &read.new_state {
                             None => crate::output::json_ui::record_drift(address, "delete"),
-                            Some(r) if *r != stored.state => {
+                            Some(r) if *r != padded => {
                                 crate::output::json_ui::record_drift(address, "update")
                             }
                             _ => {}
@@ -6113,7 +6113,7 @@ impl NodePlanner {
                             address,
                             provider_source,
                             resource_type,
-                            (&padded, stored_current.as_ref()),
+                            (&padded, Some(&padded)),
                             &prior_private,
                             &masked,
                         )
@@ -6708,7 +6708,7 @@ fn scoped(ws: &WorkspaceConfig) -> impl Iterator<Item = &crate::config::types::R
 }
 
 /// ReadResource of `prior` (`(object sent, object compared)`: drift is noted against the
-/// second), with OpenTofu's `Refreshing state...` line and the JSON UI's messages
+/// second, padded to the schema as the plan's `resource_drift` compares it), with OpenTofu's `Refreshing state...` line and the JSON UI's messages
 /// (`masked`: its sensitive paths).
 async fn refresh_object(
     pm: &ProviderManager,

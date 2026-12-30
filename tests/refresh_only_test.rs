@@ -193,3 +193,27 @@ both!(
     output_of_gone_object_sqlite,
     output_of_gone_object_postgres
 );
+
+/// A stored object lacking a schema attribute the provider reads back null is no drift: the
+/// streamed `resource_drift` messages and the plan's `resource_drift` agree, as OpenTofu's do.
+#[test]
+fn a_missing_null_attribute_is_no_drift() {
+    let p = Project::new(&Db::Sqlite, CONFIG);
+    p.apply();
+    let conn = rusqlite::Connection::open(p.path().join(".oxid/oxid.db")).unwrap();
+    let stripped = conn
+        .execute(
+            "UPDATE resources SET attributes_json = json_remove(attributes_json, \
+             '$.triggers_replace') WHERE address = 'terraform_data.c'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(stripped, 1);
+    let json = p.plan_json(&[]);
+    assert!(json.get("resource_drift").is_none(), "{json:#}");
+    let streamed = ok(p.run(&["plan", "-json"]));
+    assert!(
+        !streamed.contains("\"type\":\"resource_drift\""),
+        "{streamed}"
+    );
+}
