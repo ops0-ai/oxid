@@ -184,6 +184,9 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
 - `oxid migration handback` after `oxid migration reconfirm` and an apply exports above the source
   serial reconfirm accepted; before, it was refused unless `-force`. A handback refused because the
   source was written leaves the record as it was; before, it moved to `hand_back_pending`.
+- `oxid migration reconfirm` saves the source's new serial only once the record moved to
+  `oxid_owned`: a reconfirm that lost a race (a handback or abort meanwhile) leaves the export
+  check on the old serial.
 
 ### Security
 

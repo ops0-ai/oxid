@@ -430,3 +430,59 @@ fn a_handback_after_reconfirm_and_an_apply() {
         after_reconfirm(db);
     }
 }
+
+/// A reconfirm whose record put fails (a handback moved the record during its verify, run by
+/// the reference wrapper before its first plan) records no source serial: the source's new
+/// serial is saved only once the record moved.
+#[cfg(unix)]
+fn reconfirm_losing_its_put(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let mut r = owned(base.path(), &store, db);
+    let mut v: Value = serde_json::from_str(&store.get()).unwrap();
+    v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+    store.set(&v.to_string());
+    r.fails(&["apply", "-auto-approve"]);
+    assert_eq!(state(&r), "source_written");
+    let tofu = common::require("tofu", "verify's reference").expect("tofu on PATH");
+    let wrapper = base.path().join("tofu-handback");
+    let mark = base.path().join("handed-back");
+    let mut env = String::new();
+    for (k, v) in &r.env {
+        env.push_str(&format!("export {k}='{v}'\n"));
+    }
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = plan ] && [ ! -e '{m}' ]; then touch '{m}'; ({env}cd '{d}' && \
+             NO_COLOR=1 OXID_AGENT_DETECT=0 OXID_TEST_PLAIN_HTTP=1 '{oxid}' -c . -w '{w}' \
+             migration handback -out back.tfstate >/dev/null 2>&1); fi\nexec '{t}' \"$@\"\n",
+            m = mark.display(),
+            d = r.dir.display(),
+            w = r.state.display(),
+            oxid = env!("CARGO_BIN_EXE_oxid"),
+            t = tofu.display(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.set("OXID_REFERENCE_BIN", wrapper.to_str().unwrap());
+    let (code, v) = doc(&r, &["reconfirm"]);
+    assert!(mark.exists(), "{v}");
+    assert_ne!(code, 0, "{v}");
+    assert_eq!(state(&r), "hand_back_pending");
+    let saved = r.query(
+        "SELECT id FROM runs WHERE CAST(provenance_json AS TEXT) LIKE '%migration_verify%' \
+         AND CAST(provenance_json AS TEXT) LIKE '%state_source%'",
+    );
+    assert!(saved.is_empty(), "{saved:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reconfirm_that_loses_its_put_saves_no_source() {
+    for db in dbs() {
+        reconfirm_losing_its_put(db);
+    }
+}
