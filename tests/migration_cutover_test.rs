@@ -558,6 +558,7 @@ fn abort_is_refused_while_a_lock_is_held() {
 
 /// A sync that commits while verify runs (the reference, a wrapper, runs it before its first
 /// plan): the verify is reported but not recorded, so the record stays where it was.
+#[cfg(unix)] // a /bin/sh reference wrapper
 fn written_during_verify(db: bool) {
     let base = tempfile::tempdir().unwrap();
     let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
@@ -598,6 +599,7 @@ fn written_during_verify(db: bool) {
     assert_eq!(state(&r), "assessed");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_write_during_verify_is_not_recorded() {
     for db in dbs() {
@@ -606,6 +608,7 @@ fn a_write_during_verify_is_not_recorded() {
 }
 
 /// A reference wrapper that runs `oxid sync FILE` (a stray state) before its first plan.
+#[cfg(unix)]
 fn stray_sync_wrapper(r: &Root, base: &std::path::Path, stray: &std::path::Path) -> String {
     let tofu = common::require("tofu", "verify's reference").expect("tofu on PATH");
     let wrapper = base.join("tofu-stray");
@@ -636,6 +639,7 @@ fn stray_sync_wrapper(r: &Root, base: &std::path::Path, stray: &std::path::Path)
 
 /// A `sync FILE` while the cutover verifies, or after a cutover killed past its final sync:
 /// never taken over unverified.
+#[cfg(unix)]
 fn stray_syncs(db: bool) {
     let base = tempfile::tempdir().unwrap();
     let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
@@ -677,6 +681,7 @@ fn stray_syncs(db: bool) {
     assert_eq!(state(&r), "source_frozen");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stray_sync_is_never_taken_over() {
     for db in dbs() {
