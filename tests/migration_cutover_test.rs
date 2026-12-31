@@ -297,9 +297,17 @@ fn preconditions(db: bool) {
         &[("OXID_AGENT_ID", "test-agent")],
     );
     assert!(!o.status.success());
-    // Abort ends it; a new migration may start.
-    let (code, v) = doc(&r, &["abort"]);
-    assert_eq!(code, 0, "{v}");
+    // Abort ends it; a new migration may start. Windows cannot tell that the refused cutover's
+    // process is gone (tests/WINDOWS.md), so there the abort waits out a short lease.
+    let ttl: &[(&str, &str)] = match cfg!(windows) {
+        true => {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            &[("OXID_TEST_LOCK_TTL_SECS", "1")]
+        }
+        false => &[],
+    };
+    let o = r.run(&["migration", "abort", "-json"], ttl);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     assert_eq!(state(&r), "none");
     doc(&r, &["assess"]);
     assert_eq!(state(&r), "assessed");
