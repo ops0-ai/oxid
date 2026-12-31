@@ -128,6 +128,7 @@ fn every_boundary(db: &Db) {
             // changes.
             for args in [
                 &["plan"][..],
+                &["plan", "--destroy"],
                 &["apply", "-auto-approve"],
                 &["destroy", "-auto-approve"],
             ] {

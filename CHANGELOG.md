@@ -5,15 +5,17 @@
 ### Fixed
 
 - `oxid plan` showed a create (or an `import` block) at a quarantined address as "will be
-  created" and exited 0, while `apply` refused it. A plan that would change a quarantined
-  address is now shown and refused as apply refuses it (`quarantined`, exit 1, recorded as a
-  refused `plan` run; a plan file is not saved), as a stale plan already is.
+  created" and exited 0, while `apply` refused it. A plan (or `plan -destroy`) that would change
+  a quarantined address is now shown and refused as its apply (or destroy) refuses it
+  (`quarantined`, exit 1 also with `-detailed-exitcode`, recorded as a refused `plan` run; a plan
+  file is not saved), as a stale plan already is. An operation whose run may still be going is
+  only warned about by plan, as before.
 - `oxid state pending inspect` and apply's `quarantined` refusal named `oxid state pending
   reconcile <address>` for an interrupted create, which cannot read an object with no id and only
   pointed elsewhere. For a create they now say, as the plan warning does: if it exists, `oxid
   import resource <address> <id>`; if not, `oxid state pending reconcile <address> -absent`.
-- An interrupted apply or destroy printed "Apply complete! Resources: ..."; it now prints "Apply
-  interrupted. Resources: ..." ("Destroy interrupted." for a destroy).
+- An apply interrupted by Ctrl-C (or SIGTERM, SIGHUP) printed "Apply complete! Resources: ...";
+  it now prints "Apply interrupted. Resources: ...".
 - `oxid state pending inspect` printed a create's unknown planned id as `id  oxid:unknown ,`
   (`planned_id` in `-json` held the internal marker); a create has no id there now.
 
