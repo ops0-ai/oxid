@@ -652,11 +652,7 @@ async fn abort(cli: &Cli) -> Result<()> {
         if let Some(t) = (rec.verify.take_over_run.as_ref())
             .filter(|_| rec.state == MigrationState::CutoverVerified)
         {
-            let ttl = chrono::Duration::seconds(crate::state::lock::run_lock_ttl_secs() as i64);
-            let until = crate::migration::record::parse_time(&rec.row.updated_at)
-                .map_or(chrono::Utc::now() + ttl, |t| t + ttl);
-            let dead = crate::state::lock::holder_is_dead_here(&t.holder);
-            if !dead && until > chrono::Utc::now() {
+            if let Some(until) = cutover::may_be_running(&rec, t) {
                 return Err(guard::precondition(
                     "state",
                     format!(

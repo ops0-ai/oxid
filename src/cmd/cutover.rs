@@ -120,6 +120,24 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let rec = match resumed {
         true => rec,
         false => {
+            // Never over another cutover that may still be running (its final sync, verify or
+            // take-over): its next put would fail and so would this one's sync.
+            let other = (rec.verify.take_over_run.as_ref()).or(rec.verify.final_sync_run.as_ref());
+            if let Some((run, until)) = other.and_then(|r| may_be_running(&rec, r).map(|u| (r, u)))
+            {
+                return Err(guard::precondition(
+                    "state",
+                    format!(
+                        "A cutover of workspace \"{}\" ({}) may be running now: wait for it, or \
+                         until {} if it died on another host, then run `oxid migration cutover` \
+                         (or `abort`) again. Nothing was changed.",
+                        ws.name,
+                        crate::provenance::sanitize(&run.holder, 128).unwrap_or_default(),
+                        until.to_rfc3339()
+                    ),
+                    json!({ "holder": run.holder, "until": until.to_rfc3339() }),
+                ));
+            }
             let read = read_unchanged(&located, &ws, &frozen, "the freeze").await?;
             final_sync(
                 cli,
@@ -243,6 +261,20 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         json!({ "verify": report }),
     );
     Ok(())
+}
+
+/// The time until which `run`, a run `rec` stored, may still be running: `None` once its
+/// process is gone from this host or the lock time has passed since the record's last put (on
+/// another host a live process cannot be told from a dead one).
+pub(crate) fn may_be_running(
+    rec: &Record,
+    run: &StoredRun,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let ttl = chrono::Duration::seconds(crate::state::lock::run_lock_ttl_secs() as i64);
+    let until = crate::migration::record::parse_time(&rec.row.updated_at)
+        .map_or(chrono::Utc::now() + ttl, |t| t + ttl);
+    let dead = crate::state::lock::holder_is_dead_here(&run.holder);
+    (!dead && until > chrono::Utc::now()).then_some(until)
 }
 
 /// Record `oxid_owned`, the verified fingerprint as the one the watch compares.
