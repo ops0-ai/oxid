@@ -80,7 +80,10 @@ struct Inspection {
 fn planned_id(op: &PendingOp) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(op.planned_json.as_deref()?).ok()?;
     let id = v.get("id").or_else(|| v.get("attributes")?.get("id"))?;
-    id.as_str().map(str::to_string)
+    // A planned create's id is unknown (`UNKNOWN_SENTINEL`): it has none yet.
+    (id.as_str())
+        .filter(|id| *id != crate::cty::json::UNKNOWN_SENTINEL)
+        .map(str::to_string)
 }
 
 /// The runs of `ops`.
@@ -190,18 +193,23 @@ fn print_inspection(i: &Inspection) {
     for o in &i.operations {
         let run = o.run_id.as_deref().unwrap_or("unknown");
         let status = o.run_status.as_deref().unwrap_or("not recorded");
+        let a = &o.address;
+        // A create's id never came back: reconcile cannot read it.
+        let resolve = match o.action.as_str() {
+            "create" => format!(
+                "if it exists, `oxid import resource {a} <id>`; if not, `oxid state pending \
+                 reconcile {a} -absent`"
+            ),
+            _ => format!("`oxid state pending reconcile {a}`"),
+        };
         let next = match (o.state, o.quarantined) {
             ("deposed", _) => "an old object the next apply destroys".to_string(),
             ("in_flight", _) => "its run is still going: wait for it".to_string(),
-            (_, true) => format!(
-                "outcome unknown, changes there are refused: `oxid state pending reconcile {}`",
-                o.address
-            ),
+            (_, true) => format!("outcome unknown, changes there are refused: {resolve}"),
             _ => format!(
                 "outcome unknown, and its run may still be going (it holds no live lock, but \
                  its process may be asleep or on another machine): once its process is known to \
-                 be gone, `oxid state unlock --run {run}`, then `oxid state pending reconcile {}`",
-                o.address
+                 be gone, `oxid state unlock --run {run}`, then {resolve}"
             ),
         };
         let id = (o.planned_id.as_deref()).map_or(String::new(), |id| format!(", id {id}"));

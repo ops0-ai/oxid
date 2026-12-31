@@ -123,12 +123,12 @@ fn every_boundary(db: &Db) {
             assert_eq!(op["state"], "unknown", "{at}");
             assert_eq!(op["quarantined"], true, "{at}");
 
-            // A plan reports it; every change there is refused, a full destroy's too (a
-            // create in its scope included: destroying the rest would orphan what it made),
-            // and nothing changes.
-            p.ok(&["plan"]);
+            // Every change there is refused, a plan's and a full destroy's too (a create in
+            // its scope included: destroying the rest would orphan what it made), and nothing
+            // changes.
             for args in [
-                &["apply", "-auto-approve"][..],
+                &["plan"][..],
+                &["apply", "-auto-approve"],
                 &["destroy", "-auto-approve"],
             ] {
                 let o = p.run(args, &[]);

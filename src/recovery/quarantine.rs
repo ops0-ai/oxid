@@ -78,9 +78,31 @@ fn error(found: &[Quarantine]) -> anyhow::Error {
     let mut addresses: Vec<&str> = found.iter().map(|q| q.address.as_str()).collect();
     addresses.sort();
     addresses.dedup();
-    let reconcile: Vec<String> = (addresses.iter())
-        .map(|a| format!("`oxid state pending reconcile {a}`"))
+    // A create's id never came back: reconcile cannot read it, so name what resolves it.
+    let created = |a: &&str| {
+        found
+            .iter()
+            .any(|q| q.address == *a && q.action == "create")
+    };
+    let (creates, others): (Vec<&str>, Vec<&str>) = addresses.iter().copied().partition(created);
+    let mut next: Vec<String> = (creates.iter())
+        .map(|a| {
+            format!(
+                "{a} was being created and its id never came back: if it exists, `oxid import \
+                 resource {a} <id>`; if not, `oxid state pending reconcile {a} -absent`."
+            )
+        })
         .collect();
+    if !others.is_empty() {
+        let reconcile: Vec<String> = (others.iter())
+            .map(|a| format!("`oxid state pending reconcile {a}`"))
+            .collect();
+        next.push(format!(
+            "Run {} to read it back and record what is true (`oxid state pending inspect` lists \
+             them).",
+            reconcile.join(", ")
+        ));
+    }
     let details: Vec<serde_json::Value> = (found.iter())
         .map(|q| serde_json::json!({"address": q.address, "action": q.action, "run_id": q.run_id}))
         .collect();
@@ -89,11 +111,10 @@ fn error(found: &[Quarantine]) -> anyhow::Error {
         format!(
             "Refusing to change {}: an earlier run started a provider operation there and never \
              saved its outcome, so whether the object exists or what it holds is unknown: {}. \
-             Run {} to read it back and record what is true (`oxid state pending inspect` lists \
-             them). Nothing was changed.",
+             {} Nothing was changed.",
             addresses.join(", "),
             ops.join(", "),
-            reconcile.join(", ")
+            next.join(" ")
         ),
         serde_json::json!({ "quarantined": details }),
     )

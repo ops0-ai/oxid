@@ -347,7 +347,7 @@ fn kill_9_after_an_update_is_reported() {
     let pending = query(dir.path(), "SELECT action FROM pending_ops");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["action"], "update");
-    let plan = ok(oxid_ttl(dir.path(), &["plan"]));
+    let plan = fails(oxid_ttl(dir.path(), &["plan"]));
     assert!(
         plan.contains("time_sleep.s (update, run")
             && plan.contains("oxid state pending reconcile time_sleep.s"),
@@ -410,7 +410,7 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
     assert!(runs[0]["completed_at"].is_null(), "{runs:?}");
 
     // The create is journaled: reported, and blocked until cleared.
-    let plan = ok(oxid_ttl(dir.path(), &["plan"]));
+    let plan = fails(oxid_ttl(dir.path(), &["plan"]));
     assert!(
         plan.contains("may exist in reality but is not in state")
             && plan.contains("null_resource.a")
@@ -430,7 +430,7 @@ resource "null_resource" "b" {{ triggers = {{ a = null_resource.a.id }} }}
     // Killed again (after b): the next run reclaims the dead process's locks by itself.
     apply_killed_after(dir.path(), "null_resource.b");
     assert!(count(dir.path(), "resource_locks") > 0);
-    let plan = ok(oxid_ttl(dir.path(), &["plan"]));
+    let plan = fails(oxid_ttl(dir.path(), &["plan"]));
     assert!(plan.contains("crashed"), "{plan}");
     assert_eq!(count(dir.path(), "resource_locks"), 0);
     let runs = query(
