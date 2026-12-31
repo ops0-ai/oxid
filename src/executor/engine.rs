@@ -462,8 +462,8 @@ impl std::fmt::Display for ApplySummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let action = if self.is_destroy { "Destroy" } else { "Apply" };
         let time = format_elapsed(self.elapsed_secs);
-        // An interrupt (Ctrl-C) stopped the run: it did not complete.
-        let action = match crate::state::lock::signalled() {
+        // An interrupt (Ctrl-C) or lost locks stopped the run: it did not complete.
+        let action = match crate::state::lock::stop_sent() {
             true => format!("{action} interrupted."),
             false => format!("{action} complete!"),
         };

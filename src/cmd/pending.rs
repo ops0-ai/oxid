@@ -195,13 +195,11 @@ fn print_inspection(i: &Inspection) {
         let status = o.run_status.as_deref().unwrap_or("not recorded");
         let a = &o.address;
         // A create's id never came back: reconcile cannot read it.
-        let resolve = match o.action.as_str() {
-            "create" => format!(
-                "if it exists, `oxid import resource {a} <id>`; if not, `oxid state pending \
-                 reconcile {a} -absent`"
-            ),
-            _ => format!("`oxid state pending reconcile {a}`"),
-        };
+        let errored = (i.errored_files.iter())
+            .find(|f| f.ends_with(&format!("errored-{run}.json")))
+            .map(String::as_str);
+        let resolve = crate::recovery::quarantine::create_next_step(a, &o.action, errored)
+            .unwrap_or_else(|| format!("`oxid state pending reconcile {a}`"));
         let next = match (o.state, o.quarantined) {
             ("deposed", _) => "an old object the next apply destroys".to_string(),
             ("in_flight", _) => "its run is still going: wait for it".to_string(),

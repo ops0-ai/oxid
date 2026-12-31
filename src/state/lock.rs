@@ -629,7 +629,8 @@ async fn hold<T>(
                 let e = e.context(
                     "the state locks could not be renewed, so other runs may take them over; no new \
                      operations start, and providers are asked to stop the operations in progress. \
-                     What they report may not be saved: run `oxid plan` to reconcile state with reality",
+                     What they report may not be saved: run `oxid state pending inspect` to see what \
+                     needs reconciling, then `oxid plan`",
                 );
                 tracing::error!("{e:#}");
                 // As the first Ctrl-C: another run may soon change the same objects.

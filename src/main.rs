@@ -6426,7 +6426,7 @@ async fn cmd_plan(
         }
     }
     // A plan does not promise a change its apply refuses (`quarantined`).
-    if let Err(e) = refuse_quarantined(&*backend, &ws.id, &plan, destroy, targets).await {
+    if let Err(e) = refuse_quarantined(cli, &*backend, &ws.id, &plan, opts).await {
         drop(progress_to_stderr);
         if !json && !output::json_ui::enabled() {
             output::formatter::print_resource_plan(&plan, targets);
@@ -7602,38 +7602,42 @@ async fn check_pending(
     let changing = changing_addresses(plan);
     refuse_in_flight(backend, workspace_id, &pending, &changing).await?;
     // Every row left at a changed address is refused by one of the two: a create's too.
-    recovery::quarantine::refuse(backend, workspace_id, &pending, &changing).await
+    let dir = &cli.working_dir;
+    recovery::quarantine::refuse(backend, dir, workspace_id, &pending, &changing).await
 }
 
 /// Refuse (`quarantined`) a plan that changes a quarantined address, as its apply (or destroy,
-/// with `destroy`) would be.
+/// with `-destroy`) would be.
 async fn refuse_quarantined(
+    cli: &Cli,
     backend: &dyn StateBackend,
     workspace_id: &str,
     plan: &executor::engine::PlanSummary,
-    destroy: bool,
-    targets: &[String],
+    opts: &PlanOptions,
 ) -> Result<()> {
     let pending = (backend.list_pending_ops(workspace_id, state::lock::process_holder())).await?;
     let mut changing = changing_addresses(plan);
-    if destroy {
-        changing.extend(unfinished_creates(&pending, targets));
+    if opts.destroy {
+        changing.extend(unfinished_creates(&pending, &opts.targets, &opts.excludes));
     }
-    recovery::quarantine::refuse(backend, workspace_id, &pending, &changing).await
+    let dir = &cli.working_dir;
+    recovery::quarantine::refuse(backend, dir, workspace_id, &pending, &changing).await
 }
 
-/// The unfinished creates of `pending` in a destroy's scope (`targets`), which have no row:
-/// destroying the rest would leave an object they may have made behind (design 0010, 10.2).
+/// The unfinished creates of `pending` in a destroy's scope (`targets`, less `excludes`), which
+/// have no row: destroying the rest would leave an object they may have made behind (design
+/// 0010, 10.2).
 fn unfinished_creates<'a>(
     pending: &'a [state::models::PendingOp],
     targets: &'a [String],
+    excludes: &'a [String],
 ) -> impl Iterator<Item = &'a str> {
+    let selects =
+        |ts: &[String], a: &str| ts.iter().any(|t| executor::engine::target_selects(t, a));
     (pending.iter())
         .filter(|p| matches!(p.action.as_str(), "create" | "replace-create"))
-        .filter(|p| {
-            targets.is_empty()
-                || (targets.iter()).any(|t| executor::engine::target_selects(t, &p.address))
-        })
+        .filter(move |p| targets.is_empty() || selects(targets, &p.address))
+        .filter(move |p| !selects(excludes, &p.address))
         .map(|p| p.address.as_str())
 }
 
@@ -9541,10 +9545,13 @@ async fn cmd_destroy(
         let changing: Vec<&str> = (listed.clone())
             .chain(listed.filter_map(|a| moves.get(a)))
             .map(String::as_str)
-            .chain(unfinished_creates(&pending, targets))
+            .chain(unfinished_creates(&pending, targets, excludes))
             .collect();
         let refused = match refuse_in_flight(&*backend, &ws.id, &pending, &changing).await {
-            Ok(()) => recovery::quarantine::refuse(&*backend, &ws.id, &pending, &changing).await,
+            Ok(()) => {
+                let dir = &cli.working_dir;
+                recovery::quarantine::refuse(&*backend, dir, &ws.id, &pending, &changing).await
+            }
             refused => refused,
         };
         if let Err(e) = refused {

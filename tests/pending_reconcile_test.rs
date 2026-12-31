@@ -142,6 +142,11 @@ fn every_boundary(db: &Db) {
                 );
             }
             assert_eq!(rows(&p).len(), before.len(), "{at}");
+            // An excluded create is out of the destroy's scope: not refused for it.
+            if case.action == "create" {
+                let exclude = format!("-exclude={}", case.address);
+                p.ok(&["plan", "--destroy", &exclude]);
+            }
 
             // Shown only (exit 2), then the choice is recorded.
             let shown = p.run(

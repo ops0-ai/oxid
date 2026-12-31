@@ -232,7 +232,7 @@ pub const CODES: &[Code] = &[
     code(
         "quarantined",
         "ask_human",
-        "An earlier run's operation here has an unknown outcome: a human runs `oxid state pending reconcile <address>`.",
+        "An earlier run's operation here has an unknown outcome: a human runs `oxid state pending inspect`, which names the step for each (`oxid state pending reconcile <address>`; for a create, `oxid import resource <address> <id>` or `oxid state pending reconcile <address> -absent`).",
     ),
     code(
         "encryption_downgrade",

@@ -627,6 +627,21 @@ fn an_interrupted_create_with_no_object_stays_pending() {
                        <id>`; if not, `oxid state pending reconcile time_static.a -absent`.";
         assert!(out.contains(refusal), "{out}");
         assert!(query(dir.path(), "SELECT address FROM resources").is_empty());
+        // Its run's errored file may hold the object: recovering it comes first.
+        let run = query(dir.path(), "SELECT run_id FROM pending_ops")[0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let errored = dir.path().join(format!(".oxid/errored-{run}.json"));
+        std::fs::write(&errored, "{}").unwrap();
+        let out = text(&oxid(dir.path(), &["state", "pending", "inspect"]));
+        assert!(out.contains("`oxid state recover .oxid/errored-"), "{out}");
+        let out = fails(oxid(dir.path(), &["apply", "--auto-approve"]));
+        assert!(
+            out.contains("which may hold the object: run `oxid state recover"),
+            "{out}"
+        );
+        std::fs::remove_file(&errored).unwrap();
 
         let human = [("OXID_AGENT_DETECT", "0")];
         match resolve {

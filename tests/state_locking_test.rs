@@ -368,7 +368,12 @@ resource "null_resource" "after" {{ triggers = {{ t = time_sleep.slow.id }} }}
             "{fault}: {out}"
         );
         assert!(out.contains("providers are asked to stop"), "{out}");
-        assert!(out.contains("oxid plan"), "{out}");
+        assert!(out.contains("oxid state pending inspect"), "{out}");
+        // Stopped, not complete.
+        assert!(
+            out.contains("Apply interrupted.") && !out.contains("Apply complete!"),
+            "{fault}: {out}"
+        );
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(
             logged.contains("sending Stop to the provider"),
