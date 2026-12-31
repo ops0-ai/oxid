@@ -324,6 +324,10 @@ fn encrypted_plans_follow_the_data_key(db: &Db) {
             && out.contains("Plan again"),
         "{out}"
     );
+    // Windows does not reap a killed run's locks before their lease ends (tests/WINDOWS.md).
+    if cfg!(windows) {
+        return;
+    }
     // A rekey that stopped after writing its new key: a plan made then applies once it finished.
     p.set_env("OXID_STATE_OLD_PASSPHRASE", PASS2);
     p.set_env("OXID_STATE_PASSPHRASE", PASS);

@@ -143,6 +143,7 @@ fn integrity_check_after_an_unclean_run() {
 
 /// The common crash: killed mid-apply on this host, its locks unexpired at the next open, then
 /// reaped (`crashed`) by that command; the open after that checks the file for it.
+#[cfg(unix)] // same-host reaping (tests/WINDOWS.md)
 #[test]
 fn integrity_check_after_a_reaped_crash() {
     let mut p = Project::new(&Db::Sqlite, ONE);
