@@ -53,7 +53,7 @@ fn target<'a>(settings: &'a Settings, workspace: &str) -> Result<(&'a str, Strin
 async fn get(settings: &Settings, url: reqwest::Url, source: &str) -> Result<reqwest::Response> {
     let token = crate::cloud_auth::gcp::access_token(settings, &[READ_SCOPE])
         .await
-        .context("backend \"gcs\": no Google credentials")?;
+        .context("backend \"gcs\": could not get a Google access token")?;
     let mut req = super::reader_client(false)?.get(url).bearer_auth(token);
     if let Some(key) = text(settings, "encryption_key") {
         let b64 = base64::engine::general_purpose::STANDARD;

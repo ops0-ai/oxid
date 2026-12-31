@@ -4259,12 +4259,20 @@ async fn export_locked(
     } = options;
     // Never over a file: it may be the Terraform state oxid imported from.
     let exists = |path: &str| {
-        anyhow::anyhow!(
-            "{path} already exists (it may be the Terraform state oxid imported from). \
-             Export to another file and move them into place: `oxid state export \
-             -out=oxid.tfstate`, then `mv {path} {path}.pre-oxid && mv oxid.tfstate \
-             {path}`. Nothing was written."
-        )
+        // A directory or a device (`/dev/null`) is no state to keep a backup of.
+        let file = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || m.is_symlink());
+        match file {
+            true => anyhow::anyhow!(
+                "{path} already exists (it may be the Terraform state oxid imported from). \
+                 Export to another file and move them into place: `oxid state export \
+                 -out=oxid.tfstate`, then `mv {path} {path}.pre-oxid && mv oxid.tfstate \
+                 {path}`. Nothing was written."
+            ),
+            false => anyhow::anyhow!(
+                "{path} exists and is not a file: export to a file that does not exist yet \
+                 (`oxid state export -out=oxid.tfstate`). Nothing was written."
+            ),
+        }
     };
     if let Some(path) = out_file.as_deref() {
         if std::fs::symlink_metadata(path).is_ok() {

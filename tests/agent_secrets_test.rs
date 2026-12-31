@@ -108,6 +108,21 @@ fn export_over_an_existing_file_names_the_two_moves() {
     );
 }
 
+/// Over a directory (or a device, `-out=/dev/null`), no move to a backup is suggested.
+#[test]
+fn export_over_a_directory_suggests_no_backup() {
+    let base = tempfile::tempdir().unwrap();
+    let r = Root::new(base.path(), "app", &harness::config(&["a"]), false);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    std::fs::create_dir(r.dir.join("out")).unwrap();
+    let t = r.fails(&["state", "export", "-out", "out"]);
+    assert!(
+        t.contains("is not a file") && !t.contains("pre-oxid"),
+        "{t}"
+    );
+}
+
 /// A refresh-only plan whose only secret is in `resource_drift` (a sensitive file deleted
 /// outside oxid: the refreshed state no longer holds it) is refused for `plan --json`.
 #[test]

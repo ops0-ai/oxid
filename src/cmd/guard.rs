@@ -502,14 +502,14 @@ pub(crate) async fn run_watch(
     match &found {
         Watched::Same => {}
         Watched::Written(now) => eprintln!(
-            "{} {} is at {} since the cut-over at serial {}: someone wrote it with Terraform \
+            "{} {} is at {}, not at {} as at the cut-over: someone wrote it with Terraform \
              or OpenTofu. oxid refuses writes to workspace \"{}\" until `oxid migration \
              reconfirm`, `oxid migration handback`, or `oxid migration retire` (when the source \
              is gone).",
             "warning:".yellow().bold(),
             fp.source.label,
             describe(now),
-            fp.version.serial.map_or("?".into(), |s| s.to_string()),
+            describe(&fp.version),
             ws.name
         ),
         Watched::Gone => eprintln!(

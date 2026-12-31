@@ -136,14 +136,14 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             }
             if let Some(fp) = r.watched_fingerprint() {
                 println!(
-                    "  source {} at {}",
+                    "  source (Terraform's state) {} at {}",
                     fp.source.label,
                     guard::describe(&fp.version)
                 );
             }
             if let Some(result) = &r.verify.result {
                 println!(
-                    "  last verify: {result} at serial {}",
+                    "  last verify: {result} at serial {} of its state copy (not the source's serial)",
                     r.verify.serial.unwrap_or_default()
                 );
             }
@@ -166,7 +166,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     }
     for (run, v) in &verifies {
         println!(
-            "    {} verify {} at serial {} ({})",
+            "    {} verify {} at state copy serial {} ({})",
             run.started_at,
             v["result"].as_str().unwrap_or("?"),
             v["serial"],
