@@ -969,6 +969,12 @@ impl ProviderConnection {
         let planned = to_msgpack(planned_state.unwrap_or(&null_val), &ty, "planned state")?;
         let config_mp = to_msgpack(config, &ty, "configuration")?;
         let echoed = echo_fault(type_name, &config_mp, &ty);
+        // Debug builds: `apply-cancelled:<type>` answers once the run is interrupted, as a
+        // provider whose call was cancelled: an error and no object (the cloud may have made it).
+        if crate::executor::test_fault("apply-cancelled", type_name) {
+            crate::state::lock::interrupted().await;
+            return apply_outcome(Err(anyhow::anyhow!("context canceled")), None, Vec::new());
+        }
 
         match self.protocol_version {
             ProtocolVersion::V5 => {
