@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.11.4)
+## v0.11.4-rc.2 (2026-12-31, pre-release)
 
 ### Fixed
 
@@ -10,7 +10,7 @@
   refuses to create it again (`quarantined`) until `oxid import resource` or `oxid state pending
   reconcile -absent` resolves it. Before, the row was cleared, so an object
   the cloud finished creating anyway was in no state and nothing said so (found by the live GCP
-  tests; OpenTofu 1.11.5 also loses it, without a warning). The interrupt message said such an
+  tests). The interrupt message said such an
   object is kept as tainted; it now says only a returned partial object is.
 - A `cutover` refused because the source moved after its final sync said "Nothing was changed";
   the final sync stays committed, so it now says nothing was taken over and the sync stays.
