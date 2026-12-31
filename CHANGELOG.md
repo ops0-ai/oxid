@@ -6,8 +6,9 @@
 
 - A create interrupted by Ctrl-C (or lost locks) whose provider answers with an error and no
   object (Google's "context has been cancelled") keeps its intent journal row: `oxid state
-  pending inspect` lists it, plans warn that it may exist and name `oxid import`, and changes
-  there are refused until `oxid state pending reconcile`. Before, the row was cleared, so an object
+  pending inspect` lists it, plans warn that it may exist and name `oxid import`, and `apply`
+  refuses to create it again (`quarantined`) until `oxid import resource` or `oxid state pending
+  reconcile -absent` resolves it. Before, the row was cleared, so an object
   the cloud finished creating anyway was in no state and nothing said so (found by the live GCP
   tests; OpenTofu 1.11.5 also loses it, without a warning). The interrupt message said such an
   object is kept as tainted; it now says only a returned partial object is.
