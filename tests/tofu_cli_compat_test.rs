@@ -125,7 +125,8 @@ fn hidden_commands_change_no_usage_error() {
         let o = oxid(d, args);
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         assert!(o.stdout.is_empty(), "{}", text(&o));
-        String::from_utf8_lossy(&o.stderr).to_string()
+        // clap names the binary as invoked: `oxid.exe` on Windows.
+        String::from_utf8_lossy(&o.stderr).replace("oxid.exe", "oxid")
     };
     assert_eq!(
         stderr(&["migrate"]),
