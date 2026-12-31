@@ -2215,7 +2215,7 @@ async fn e2e_identity_is_the_login() {
 }
 
 /// Upgrade (design 0008, 22.15): a PostgreSQL schema written by the released 0.10.0 binary
-/// (`OXID_TEST_OXID_010`, skipped when unset) migrates to 13 on open and plans no changes with
+/// (`OXID_TEST_OXID_010`, skipped when unset) migrates to 13 by `state migrate` and plans no changes with
 /// one login; setup-roles then enforces, a writer applies, and 0.10.0 is refused.
 #[tokio::test]
 async fn e2e_upgrade_from_0_10() {
@@ -2235,6 +2235,15 @@ async fn e2e_upgrade_from_0_10() {
     };
     ok(run_old(&["init"]));
     ok(run_old(&["apply", "-auto-approve"]));
+    // A plan runs no DDL on PostgreSQL: it refuses the pending migrations until the owner
+    // runs `state migrate`.
+    let o = cli.run(&admin, &["plan"]);
+    assert!(
+        !o.status.success() && text(&o).contains("oxid state migrate"),
+        "{}",
+        text(&o)
+    );
+    ok(cli.run(&admin, &["state", "migrate"]));
     let o = ok(cli.run(&admin, &["plan", "-detailed-exitcode"]));
     assert!(text(&o).contains("No changes"), "{}", text(&o));
     let versions = env

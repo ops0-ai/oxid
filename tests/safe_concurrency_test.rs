@@ -775,8 +775,8 @@ both!(
 );
 
 /// The upgrade with the released binary itself, when `OXID_TEST_RELEASE_0_10_0` names it (the
-/// suite downloads nothing): state 0.10.0 wrote upgrades and keeps working, and 0.10.0 then
-/// refuses it as newer.
+/// suite downloads nothing): state 0.10.0 wrote upgrades (on PostgreSQL by `oxid state migrate`)
+/// and keeps working, and 0.10.0 then refuses it as newer.
 fn release_0_10_0_round_trip(db: &Db) {
     let Ok(release) = std::env::var("OXID_TEST_RELEASE_0_10_0") else {
         eprintln!(
@@ -791,6 +791,10 @@ fn release_0_10_0_round_trip(db: &Db) {
     let old = |args: &[&str]| released(&w, &release, &dir, args);
     ok(old(&["init"]));
     ok(old(&["apply", "-auto-approve"]));
+    // On PostgreSQL a plan runs no DDL: the owner migrates once, as an upgrading user would.
+    if matches!(db, Db::Pg { .. }) {
+        ok(w.run(&dir, &["state", "migrate"]));
+    }
     let o = w.run(&dir, &["plan", "-detailed-exitcode"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     write(&dir, &config(&[("kept", "0.11"), ("added", "0.11")]));
