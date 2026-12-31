@@ -397,7 +397,7 @@ async fn record_verify(
         "report_sha256": report_sha256(report),
         "summary": report.summary,
     });
-    let run = verify_run(&*backend, ws, entry).await?;
+    let run = verify_run(&*backend, ws, entry, None).await?;
     let rec = with_verify(rec, report, Some(run));
     let from = rec.state;
     let moved = match (from, passed) {
@@ -490,13 +490,15 @@ fn verify_event(report: &VerifyReport) -> Value {
     }})
 }
 
-/// A `plan` run holding `migration_verify` (what `status` lists). Returns its id.
+/// A `plan` run holding `migration_verify` (what `status` lists), and `source` when the verify
+/// accepted a new state there (the source an export checks against). Returns its id.
 pub(crate) async fn verify_run(
     backend: &dyn StateBackend,
     ws: &Workspace,
     entry: Value,
+    source: Option<&crate::state::source::Source>,
 ) -> Result<String> {
-    let mut provenance = crate::run_provenance(None);
+    let mut provenance = crate::with_state_source(crate::run_provenance(None), source);
     let details = provenance.details.get_or_insert_with(|| json!({ "v": 1 }));
     if let Some(d) = details.as_object_mut() {
         d.remove("take_over");
@@ -881,7 +883,9 @@ async fn reconfirm(cli: &Cli, adopt: bool, accept: bool, options: &VerifyOptions
         }
         true => adopt_source(cli, &*backend, &ws, &rec, &fp, json, accept, options).await?,
     };
-    let run = verify_run(&*backend, &ws, verify_event(&report)["verify"].clone()).await?;
+    // The source's new serial, which the handback's export must go above.
+    let entry = verify_event(&report)["verify"].clone();
+    let run = verify_run(&*backend, &ws, entry, Some(&fp.source)).await?;
     let mut rec = with_verify(rec, &report, Some(run));
     rec.fingerprints.insert(step::OWNED.into(), fp.clone());
     let event = json!({ "fingerprint": fp, "adopt_source": adopt, "verify": verify_event(&report)["verify"] });

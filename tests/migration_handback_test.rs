@@ -389,3 +389,44 @@ fn ending_a_handback_after_terraform_wrote() {
         ending(db);
     }
 }
+
+/// A Terraform write reconfirmed, then an oxid apply: the handback exports above the source's
+/// new serial (reconfirm recorded it). A source written since refuses the handback before the
+/// record moves.
+fn after_reconfirm(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = owned(base.path(), &store, db);
+    let bump = |store: &Store| {
+        let mut v: Value = serde_json::from_str(&store.get()).unwrap();
+        v["serial"] = (v["serial"].as_u64().unwrap() + 1).into();
+        store.set(&v.to_string());
+    };
+    bump(&store);
+    r.fails(&["apply", "-auto-approve"]);
+    assert_eq!(state(&r), "source_written");
+    let (code, v) = doc(&r, &["reconfirm"]);
+    assert_eq!(code, 0, "{v}");
+    r.write(
+        "main.tf",
+        &format!("{}{}", store.backend(), config(&["a", "b"])),
+    );
+    r.ok(&["apply", "-auto-approve"]);
+    hand_back(&r);
+    let (code, v) = doc(&r, &["handback", "-cancel"]);
+    assert_eq!(code, 0, "{v}");
+    // Terraform wrote again: refused, and the record is still oxid_owned.
+    bump(&store);
+    let _ = std::fs::remove_file(r.dir.join("back.tfstate"));
+    let (code, v) = doc(&r, &["handback", "-out", "back.tfstate"]);
+    assert_ne!(code, 0, "{v}");
+    assert!(v.to_string().contains("backend_changed"), "{v}");
+    assert_eq!(state(&r), "oxid_owned");
+}
+
+#[test]
+fn a_handback_after_reconfirm_and_an_apply() {
+    for db in dbs() {
+        after_reconfirm(db);
+    }
+}

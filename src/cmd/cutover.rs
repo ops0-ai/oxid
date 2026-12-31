@@ -175,6 +175,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             "migration": rec.row.id, "result": report.result, "serial": report.serial,
             "report_sha256": super::migration::report_sha256(&report),
         }),
+        None,
     )
     .await?;
     let rec = with_verify(rec, &report, Some(run));

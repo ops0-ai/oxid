@@ -176,6 +176,9 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
   `state`) while the first may still be running, instead of redoing its final sync so that both
   failed. A rerun after a cutover that ended waits for that process to be gone; on Windows, which
   cannot tell, it waits out the lock time (10 minutes) since the record's last change.
+- `oxid migration handback` after `oxid migration reconfirm` and an apply exports above the source
+  serial reconfirm accepted; before, it was refused unless `-force`. A handback refused because the
+  source was written leaves the record as it was; before, it moved to `hand_back_pending`.
 
 ### Security
 

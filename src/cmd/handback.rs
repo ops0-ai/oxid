@@ -86,6 +86,12 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             }
             false => {
                 refuse_pending(cli, backend, &ws).await?;
+                // The export's backend check, before the record moves: its refusal changes
+                // nothing.
+                let ours = crate::export_tfstate_as(cli, backend, &ws, true).await?;
+                let ours = String::from_utf8(ours).context("export is not UTF-8")?;
+                let (force, flags) = (options.force, &options.backend_config);
+                crate::refuse_backend_changed(cli, backend, &ws, Some(&ours), force, flags).await?;
                 let stored = guard::stored_source(backend, &ws).await?;
                 let kept = rec.watched_fingerprint().and_then(|f| f.partial.clone());
                 let located = guard::locate(cli, backend_config, &ws, &stored, kept.as_ref())
