@@ -335,6 +335,11 @@ static INTERRUPT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Set with [`INTERRUPT`], for waiters that were not yet waiting.
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether this run's providers were asked to stop (an interrupt, or lost locks).
+pub fn stop_sent() -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Returns on the first Ctrl-C, SIGTERM or SIGHUP of a run, or when its locks are lost
 /// (providers then get Stop), or at once if that already happened.
 pub async fn interrupted() {
@@ -698,9 +703,11 @@ async fn hold<T>(
                     ),
                     false => eprintln!(
                         "\nInterrupt received: nothing new starts, and providers are asked to stop the \
-                         operations in progress (they usually cancel them). What they report is saved; \
-                         an object a create left half-made is kept as tainted. Press Ctrl-C again to \
-                         stop now, which can leave resources that exist but are not in state."
+                         operations in progress (they usually cancel them). What they report is saved: \
+                         a partial object a create returns is kept as tainted, and a create that \
+                         returns none stays in `oxid state pending inspect`, as it may have made the \
+                         object anyway. Press Ctrl-C again to stop now, which can leave resources \
+                         that exist but are not in state."
                     ),
                 }
             }

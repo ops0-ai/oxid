@@ -883,18 +883,31 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("sending Stop to the provider"), "{logged}");
     // The call in flight answers, and its outcome is saved: the provider either finished the
-    // create (saved in state) or cancelled it on Stop (the time provider does once the call has
-    // reached it, saved as a failed create). Either way nothing is left
-    // journaled as unknown.
+    // create (saved in state, nothing journaled) or cancelled it on Stop (the time provider does
+    // once the call has reached it) with no object. A cancelled create may still have made its
+    // object (a cloud API that finished anyway), so its journal row stays: `state pending
+    // inspect` lists it and the next plan refuses the address until it is reconciled.
     let state = query(dir.path(), "SELECT address FROM resources");
+    let pending = query(dir.path(), "SELECT address, action FROM pending_ops");
     let shown = format!("{rest:?}");
     match state.len() {
-        1 => assert_eq!(state[0]["address"], "time_sleep.slow"),
-        0 => assert!(
-            shown.contains("time_sleep.slow: FAILED"),
-            "{state:?}\n{shown}"
-        ),
+        1 => {
+            assert_eq!(state[0]["address"], "time_sleep.slow");
+            assert!(pending.is_empty(), "{pending:?}");
+        }
+        0 => {
+            assert!(shown.contains("time_sleep.slow: FAILED"), "{shown}");
+            assert_eq!(pending.len(), 1, "{pending:?}\n{stderr}");
+            assert_eq!(pending[0]["address"], "time_sleep.slow");
+            assert_eq!(pending[0]["action"], "create");
+            let out = text(&oxid(dir.path(), &["state", "pending", "inspect"]));
+            assert!(out.contains("time_sleep.slow"), "{out}");
+            let out = ok(oxid(dir.path(), &["plan"]));
+            assert!(
+                out.contains("oxid import resource time_sleep.slow"),
+                "{out}"
+            );
+        }
         _ => panic!("{state:?}"),
     }
-    assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
 }

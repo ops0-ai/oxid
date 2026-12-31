@@ -7730,7 +7730,7 @@ fn report_pending(cli: &Cli, pending: &[state::models::PendingOp]) {
     }
     eprintln!(
         "\n{} these operations were started but their outcome was never saved to state \
-         (oxid was killed, crashed, or could not write the state):",
+         (oxid was killed, crashed or interrupted, or could not write the state):",
         "warning:".yellow().bold()
     );
     for p in pending {
