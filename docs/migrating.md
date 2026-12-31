@@ -498,8 +498,12 @@ New in 0.11.4. `oxid migration` is a workspace migration: it moves a Terraform o
 workspace to oxid, and back. It is not `oxid state migrate`, which applies a schema migration to
 oxid's own database.
 
-Each step checks its preconditions and refuses, naming the one that failed, before it changes
-anything. Each step is recorded in a migration record (one active record per workspace, in the
+Each step checks its preconditions and refuses, naming the one that failed. Every refusal but
+the late ones of `cutover` comes before the step changes anything. `cutover` commits its final
+sync before its last checks (the verify at that serial, oxid's plan with refresh, the source
+unchanged when the take-over starts): a refusal or failure there leaves the synced state and the
+record at `final_sync` or `cutover_verified`, takes nothing over, and running `cutover` again
+resumes from there ([the worked example](#a-worked-example-an-s3-backend-into-postgresql)). Each step is recorded in a migration record (one active record per workspace, in the
 table `migration_records`) and as a `plan` run with `migration_event` in its provenance, so
 `oxid migration status` and `oxid query` show who did what and when. oxid never writes, locks or
 pushes to the old backend.
@@ -747,8 +751,10 @@ workspace is a mirror again.
 
 ### Refusals and how to recover
 
-Every refusal says what failed and that nothing was changed. `migration_precondition` names the
-step in `details.precondition`:
+Every refusal says what failed and what was left: nothing was changed, except after a
+`cutover`'s final sync, which stays committed (the record at `final_sync` or `cutover_verified`;
+run `cutover` again to resume, or `abort`). `migration_precondition` names the step in
+`details.precondition`:
 
 | Precondition | Means | Recover |
 |---|---|---|

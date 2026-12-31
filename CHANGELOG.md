@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased (0.11.4)
+
+### Fixed
+
+- A create interrupted by Ctrl-C (or lost locks) whose provider answers with an error and no
+  object (Google's "context has been cancelled") keeps its intent journal row: `oxid state
+  pending inspect` lists it, plans warn that it may exist and name `oxid import`, and `apply`
+  refuses to create it again (`quarantined`) until `oxid import resource` or `oxid state pending
+  reconcile -absent` resolves it. Before, the row was cleared, so an object
+  the cloud finished creating anyway was in no state and nothing said so (found by the live GCP
+  tests; OpenTofu 1.11.5 also loses it, without a warning). The interrupt message said such an
+  object is kept as tainted; it now says only a returned partial object is.
+- A `cutover` refused because the source moved after its final sync said "Nothing was changed";
+  the final sync stays committed, so it now says nothing was taken over and the sync stays.
+  docs/migrating.md no longer says every step refuses before it changes anything: a cutover that
+  stops after its final sync stays at `final_sync` or `cutover_verified` and resumes when run
+  again.
+
 ## v0.11.4-rc.1 (2026-12-30, pre-release)
 
 Migration and trust. `oxid migration` moves a Terraform or OpenTofu workspace to oxid in recorded

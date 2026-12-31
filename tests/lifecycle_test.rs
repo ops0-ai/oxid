@@ -547,6 +547,81 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
 }
 
+/// A create interrupted while in flight whose provider answers with an error and no object (the
+/// Google provider's "context has been cancelled", after which the cloud may still finish it)
+/// keeps its journal row: inspect lists it, plans warn and name `oxid import`, applies refuse
+/// (`quarantined`, no second create) until `reconcile -absent` or an import resolves it. Before,
+/// the row was cleared and nothing said the object may exist. `apply-cancelled` answers so once
+/// the interrupt comes.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_create_with_no_object_stays_pending() {
+    use std::io::{BufRead, BufReader};
+    let addr = "time_static.a";
+    for resolve in ["absent", "import"] {
+        let dir = project(&format!(
+            "{PROVIDERS}\nresource \"time_static\" \"a\" {{}}\n"
+        ));
+        ok(oxid(dir.path(), &["init"]));
+        let fault = [("OXID_TEST_FAULT", "apply-cancelled:time_static")];
+        let mut child = oxid_cmd(dir.path(), &["apply", "--auto-approve"], &fault)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        // The journal row is written just before the provider call.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while query(dir.path(), "SELECT id FROM pending_ops").is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the create never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // SAFETY: signals the oxid process this test started.
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+        let rest: Vec<String> = lines.map_while(Result::ok).collect();
+        let o = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(130), "{stderr}\n{rest:?}");
+        assert!(
+            stderr.contains("may have made the object anyway"),
+            "{stderr}"
+        );
+        assert!(query(dir.path(), "SELECT address FROM resources").is_empty());
+        let pending = query(dir.path(), "SELECT address, action FROM pending_ops");
+        assert_eq!(pending.len(), 1, "{pending:?}\n{stderr}");
+        assert_eq!(pending[0]["address"], addr);
+        assert_eq!(pending[0]["action"], "create");
+
+        let out = text(&oxid(dir.path(), &["state", "pending", "inspect"]));
+        assert!(out.contains(addr), "{out}");
+        let out = ok(oxid(dir.path(), &["plan"]));
+        assert!(out.contains("oxid import resource time_static.a"), "{out}");
+        let out = fails(oxid(dir.path(), &["apply", "--auto-approve", "-json"]));
+        assert!(out.contains("\"quarantined\""), "{out}");
+        assert!(query(dir.path(), "SELECT address FROM resources").is_empty());
+
+        let human = [("OXID_AGENT_DETECT", "0")];
+        match resolve {
+            "absent" => {
+                let reconcile = ["state", "pending", "reconcile", addr, "-absent"];
+                ok(oxid_env(dir.path(), &reconcile, &human));
+                assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
+                ok(oxid(dir.path(), &["apply", "--auto-approve"]));
+            }
+            _ => {
+                let import = ["import", "resource", addr, "2020-02-12T06:36:13Z"];
+                ok(oxid_env(dir.path(), &import, &human));
+                assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
+            }
+        }
+        let state = query(dir.path(), "SELECT address FROM resources");
+        assert_eq!(state.len(), 1, "{state:?}");
+    }
+}
+
 /// P1-5: a create_before_destroy replacement (set or propagated) is shown as Terraform shows
 /// it: `+/-` ("create replacement and then destroy"), JSON actions `["create", "delete"]`.
 #[test]
@@ -883,18 +958,32 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("sending Stop to the provider"), "{logged}");
     // The call in flight answers, and its outcome is saved: the provider either finished the
-    // create (saved in state) or cancelled it on Stop (the time provider does once the call has
-    // reached it, saved as a failed create). Either way nothing is left
-    // journaled as unknown.
+    // create (saved in state, nothing journaled) or cancelled it on Stop (the time provider does
+    // once the call has reached it) with no object. A cancelled create may still have made its
+    // object (a cloud API that finished anyway), so its journal row stays: `state pending
+    // inspect` lists it, plans warn, and applies refuse the address until it is reconciled
+    // (`an_interrupted_create_with_no_object_stays_pending` makes this branch certain).
     let state = query(dir.path(), "SELECT address FROM resources");
+    let pending = query(dir.path(), "SELECT address, action FROM pending_ops");
     let shown = format!("{rest:?}");
     match state.len() {
-        1 => assert_eq!(state[0]["address"], "time_sleep.slow"),
-        0 => assert!(
-            shown.contains("time_sleep.slow: FAILED"),
-            "{state:?}\n{shown}"
-        ),
+        1 => {
+            assert_eq!(state[0]["address"], "time_sleep.slow");
+            assert!(pending.is_empty(), "{pending:?}");
+        }
+        0 => {
+            assert!(shown.contains("time_sleep.slow: FAILED"), "{shown}");
+            assert_eq!(pending.len(), 1, "{pending:?}\n{stderr}");
+            assert_eq!(pending[0]["address"], "time_sleep.slow");
+            assert_eq!(pending[0]["action"], "create");
+            let out = text(&oxid(dir.path(), &["state", "pending", "inspect"]));
+            assert!(out.contains("time_sleep.slow"), "{out}");
+            let out = ok(oxid(dir.path(), &["plan"]));
+            assert!(
+                out.contains("oxid import resource time_sleep.slow"),
+                "{out}"
+            );
+        }
         _ => panic!("{state:?}"),
     }
-    assert!(query(dir.path(), "SELECT id FROM pending_ops").is_empty());
 }

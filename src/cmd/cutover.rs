@@ -481,13 +481,18 @@ async fn read_unchanged(
             format!(
                 "{} changed since {when} at {}: {} then, {} now. Someone wrote it; freeze its \
                  writers again: `oxid migration abort`, then `assess`, `verify` and `freeze`. \
-                 Nothing was changed.",
+                 {}",
                 fp.source.label,
                 fp.read_at,
                 guard::describe(&fp.version),
                 match read.state {
                     Some(_) => guard::describe(&now),
                     None => "no state".into(),
+                },
+                match when {
+                    "the freeze" => "Nothing was changed.",
+                    // Step 6: the final sync is committed, the record at cutover_verified.
+                    _ => "Nothing was taken over; the final sync stays.",
                 },
             ),
             json!({ "then": fp.version, "now": now }),

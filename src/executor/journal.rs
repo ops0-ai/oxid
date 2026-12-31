@@ -936,8 +936,13 @@ impl StateWriter {
         if let Err(e) = &result {
             // A failed replace-destroy keeps its row: the old object still exists and is in
             // no state row.
+            // A create cut short by Stop (a cancelled context) may have made an object it did
+            // not return: its row stays, so `state pending inspect` and the next plan name it.
+            let cut_short =
+                matches!(action, "create" | "replace-create") && crate::state::lock::stop_sent();
             let answered = e.downcast_ref::<ApplyFailed>().is_some_and(|f| {
-                (f.new_state.is_none() && action != "replace-destroy") || action == "delete"
+                (f.new_state.is_none() && action != "replace-destroy" && !cut_short)
+                    || action == "delete"
             });
             if answered {
                 self.forget(address).await;
