@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.11.4 (unreleased)
+## v0.11.4-rc.1 (2026-12-30, pre-release)
 
 Migration and trust. `oxid migration` moves a Terraform or OpenTofu workspace to oxid in recorded
 steps (assess, verify against OpenTofu, freeze, cut over, hand back), each refused when its
