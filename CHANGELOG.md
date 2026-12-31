@@ -9,13 +9,22 @@
   a quarantined address is now shown and refused as its apply (or destroy) refuses it
   (`quarantined`, exit 1 also with `-detailed-exitcode`, recorded as a refused `plan` run; a plan
   file is not saved), as a stale plan already is. An operation whose run may still be going is
-  only warned about by plan, as before.
+  only warned about by plan, as before, and so is one of a dead run that a plan on a read-only
+  database login cannot mark crashed.
+- `plan -destroy` and `destroy` with `-exclude` were refused for an unfinished create at an
+  excluded address; an excluded create is now out of their scope.
 - `oxid state pending inspect` and apply's `quarantined` refusal named `oxid state pending
   reconcile <address>` for an interrupted create, which cannot read an object with no id and only
-  pointed elsewhere. For a create they now say, as the plan warning does: if it exists, `oxid
-  import resource <address> <id>`; if not, `oxid state pending reconcile <address> -absent`.
-- An apply interrupted by Ctrl-C (or SIGTERM, SIGHUP) printed "Apply complete! Resources: ...";
-  it now prints "Apply interrupted. Resources: ...".
+  pointed elsewhere. For a create or replace-create they now say what the plan warning says: if
+  it exists, `oxid import resource <address> <id>`; if not, `oxid state pending reconcile
+  <address> -absent` (a replace-create also names removing the extra object when the address is
+  still in state). When the run left an errored file, they name `oxid state recover <file>`
+  first. The `quarantined` code's hint and docs/agents.md point to `oxid state pending inspect`.
+- An apply stopped by Ctrl-C (or SIGTERM, SIGHUP) or by lost locks printed "Apply complete!
+  Resources: ..."; it now prints "Apply interrupted. Resources: ...", in the `-json` UI's
+  `change_summary` too.
+- The lost-locks error said "run `oxid plan` to reconcile state", which a plan may now refuse; it
+  names `oxid state pending inspect` first.
 - `oxid state pending inspect` printed a create's unknown planned id as `id  oxid:unknown ,`
   (`planned_id` in `-json` held the internal marker); a create has no id there now.
 
