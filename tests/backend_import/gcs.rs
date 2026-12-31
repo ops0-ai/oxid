@@ -133,7 +133,9 @@ fn gcs_first_init_stalls_end_at_a_deadline() {
         .to_string(),
     )
     .unwrap();
-    let setting = format!("    credentials = \"{}\"\n", creds.display());
+    // Forward slashes: a Windows path's backslashes are escapes in an HCL string.
+    let creds = creds.display().to_string().replace('\\', "/");
+    let setting = format!("    credentials = \"{creds}\"\n");
     let (dir, state) = project(root.path(), "stalled-token", &backend(&setting));
     let start = std::time::Instant::now();
     let t = fails(oxid(&dir, &state, &["init"], &deadline));
