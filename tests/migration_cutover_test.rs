@@ -48,6 +48,22 @@ fn doc(r: &Root, args: &[&str]) -> (i32, Value) {
     (o.status.code().unwrap_or(-1), v)
 }
 
+/// [`doc`] for a step after a cutover that ended: Windows cannot tell that its process is gone
+/// (tests/WINDOWS.md), so there the step waits out a short lease.
+fn after_a_cutover(r: &Root, args: &[&str]) -> (i32, Value) {
+    if !cfg!(windows) {
+        return doc(r, args);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut all = vec!["migration"];
+    all.extend_from_slice(args);
+    all.push("-json");
+    let o = r.run(&all, &[("OXID_TEST_LOCK_TTL_SECS", "1")]);
+    let v = serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("{args:?}: {e}:\n{}", text(&o)));
+    (o.status.code().unwrap_or(-1), v)
+}
+
 /// The workspace's active record's state, or `none`.
 fn state(r: &Root) -> String {
     let active = if r.is_pg() { "active" } else { "active = 1" };
@@ -297,17 +313,9 @@ fn preconditions(db: bool) {
         &[("OXID_AGENT_ID", "test-agent")],
     );
     assert!(!o.status.success());
-    // Abort ends it; a new migration may start. Windows cannot tell that the refused cutover's
-    // process is gone (tests/WINDOWS.md), so there the abort waits out a short lease.
-    let ttl: &[(&str, &str)] = match cfg!(windows) {
-        true => {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            &[("OXID_TEST_LOCK_TTL_SECS", "1")]
-        }
-        false => &[],
-    };
-    let o = r.run(&["migration", "abort", "-json"], ttl);
-    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    // Abort ends it; a new migration may start.
+    let (code, v) = after_a_cutover(&r, &["abort"]);
+    assert_eq!(code, 0, "{v}");
     assert_eq!(state(&r), "none");
     doc(&r, &["assess"]);
     assert_eq!(state(&r), "assessed");
@@ -381,7 +389,7 @@ fn local_flow(db: bool) {
     let syncs = r
         .query("SELECT id FROM runs WHERE operation = 'sync'")
         .len();
-    let (code, v) = doc(&r, &["cutover"]);
+    let (code, v) = after_a_cutover(&r, &["cutover"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(state(&r), "oxid_owned");
     assert_eq!(
@@ -711,7 +719,7 @@ fn killed_before_end(db: bool) {
     assert!(!o.status.success(), "{}", text(&o));
     assert_eq!(state(&r), "cutover_verified");
     let _ = r.run(&["state", "unlock", "__workspace__"], &[]);
-    let (code, v) = doc(&r, &["cutover"]);
+    let (code, v) = after_a_cutover(&r, &["cutover"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(state(&r), "oxid_owned");
 }
