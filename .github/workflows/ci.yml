@@ -530,6 +530,13 @@ jobs:
       - name: Create pgcrypto
         run: docker exec ${{ job.services.postgres.id }} psql -U oxid -d oxid -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public'
 
+      - name: Install OpenTofu
+        # The handback test with 0.11.3 verifies with tofu as the reference.
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
       - name: Download the released binaries
         run: |
           set -euo pipefail
@@ -580,6 +587,8 @@ jobs:
             --test functions_v4_test previous_on_functions_v4
           OXID_PREV_BIN="$RUNNER_TEMP/oxid-0.11.3/oxid" run cargo test --locked --all-features \
             --test plan_v2_test plans_never_cross_versions
+          OXID_PREV_BIN="$RUNNER_TEMP/oxid-0.11.3/oxid" run cargo test --locked --all-features \
+            --test migration_handback_test a_0113_runner_refuses_the_handback
           echo "::endgroup::"
           run cargo test --locked --all-features --test safe_concurrency_test release_0_10_0_round_trip
           run cargo test --locked --all-features --test enforced_writes_test e2e_upgrade_from_0_10
@@ -593,7 +602,8 @@ jobs:
             released_runner_reads_ownership_records \
             a_remote_sensitive_output_refuses_after_rotation_a_map_key_and_an_old_runner \
             both_versions_share_one_database previous_refuses_a_marked_database \
-            previous_on_functions_v4 plans_never_cross_versions; do
+            previous_on_functions_v4 plans_never_cross_versions \
+            a_0113_runner_refuses_the_handback_and_is_refused_after_it; do
             grep -q "test $t ... ok" "$RUNNER_TEMP/upgrade.log" || { echo "::error::$t did not run"; exit 1; }
           done
 

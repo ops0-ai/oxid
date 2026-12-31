@@ -305,7 +305,8 @@ fn older_runner(db: bool, bin: &str) {
 #[test]
 fn a_0113_runner_refuses_the_handback_and_is_refused_after_it() {
     let Ok(bin) = std::env::var("OXID_PREV_BIN") else {
-        common::skip("OXID_PREV_BIN unset (the released 0.11.3 binary)");
+        // CI runs it in the upgrade job, which checks that it ran.
+        eprintln!("skipped: OXID_PREV_BIN unset (the released 0.11.3 binary)");
         return;
     };
     for db in dbs() {
