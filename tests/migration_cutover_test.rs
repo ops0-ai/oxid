@@ -303,7 +303,13 @@ fn preconditions(db: bool) {
     r.write("main.tf", &tf);
     // SQLite under CI: refused as a bare take-over is.
     if !r.is_pg() {
-        let o = r.run(&["migration", "cutover", "-json"], &[("CI", "true")]);
+        // After the refused cutover: on Windows, a short lease (see `after_a_cutover`).
+        let mut env = vec![("CI", "true")];
+        if cfg!(windows) {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            env.push(("OXID_TEST_LOCK_TTL_SECS", "1"));
+        }
+        let o = r.run(&["migration", "cutover", "-json"], &env);
         let v: Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(refused(&v).1, "sqlite_ci", "{v}");
     }
