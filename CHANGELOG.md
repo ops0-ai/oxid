@@ -179,8 +179,9 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
 - A cutover on another host counts as running while it renews its workspace lock, which it now
   holds through its verify too (a `sync` meanwhile waits for it), so a verify longer than the lock
   time no longer lets a rerun in; a rerun that resumes a committed final sync waits the same way.
-  A cutover that fails before its take-over (a verify that does not pass, a source written since)
-  clears the runs it stored, so a rerun from another host does not wait for it.
+  A cutover that fails before its take-over (a final sync that fails, a verify that does not pass,
+  a source written since) clears the runs it stored, so a rerun from another host does not wait
+  for it.
 - `oxid migration handback` after `oxid migration reconfirm` and an apply exports above the source
   serial reconfirm accepted; before, it was refused unless `-force`. A handback refused because the
   source was written leaves the record as it was; before, it moved to `hand_back_pending`.

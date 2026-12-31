@@ -142,7 +142,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         true => rec,
         false => {
             let read = read_unchanged(&located, &ws, &frozen, "the freeze").await?;
-            final_sync(
+            let synced = final_sync(
                 cli,
                 backend,
                 &ws,
@@ -152,7 +152,14 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
                 &stored,
                 backend_config,
             )
-            .await?
+            .await;
+            match synced {
+                Ok(rec) => rec,
+                Err(e) => {
+                    forget_runs(backend, &ws, true).await;
+                    return Err(e);
+                }
+            }
         }
     };
     let synced = rec
@@ -248,7 +255,7 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let (rec, report) = match checked.await {
         Ok(done) => done,
         Err(e) => {
-            forget_runs(backend, &ws).await;
+            forget_runs(backend, &ws, false).await;
             return Err(e);
         }
     };
@@ -320,8 +327,9 @@ pub(crate) async fn may_be_running(
 
 /// After a cutover failed before its take-over: the runs it stored cleared, when the record
 /// still holds them and nothing wrote the workspace since its last event (which the put would
-/// hide), so a rerun need not wait for this process. Best effort: a rerun waits otherwise.
-async fn forget_runs(backend: &dyn StateBackend, ws: &Workspace) {
+/// hide), so a rerun need not wait for this process. `unsynced`: only while the stored final
+/// sync did not commit (a rerun resumes one that did). Best effort: a rerun waits otherwise.
+async fn forget_runs(backend: &dyn StateBackend, ws: &Workspace, unsynced: bool) {
     let holder = crate::state::lock::process_holder();
     let Ok(Some(mut rec)) = guard::active(backend, ws).await else {
         return;
@@ -331,6 +339,14 @@ async fn forget_runs(backend: &dyn StateBackend, ws: &Workspace) {
         || !matches!(guard::invalidated(backend, ws, &rec).await, Ok(false))
     {
         return;
+    }
+    if let Some(sync) = rec.verify.final_sync_run.as_ref().filter(|_| unsynced) {
+        let runs = backend
+            .get_runs(&ws.id, std::slice::from_ref(&sync.id))
+            .await;
+        if !runs.is_ok_and(|r| r.iter().all(|r| r.status != "succeeded")) {
+            return;
+        }
     }
     (rec.verify.final_sync_run, rec.verify.take_over_run) = (None, None);
     let _ = guard::put(backend, ws, &rec, rec.state, json!({ "stopped": true })).await;

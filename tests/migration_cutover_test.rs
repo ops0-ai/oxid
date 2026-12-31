@@ -566,6 +566,35 @@ fn rerun_guard(db: bool) {
     }
 }
 
+/// A final sync that fails (one row's write, injected) leaves no stored run to wait on.
+fn failed_final_sync(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = mirrored(base.path(), "app", &store, db);
+    frozen(&r);
+    let o = r.run(
+        &["migration", "cutover"],
+        &[("OXID_TEST_FAULT", "fail-tfstate-row:terraform_data.a")],
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("injected state write failure"),
+        "{}",
+        text(&o)
+    );
+    let stored = r.query("SELECT CAST(verify_json AS TEXT) FROM migration_records");
+    assert!(!stored[0].contains("final_sync_run"), "{stored:?}");
+    let (code, v) = doc(&r, &["cutover"]);
+    assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn a_failed_final_sync_leaves_no_stored_run() {
+    for db in dbs() {
+        failed_final_sync(db);
+    }
+}
+
 #[test]
 fn a_cutover_rerun_waits_on_a_live_lock_only() {
     for db in dbs() {
