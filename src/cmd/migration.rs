@@ -654,7 +654,7 @@ async fn abort(cli: &Cli) -> Result<()> {
         if let Some(t) = (rec.verify.take_over_run.as_ref())
             .filter(|_| rec.state == MigrationState::CutoverVerified)
         {
-            if let Some(until) = cutover::may_be_running(&rec, t) {
+            if let Some(until) = cutover::may_be_running(&*backend, &ws, &rec, t).await? {
                 return Err(guard::precondition(
                     "state",
                     format!(

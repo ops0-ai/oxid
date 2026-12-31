@@ -461,10 +461,13 @@ fn killed(db: bool) {
     assert_eq!(state(&r), "source_frozen");
     assert_eq!(count("sync"), syncs + 1);
     r.ok(&["state", "unlock", "__workspace__"]);
-    let o = r.run(
-        &["migration", "cutover"],
-        &[("OXID_TEST_FAULT", "kill-at:apply:finished")],
-    );
+    // Windows cannot tell that the killed process is gone (tests/WINDOWS.md): a short lease.
+    let mut env = vec![("OXID_TEST_FAULT", "kill-at:apply:finished")];
+    if cfg!(windows) {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        env.push(("OXID_TEST_LOCK_TTL_SECS", "1"));
+    }
+    let o = r.run(&["migration", "cutover"], &env);
     assert!(!o.status.success(), "{}", text(&o));
     assert_eq!(state(&r), "cutover_verified");
     assert_eq!(
@@ -493,6 +496,80 @@ fn killed(db: bool) {
 fn a_killed_cutover_resumes() {
     for db in dbs() {
         killed(db);
+    }
+}
+
+/// A rerun waits on a cutover of another host while it holds a renewed lock, however old the
+/// record's last put, also to resume its committed sync; one that failed cleanly (its verify)
+/// leaves no stored run to wait on.
+fn rerun_guard(db: bool) {
+    let base = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+    let r = mirrored(base.path(), "app", &store, db);
+    frozen(&r);
+    let o = r.run(
+        &["migration", "cutover"],
+        &[("OXID_TEST_FAULT", "kill-at:sync:finished")],
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    // Crafted alive on another host: its lock renewed, the record's last put long ago.
+    let was = r.query("SELECT locked_by FROM resource_locks").remove(0);
+    let far = "bob@far pid=1 host=far id=abcdef12";
+    let json = match r.is_pg() {
+        true => format!("REPLACE(verify_json::text, '{was}', '{far}')::jsonb"),
+        false => format!("REPLACE(verify_json, '{was}', '{far}')"),
+    };
+    r.exec(&format!(
+        "UPDATE migration_records SET verify_json = {json}, updated_at = '2026-01-01T00:00:00Z'"
+    ));
+    r.exec(&format!(
+        "UPDATE resource_locks SET locked_by = '{far}', expires_at = '2099-01-01T00:00:00Z'"
+    ));
+    r.exec(&format!(
+        "UPDATE runs SET holder = '{far}' WHERE holder = '{was}'"
+    ));
+    let (_, v) = doc(&r, &["cutover"]);
+    assert_eq!(refused(&v).1, "state", "{v}");
+    // Its lock gone and the lock time past: the rerun resumes the sync it committed.
+    r.exec("DELETE FROM resource_locks");
+    let (code, v) = doc(&r, &["cutover"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state(&r), "oxid_owned");
+
+    // A verify that fails (the reference's plan does): the record keeps no stored run.
+    #[cfg(unix)]
+    {
+        let base = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(tfstate(base.path(), &["a"], "default")));
+        let r = mirrored(base.path(), "app2", &store, db);
+        frozen(&r);
+        let tofu = common::require("tofu", "verify's reference").expect("tofu on PATH");
+        let wrapper = base.path().join("tofu-fails");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = plan ] && exit 1\nexec '{}' \"$@\"\n",
+                tofu.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = r.run(
+            &["migration", "cutover"],
+            &[("OXID_REFERENCE_BIN", wrapper.to_str().unwrap())],
+        );
+        assert!(!o.status.success(), "{}", text(&o));
+        assert_eq!(state(&r), "final_sync");
+        let stored = r.query("SELECT CAST(verify_json AS TEXT) FROM migration_records");
+        assert!(!stored[0].contains("final_sync_run"), "{stored:?}");
+    }
+}
+
+#[test]
+fn a_cutover_rerun_waits_on_a_live_lock_only() {
+    for db in dbs() {
+        rerun_guard(db);
     }
 }
 
@@ -653,8 +730,8 @@ fn stray_sync_wrapper(r: &Root, base: &std::path::Path, stray: &std::path::Path)
     wrapper.display().to_string()
 }
 
-/// A `sync FILE` while the cutover verifies, or after a cutover killed past its final sync:
-/// never taken over unverified.
+/// A `sync FILE` while the cutover verifies (refused by its lock), or after a cutover killed
+/// past its final sync: never taken over unverified.
 #[cfg(unix)]
 fn stray_syncs(db: bool) {
     let base = tempfile::tempdir().unwrap();
@@ -670,12 +747,15 @@ fn stray_syncs(db: bool) {
     );
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(base.path().join("stray-synced").exists());
-    assert_eq!(refused(&v).1, "record_current", "{v}");
-    assert_eq!(r.last_write("default"), "sync");
+    // The verify holds the workspace lock: the stray sync is refused, and what is taken over
+    // is what was verified.
+    assert_eq!(o.status.code(), Some(0), "{v}");
+    assert_eq!(state(&r), "oxid_owned");
     assert_eq!(
-        r.query("SELECT id FROM runs WHERE operation = 'apply'")
+        r.query("SELECT id FROM runs WHERE operation = 'sync' AND status = 'succeeded'")
             .len(),
-        0
+        2,
+        "the import's and the final sync's"
     );
 
     // Killed after the final sync, then a stray sync: the rerun refuses.

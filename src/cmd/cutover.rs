@@ -88,6 +88,27 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
             json!({}),
         ));
     }
+    // Never over another cutover that may still be running (its final sync, verify or
+    // take-over, or a resume of its sync): its next put would fail and so would this one's.
+    let other = (rec.verify.take_over_run.as_ref()).or(rec.verify.final_sync_run.as_ref());
+    let running = match other {
+        Some(r) => may_be_running(backend, &ws, &rec, r).await?.map(|u| (r, u)),
+        None => None,
+    };
+    if let Some((run, until)) = running {
+        return Err(guard::precondition(
+            "state",
+            format!(
+                "A cutover of workspace \"{}\" ({}) may be running now: wait for it, or \
+                 until {} if it died on another host, then run `oxid migration cutover` \
+                 (or `abort`) again. Nothing was changed.",
+                ws.name,
+                crate::provenance::sanitize(&run.holder, 128).unwrap_or_default(),
+                until.to_rfc3339()
+            ),
+            json!({ "holder": run.holder, "until": until.to_rfc3339() }),
+        ));
+    }
     let (rec, resumed) = match resume_synced(backend, &ws, &rec).await? {
         Some(synced) => (synced, true),
         None => (rec, false),
@@ -120,24 +141,6 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
     let rec = match resumed {
         true => rec,
         false => {
-            // Never over another cutover that may still be running (its final sync, verify or
-            // take-over): its next put would fail and so would this one's sync.
-            let other = (rec.verify.take_over_run.as_ref()).or(rec.verify.final_sync_run.as_ref());
-            if let Some((run, until)) = other.and_then(|r| may_be_running(&rec, r).map(|u| (r, u)))
-            {
-                return Err(guard::precondition(
-                    "state",
-                    format!(
-                        "A cutover of workspace \"{}\" ({}) may be running now: wait for it, or \
-                         until {} if it died on another host, then run `oxid migration cutover` \
-                         (or `abort`) again. Nothing was changed.",
-                        ws.name,
-                        crate::provenance::sanitize(&run.holder, 128).unwrap_or_default(),
-                        until.to_rfc3339()
-                    ),
-                    json!({ "holder": run.holder, "until": until.to_rfc3339() }),
-                ));
-            }
             let read = read_unchanged(&located, &ws, &frozen, "the freeze").await?;
             final_sync(
                 cli,
@@ -158,73 +161,101 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
         .cloned()
         .context("the record holds no final sync fingerprint")?;
 
-    // Step 5: verify at that serial.
-    let ws = backend
-        .get_workspace(&ws.name)
-        .await?
-        .context("the workspace is gone")?;
-    let report = Box::pin(super::verify::verify(cli, &options, &ws, StateCopy::Export)).await?;
-    print!("{}", report.text());
-    if report.exit_code() != 0 {
-        return Err(not_verified(&ws, &report));
-    }
-    let run = verify_run(
-        backend,
-        &ws,
-        json!({
-            "migration": rec.row.id, "result": report.result, "serial": report.serial,
-            "report_sha256": super::migration::report_sha256(&report),
-        }),
-        None,
-    )
-    .await?;
-    let rec = with_verify(rec, &report, Some(run));
-    let event = json!({ "verify": { "result": report.result, "serial": report.serial } });
-    let rec = guard::put(backend, &ws, &rec, MigrationState::CutoverVerified, event).await?;
+    // Steps 5 and 6 up to the take-over: a refusal or error there clears this cutover's
+    // stored runs, so a rerun does not wait on a process that stopped.
+    let checked = async {
+        // Step 5: verify at that serial, under the workspace lock (renewed: a rerun sees this
+        // cutover running however long the verify takes).
+        let ws = backend
+            .get_workspace(&ws.name)
+            .await?
+            .context("the workspace is gone")?;
+        let all = [crate::state::models::WORKSPACE_LOCK_ADDRESS.to_string()];
+        let locks = crate::acquire_run_locks(backend, &ws.id, &all, cli.lock_timeout).await?;
+        let verified = async {
+            let json = crate::export_tfstate_as(cli, backend, &ws, true).await?;
+            let json = String::from_utf8(json).context("export is not UTF-8")?;
+            Box::pin(super::verify::verify(
+                cli,
+                &options,
+                &ws,
+                StateCopy::Source(json),
+            ))
+            .await
+        };
+        let report = crate::hold_run_locks(backend, &locks, verified).await;
+        crate::release_run_locks(backend, &locks).await;
+        let report = report?;
+        print!("{}", report.text());
+        if report.exit_code() != 0 {
+            return Err(not_verified(&ws, &report));
+        }
+        let run = verify_run(
+            backend,
+            &ws,
+            json!({
+                "migration": rec.row.id, "result": report.result, "serial": report.serial,
+                "report_sha256": super::migration::report_sha256(&report),
+            }),
+            None,
+        )
+        .await?;
+        let rec = with_verify(rec, &report, Some(run));
+        let event = json!({ "verify": { "result": report.result, "serial": report.serial } });
+        let rec = guard::put(backend, &ws, &rec, MigrationState::CutoverVerified, event).await?;
 
-    let verified_serial = ws.serial;
-    // Step 6: the source once more, then the take-over (whose own plan must be no-op and
-    // whose read of the source must be the final sync's object: `cmd_apply`'s checks).
-    read_unchanged(&located, &ws, &synced, "the final sync").await?;
-    let take_over_id = uuid::Uuid::new_v4().to_string();
-    let mut rec = rec;
-    rec.verify.take_over_run = Some(StoredRun {
-        id: take_over_id.clone(),
-        holder: crate::state::lock::process_holder().to_string(),
-    });
-    let rec = guard::put(
-        backend,
-        &ws,
-        &rec,
-        MigrationState::CutoverVerified,
-        json!({}),
-    )
-    .await?;
-    // Nothing may have written the workspace since the verify (a `sync FILE`, say): the
-    // take-over must adopt what was verified. The puts since moved the last event, so the
-    // workspace's newest write must be this final sync itself, at the serial verified.
-    let origin = backend.workspace_origin(&ws.id).await?;
-    let now = backend
-        .get_workspace(&ws.name)
-        .await?
-        .context("the workspace is gone")?;
-    let synced_last = (origin.last_write.as_ref()).map(|(id, _)| id)
-        == rec.verify.final_sync_run.as_ref().map(|r| &r.id);
-    if !synced_last || now.serial != verified_serial {
-        return Err(guard::precondition(
-            "record_current",
-            format!(
-                "Workspace \"{}\" was written after the cut-over's verify (by something other \
-                 than its final sync): what would be taken over was not verified. `oxid \
-                 migration abort`, then start over (`assess`, `verify`, `freeze`). Nothing was \
-                 taken over.",
-                ws.name
-            ),
+        let verified_serial = ws.serial;
+        // Step 6: the source once more, then the take-over (whose own plan must be no-op and
+        // whose read of the source must be the final sync's object: `cmd_apply`'s checks).
+        read_unchanged(&located, &ws, &synced, "the final sync").await?;
+        let mut rec = rec;
+        rec.verify.take_over_run = Some(StoredRun {
+            id: uuid::Uuid::new_v4().to_string(),
+            holder: crate::state::lock::process_holder().to_string(),
+        });
+        let rec = guard::put(
+            backend,
+            &ws,
+            &rec,
+            MigrationState::CutoverVerified,
             json!({}),
-        ));
-    }
+        )
+        .await?;
+        // Nothing may have written the workspace since the verify (a `sync FILE`, say): the
+        // take-over must adopt what was verified. The puts since moved the last event, so the
+        // workspace's newest write must be this final sync itself, at the serial verified.
+        let origin = backend.workspace_origin(&ws.id).await?;
+        let now = backend
+            .get_workspace(&ws.name)
+            .await?
+            .context("the workspace is gone")?;
+        let synced_last = (origin.last_write.as_ref()).map(|(id, _)| id)
+            == rec.verify.final_sync_run.as_ref().map(|r| &r.id);
+        if !synced_last || now.serial != verified_serial {
+            return Err(guard::precondition(
+                "record_current",
+                format!(
+                    "Workspace \"{}\" was written after the cut-over's verify (by something \
+                     other than its final sync): what would be taken over was not verified. \
+                     `oxid migration abort`, then start over (`assess`, `verify`, `freeze`). \
+                     Nothing was taken over.",
+                    ws.name
+                ),
+                json!({}),
+            ));
+        }
+        anyhow::Ok((rec, report))
+    };
+    let (rec, report) = match checked.await {
+        Ok(done) => done,
+        Err(e) => {
+            forget_runs(backend, &ws).await;
+            return Err(e);
+        }
+    };
+    let take_over_id = (rec.verify.take_over_run.as_ref()).map(|r| r.id.clone());
     let cutover = crate::set_cutover_run(crate::CutoverRun {
-        run_id: Some(take_over_id),
+        run_id: take_over_id,
         migration_id: rec.row.id.clone(),
         backend_config: backend_config.clone(),
         source_version: Some(synced.version.clone()),
@@ -265,17 +296,45 @@ pub async fn run(cli: &Cli, command: &MigrationCommands) -> Result<()> {
 }
 
 /// The time until which `run`, a run `rec` stored, may still be running: `None` once its
-/// process is gone from this host or the lock time has passed since the record's last put (on
-/// another host a live process cannot be told from a dead one).
-pub(crate) fn may_be_running(
+/// process is gone from this host, or, on another host (where a live process cannot be told
+/// from a dead one), once it holds no unexpired lock of the workspace (its final sync, verify
+/// and take-over renew theirs) and the lock time has passed since the record's last put.
+pub(crate) async fn may_be_running(
+    backend: &dyn StateBackend,
+    ws: &Workspace,
     rec: &Record,
     run: &StoredRun,
-) -> Option<chrono::DateTime<chrono::Utc>> {
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    if crate::state::lock::holder_is_dead_here(&run.holder) {
+        return Ok(None);
+    }
+    let now = chrono::Utc::now();
     let ttl = chrono::Duration::seconds(crate::state::lock::run_lock_ttl_secs() as i64);
-    let until = crate::migration::record::parse_time(&rec.row.updated_at)
-        .map_or(chrono::Utc::now() + ttl, |t| t + ttl);
-    let dead = crate::state::lock::holder_is_dead_here(&run.holder);
-    (!dead && until > chrono::Utc::now()).then_some(until)
+    let until =
+        crate::migration::record::parse_time(&rec.row.updated_at).map_or(now + ttl, |t| t + ttl);
+    let until = match backend.lock_holders(&ws.id).await?.contains(&run.holder) {
+        true => until.max(now + ttl),
+        false => until,
+    };
+    Ok((until > now).then_some(until))
+}
+
+/// After a cutover failed before its take-over: the runs it stored cleared, when the record
+/// still holds them and nothing wrote the workspace since its last event (which the put would
+/// hide), so a rerun need not wait for this process. Best effort: a rerun waits otherwise.
+async fn forget_runs(backend: &dyn StateBackend, ws: &Workspace) {
+    let holder = crate::state::lock::process_holder();
+    let Ok(Some(mut rec)) = guard::active(backend, ws).await else {
+        return;
+    };
+    let ours = |r: &Option<StoredRun>| r.as_ref().is_some_and(|r| r.holder == holder);
+    if !(ours(&rec.verify.final_sync_run) || ours(&rec.verify.take_over_run))
+        || !matches!(guard::invalidated(backend, ws, &rec).await, Ok(false))
+    {
+        return;
+    }
+    (rec.verify.final_sync_run, rec.verify.take_over_run) = (None, None);
+    let _ = guard::put(backend, ws, &rec, rec.state, json!({ "stopped": true })).await;
 }
 
 /// Record `oxid_owned`, the verified fingerprint as the one the watch compares.
