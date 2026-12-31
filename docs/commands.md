@@ -891,10 +891,11 @@ run (`init`'s import, the empty-workspace check, finding dead runs).
 
 Before a create or delete is sent to a provider, a `pending_ops` row records it; saving the result
 removes it in the same transaction. If oxid is killed in between, the next `plan`/`apply`/`destroy`
-lists the address ("it may exist in reality but is not in state"). From 0.11.4 `apply`,
+lists the address ("it may exist in reality but is not in state"). From 0.11.4 `plan`, `apply`,
 `destroy` and `refresh` refuse any change there (`quarantined`) until `oxid state pending
-reconcile <address>` reads the object back and records what is true; `oxid state pending inspect`
-lists them ([recovery](state-and-safety.md#unfinished-operations-inspect-and-reconcile)).
+reconcile <address>` reads the object back and records what is true (a create has no id to read
+it by: `oxid import resource <address> <id>` if it exists, else `oxid state pending reconcile
+<address> -absent`); `oxid state pending inspect` lists them ([recovery](state-and-safety.md#unfinished-operations-inspect-and-reconcile)).
 
 If saving state fails mid-apply, the run starts nothing new, lets what is running finish, writes
 the objects it could not save to `.oxid/errored-<run_id>.json` (mode 0600), releases its locks and

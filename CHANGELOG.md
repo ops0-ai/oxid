@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased (0.11.4)
+
+### Fixed
+
+- `oxid plan` showed a create (or an `import` block) at a quarantined address as "will be
+  created" and exited 0, while `apply` refused it. A plan that would change a quarantined
+  address is now shown and refused as apply refuses it (`quarantined`, exit 1, recorded as a
+  refused `plan` run; a plan file is not saved), as a stale plan already is.
+- `oxid state pending inspect` and apply's `quarantined` refusal named `oxid state pending
+  reconcile <address>` for an interrupted create, which cannot read an object with no id and only
+  pointed elsewhere. For a create they now say, as the plan warning does: if it exists, `oxid
+  import resource <address> <id>`; if not, `oxid state pending reconcile <address> -absent`.
+- An interrupted apply or destroy printed "Apply complete! Resources: ..."; it now prints "Apply
+  interrupted. Resources: ..." ("Destroy interrupted." for a destroy).
+- `oxid state pending inspect` printed a create's unknown planned id as `id  oxid:unknown ,`
+  (`planned_id` in `-json` held the internal marker); a create has no id there now.
+
 ## v0.11.4-rc.2 (2026-12-31, pre-release)
 
 ### Fixed
