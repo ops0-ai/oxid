@@ -388,11 +388,9 @@ fn postgres_plans_use_the_server_key() {
         ),
     )
     .unwrap();
-    let ro_url = url.replacen("://oxid:pg@", &format!("://{role}:ro@"), 1);
-    assert_ne!(
-        &ro_url, url,
-        "OXID_TEST_PG_URL is not postgres://oxid:pg@..."
-    );
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let ro_url = format!("{scheme}://{role}:ro@{host}");
     let o = p.run(&["plan", "-out=q"], &[("OXID_DATABASE_URL", &ro_url)]);
     let out = project::fails(o);
     assert!(
