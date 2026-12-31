@@ -74,7 +74,7 @@ pub async fn version_in(
     let settings = &effective(backend_type, settings.clone());
     let found = within(watch_timeout(), backend_type, settings, async {
         let stat = match backend_type {
-            "s3" => s3::stat(settings, workspace).await?,
+            "s3" => Box::pin(s3::stat(settings, workspace)).await?,
             "gcs" => gcs::stat(settings, workspace).await?,
             "azurerm" => azurerm::stat(settings, workspace).await?,
             "remote" | "cloud" => remote::stat(backend_type, settings, workspace).await?,
@@ -102,7 +102,7 @@ pub async fn probe(backend_type: &str, settings: &Settings, workspace: &str) -> 
     let settings = &effective(backend_type, settings.clone());
     let probed = within(watch_timeout(), backend_type, settings, async {
         let stat = match backend_type {
-            "s3" => s3::stat(settings, workspace).await?,
+            "s3" => Box::pin(s3::stat(settings, workspace)).await?,
             "gcs" => gcs::stat(settings, workspace).await?,
             "azurerm" => azurerm::stat(settings, workspace).await?,
             "remote" | "cloud" => remote::stat(backend_type, settings, workspace).await?,
@@ -172,7 +172,8 @@ pub async fn read(backend_type: &str, settings: &Settings, workspace: &str) -> R
     let settings = &effective(backend_type, settings.clone());
     let read = deadline(backend_type, settings, async {
         match backend_type {
-            "s3" => s3::read(settings, workspace).await,
+            // Boxed (as each s3 call here): the SDK futures overflow a 2 MiB thread in debug.
+            "s3" => Box::pin(s3::read(settings, workspace)).await,
             "gcs" => gcs::read(settings, workspace).await,
             "azurerm" => azurerm::read(settings, workspace).await,
             "http" => http::read(settings, workspace).await,
@@ -192,7 +193,7 @@ pub async fn workspaces(backend_type: &str, settings: &Settings) -> Result<Vec<S
     let settings = &effective(backend_type, settings.clone());
     deadline(backend_type, settings, async {
         match backend_type {
-            "s3" => s3::workspaces(settings).await,
+            "s3" => Box::pin(s3::workspaces(settings)).await,
             "gcs" => gcs::workspaces(settings).await,
             "azurerm" => azurerm::workspaces(settings).await,
             "pg" => pg::workspaces(settings).await,
