@@ -159,6 +159,19 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
   path could hold the command.
 - A plan whose refresh finds an object deleted lists it in the plan JSON's `resource_drift` as a
   delete, as OpenTofu 1.11.5 does.
+- Plan JSON reports each resource's provider schema version; it said 0 for every resource, so
+  `oxid migration verify` could never pass on resources whose schema is above version 0 (an AWS VPC,
+  subnet, security group or DynamoDB table, among others).
+- A plan whose refresh finds an object changed outside oxid lists it in `resource_drift` as an
+  update, as OpenTofu does; before, only deleted objects were listed. The streamed drift and
+  `resource_drift` now compare the same objects.
+- `oxid migration reconfirm`'s `noop_plan` refusal names the addresses that differ, the source's
+  extra resources and the outputs that differ, in its text and in the `-json` details.
+- `oxid migration handback -cancel` refuses when the source holds no state, unless a person passes
+  `-source-gone-ok` (refused in agent mode); before, it warned and went ahead.
+- A verify directory kept with `-keep` is never removed by the 24-hour sweep of killed runs'
+  directories.
+- The error for a key that does not match the workspace's names `oxid state encryption rotate-key`.
 
 ### Security
 
@@ -169,6 +182,10 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
   on PostgreSQL). A key file readable by others is made private with a warning; one others can
   write is refused.
 - #101 and #102: the plaintext downgrade and the unvouched key swap above.
+- A key swap that deletes every key row and inserts one current key-service key is refused with
+  `key_succession_unverified` when the newest run's key differs and no enable, rotate-key or rekey
+  names the new key.
+- `oxid migration verify` redacts sensitive numbers and booleans in its report, not only strings.
 - #168, shipped in 0.11.2, gains a test for a plain history value written by hand in mode
   `full`, beside the existing ones (an OpenBao redirect to plain http, a plain pending operation,
   recovery into another workspace).
