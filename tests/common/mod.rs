@@ -46,6 +46,7 @@ pub fn skip_without_linux_containers(why: &str) {
 /// The PostgreSQL URL from `OXID_TEST_PG_URL`, or `None` (said on stderr) so the caller skips.
 /// Under CI an unset URL panics instead (see [`skip`]): Postgres-only code would regress
 /// unnoticed.
+#[allow(dead_code)]
 pub fn pg_url() -> Option<String> {
     if let Ok(url) = std::env::var("OXID_TEST_PG_URL") {
         return Some(url);

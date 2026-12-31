@@ -108,6 +108,21 @@ fn export_over_an_existing_file_names_the_two_moves() {
     );
 }
 
+/// Over a directory (or a device, `-out=/dev/null`), no move to a backup is suggested.
+#[test]
+fn export_over_a_directory_suggests_no_backup() {
+    let base = tempfile::tempdir().unwrap();
+    let r = Root::new(base.path(), "app", &harness::config(&["a"]), false);
+    r.ok(&["init"]);
+    r.ok(&["apply", "-auto-approve"]);
+    std::fs::create_dir(r.dir.join("out")).unwrap();
+    let t = r.fails(&["state", "export", "-out", "out"]);
+    assert!(
+        t.contains("is not a file") && !t.contains("pre-oxid"),
+        "{t}"
+    );
+}
+
 /// A refresh-only plan whose only secret is in `resource_drift` (a sensitive file deleted
 /// outside oxid: the refreshed state no longer holds it) is refused for `plan --json`.
 #[test]
@@ -281,8 +296,8 @@ fn a_remote_sensitive_output_refuses_every_form_after_apply() {
         // Also after an apply of a saved plan, and one with refresh off.
         r.ok(&["apply", "p.tfplan"]);
         every_form_refused(&r, SECRET);
-        // Refresh off: no remote state read; `terraform_data.use` is unknown and fails.
-        drop(r.fails(&["apply", "-auto-approve", "-refresh=false"]));
+        // Refresh off: the remote state is still read (#199), as OpenTofu does.
+        r.ok(&["apply", "-auto-approve", "-refresh=false"]);
         every_form_refused(&r, SECRET);
     }
 }
@@ -385,8 +400,8 @@ fn no_sensitive_remote_output_or_no_remote_state_is_not_refused() {
     }
 }
 
-/// A plan made with `-refresh=false` skips the `terraform_remote_state` it cannot read, and its
-/// apply from the plan file kept what the plan recorded. Before, the apply rebuilt the plan's
+/// A plan made with `-refresh=false` reads the `terraform_remote_state` (#199), and the apply
+/// of its plan file keeps what the plan recorded. Before, the apply rebuilt the plan's
 /// options with refresh on, recorded that nothing sensitive was read, and an imported copy of
 /// a secret was printed to the agent.
 #[test]
@@ -407,8 +422,7 @@ fn a_refresh_off_plan_file_does_not_record_false() {
     r.ok(&["init", "-backend=false"]);
     r.ok(&["import", "tfstate", "src.tfstate"]);
     r.ok(&["plan", "-refresh=false", "-out=p.tfplan"]);
-    // The apply may fail on the skipped read; what it recorded is what matters.
-    let _ = r.run(&["apply", "p.tfplan"], &[]);
+    r.ok(&["apply", "p.tfplan"]);
     refused_by_rule(&r, &["output", "-raw", "leak"]);
     refused_by_rule(&r, &["show", "-json"]);
 }
@@ -463,12 +477,20 @@ fn nothing_secret_derived_is_recorded() {
 }
 
 /// `args` run by the released 0.11.2 binary (`OXID_PREV_BIN`) on `r`'s state; `None`, said,
-/// without it.
+/// without it or for another version (0.11.3 records the remote read, so it is no old writer).
 fn old(r: &Root, args: &[&str]) -> Option<std::process::Output> {
     let Ok(prev) = std::env::var("OXID_PREV_BIN") else {
         eprintln!("skipped: OXID_PREV_BIN unset (the released 0.11.2 binary)");
         return None;
     };
+    let version = std::process::Command::new(&prev)
+        .arg("version")
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&version.stdout).starts_with("oxid v0.11.2") {
+        eprintln!("skipped: OXID_PREV_BIN is not oxid 0.11.2 (it records nothing of the read)");
+        return None;
+    }
     let mut cmd = std::process::Command::new(&prev);
     cmd.current_dir(&r.dir)
         .args(["-c", ".", "-w", r.state.to_str().unwrap()])

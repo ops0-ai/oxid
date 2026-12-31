@@ -63,6 +63,22 @@ show an auditor. Each section links to the details.
   secret in `output`'s diff (`- p = "old" ... -> (known after apply)`), as OpenTofu 1.11.5 does.
   Rotating a secret through such a copy prints the old one in the plan: keep plans of such
   changes out of shared CI logs.
+- `oxid migration verify` runs OpenTofu and oxid plans with refresh: data sources, provider reads
+  and provider functions run with this environment's credentials, so run it with read-only cloud
+  credentials and on a checkout you trust. It works in an owner-only temporary directory
+  (`$TMPDIR/oxid-verify-<random>`, removed at the end unless `-keep`, and by a later verify after
+  24 hours when a verify is killed; a `-keep` directory is never removed: delete it yourself)
+  holding a copy of the
+  configuration and the state; the reference gets oxid's environment without oxid's secrets
+  (`OXID_STATE_*`, database URLs), without `TF_CLI_ARGS*`, `TF_DATA_DIR` and `TF_LOG*`, and with
+  its backend replaced by a local one in that directory, so it never reads or writes the old
+  backend. The downloaded reference is checked against a SHA-256 built into oxid; agent mode
+  accepts only that download. Reports mask sensitive values.
+- Saved plans (0.11.4) hold no plain hash of a variable value: values are committed with
+  HMAC-SHA-256 under a key per workspace, derived from the data key with encryption on, or kept
+  in `<database>.plan-keys/` (SQLite, owner-only) or the private table `plan_keys` (PostgreSQL).
+  Whoever holds that key file, or a CI artifact of `.oxid/`, can make plan files this workspace
+  accepts: keep it as private as the database. See [saved plans](commands.md#saved-plans).
 - Modules are trusted code, as in OpenTofu: a module's `terraform_remote_state` can name its own
   endpoints (an `azurerm` `metadata_host`, an `s3` endpoint), and the credentials in the
   environment (`ARM_*`, AWS's) are sent there. Review modules before you use them.

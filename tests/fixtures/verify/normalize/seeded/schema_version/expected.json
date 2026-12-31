@@ -1,0 +1,13 @@
+[
+  {
+    "oxid": {
+      "planned": 1,
+      "prior": null
+    },
+    "reference": {
+      "planned": 0,
+      "prior": null
+    },
+    "schema_version": "terraform_data.t"
+  }
+]

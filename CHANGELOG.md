@@ -1,5 +1,240 @@
 # Changelog
 
+## v0.11.4-rc.1 (2026-12-30, pre-release)
+
+Migration and trust. `oxid migration` moves a Terraform or OpenTofu workspace to oxid in recorded
+steps (assess, verify against OpenTofu, freeze, cut over, hand back), each refused when its
+precondition fails, and never writes to the old backend. A killed run's unknown provider
+operations are quarantined until a person reconciles them, saved plans use keyed commitments, and
+a newer oxid's database can be opened read-only. No numbered schema migration: 0.11.3 and 0.11.4
+runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.11.4 first; read
+"Changed" before upgrading, and [upgrading from 0.11.3](docs/migrating.md#upgrading-from-oxid-0113).
+
+### Changed
+
+- Behaviour change: on PostgreSQL the read-only commands (`plan`, `show`, `query`, `output`,
+  `history`, `drift`, `blast-radius`, `state list`, `state show`, `workspace list`, `state pending
+  inspect`, and `migration assess`, `verify` and `status`) run no DDL.
+  On a pending numbered migration they refuse with `migration_required`, naming `oxid state
+  migrate`, instead of applying it; write functions older than this oxid's alone do not stop them.
+- Behaviour change: on PostgreSQL the first 0.11.4 write to a database whose write functions are
+  still version 3 is refused (`migration_required`) for every login that may not install them:
+  after `setup-roles`, every writer that is not a member of the owner role; before it, every
+  login that does not own oxid's tables. Run `oxid state migrate` with 0.11.4 once, as the owner,
+  at a quiet time (it creates three tables, which briefly blocks writes to `workspaces`).
+- Behaviour change: saved plans are `oxid-plan-v2`. 0.11.4 refuses a 0.11.3 plan file as an
+  unsupported format (`oxid-plan-v1`), and 0.11.3 refuses a 0.11.4 one: plan again
+  after upgrading. On SQLite without encryption, applying a plan needs the
+  `<database>.plan-keys/` directory next to the database (a CI job that carries only
+  `.oxid/oxid.db` from plan to apply must carry `.oxid/oxid.db.plan-keys/` too; without it the
+  apply is refused `saved_plan_mismatch`). On PostgreSQL `plan -out` is refused
+  (`migration_required`) until the 0.11.4 functions are installed, and a planner login needs
+  `oxid_plan_key`, which 0.11.4's `setup-roles` and `grant-writer -plan-only` grant; a plan-only
+  group made by 0.11.3's `grant-writer -plan-only` cannot `plan -out` until that runs with 0.11.4
+  (0.11.4 warns administrators).
+- Behaviour change: an update, delete, replace, move or import at an address whose provider
+  operation a dead run never finished is refused (`quarantined`) by `apply`, `destroy` and
+  `refresh`, naming `oxid state pending reconcile <address>`. Before, only a create was refused
+  there, and other changes went ahead with a warning. `destroy` also refuses over unfinished
+  creates. The refusal of an operation whose run may still be going names `oxid state unlock
+  --run <id>`, then `reconcile`, and neither names `oxid state pending clear` any more.
+- Behaviour change: a write to a workspace that was encrypted and has lost its key rows is
+  refused (`encryption_downgrade`) when a key is configured and the run history shows the
+  encryption: a succeeded `enable`, `rotate-key` or `rekey` newer than every disable, or a recent
+  run naming one of its key ids. Before, oxid warned "configured but not enabled" and wrote plain
+  text. A workspace never encrypted keeps that warning. (#101)
+- Behaviour change: a key from a key service (`aws_kms`, `gcp_kms`, `openbao`, `external`) whose
+  current row sits beside a retired one must be vouched for by the retired key, else every command
+  refuses `key_succession_unverified`, naming `oxid state encryption rekey`. This also stops a
+  rekey that 0.11.3 started and left unfinished, and a workspace after a 0.11.3 `rotate-key`,
+  which drops the voucher: rotate and rekey with 0.11.4. Passphrase keys are not checked. (#102)
+- Behaviour change: `-refresh=false` reads data sources, as OpenTofu does, so such plans now make
+  data source reads and take longer than in 0.11.3. A destroy plan with it reads none and uses
+  cached state ("Using cached state"), as OpenTofu's. The line "Skipped (no cached state, use
+  --refresh to read)" is gone. (#199)
+- Behaviour change: an `encryption` block in an override file is merged into the module's by
+  OpenTofu's rules (key providers and methods by type and name; a `state` or `plan` target takes
+  the override's `method` and `fallback`, and stays `enforced` if either sets it) instead of
+  refused. (#37)
+- Behaviour change: `plan -json`, `apply -json` and `destroy -json` write OpenTofu 1.11.5's
+  `ephemeral_action_started` and `ephemeral_action_complete` messages for each ephemeral open,
+  renew and close, and a `planned_change` with action `open` (`<address>: Plan to open`) per
+  opened instance. (#38)
+- Behaviour change: a provider error gains one cause in its chain, `provider <source>, stage
+  <stage>, retryable: yes|no`, for scripts that match on error text. With `-json` the error has
+  `details.provider_failure` (`provider`, `address`, `stage`, `retryable`, `run_id`), whatever its
+  code. `retryable` comes from the gRPC status or the transport, never from the message, and is
+  never true for an `apply` past its deadline or a provider that exited.
+- Behaviour change: `oxid init`, `oxid import tfstate` and `oxid sync` print a fidelity report on
+  stderr ("Fidelity: 42 addresses, 3 outputs, kept exactly", or a warning listing what differs
+  and the fields oxid does not keep), and their `-json` documents gain `fidelity`. It never
+  refuses unless `-strict-fidelity`. Fields oxid names but does not keep (resource identity,
+  `create_before_destroy`, `check_results`) are listed once per workspace and source, then one
+  note line on later syncs.
+- Behaviour change: `oxid init -adopt-lineage`, a bare `oxid apply -take-over` and `oxid
+  workspace delete` are refused (`migration_in_progress`) while the workspace has a migration
+  past `assessed`, naming `oxid migration cutover`, `abort` or `retire`. An `assessed` record
+  blocks nothing: a bare take-over or adopt-lineage over it aborts it, and `workspace delete`
+  deletes it with the workspace.
+- Behaviour change: 0.11.3's `oxid state setup-roles` refuses a schema 0.11.4 installed (it finds
+  functions it did not make): run `setup-roles` with 0.11.4. 0.11.3's `workspace delete` fails,
+  deleting nothing, on a workspace that has a migration record.
+- Behaviour change: on PostgreSQL every login that holds rights on `resources` gets the same
+  rights on the new table `migration_records`, which the write functions read; a login given
+  table rights by hand later needs it too (the refusal names the grant).
+- Behaviour change: the first read-write SQLite open after a run that ended uncleanly runs
+  `PRAGMA integrity_check`, once per such run (kept in `<database>.integrity-checked`), so that
+  open is slower once. A damaged file is refused with `state_corrupt` and the restore steps,
+  as is any "malformed" or "not a database" error from SQLite.
+- Behaviour change: `oxid state encryption enable`, `rotate-key` and `rekey`, and every
+  workspace migration step, record a `plan`-operation run (`provenance.details.encryption_event`,
+  `migration_event`, `migration_verify`), and every state-writing run of an encrypted workspace
+  records its key id (`provenance.details.kid`). `oxid history` and the run listings leave plan
+  runs out; `oxid migration status` and `oxid query` show them.
+- Behaviour change: `oxid query` on SQLite lists the new table `migration_records`.
+- The warning for an update over a writer a shallow or partial clone cannot check now ends "Set
+  OXID_STALE_GUARD=strict to refuse such updates now: from oxid 0.12.0 they are refused by
+  default.", and the run records it (`provenance.details.stale_guard_warning`). Give CI the full
+  history (`fetch-depth: 0`). (#59)
+
+### Added
+
+- `oxid migration`, a workspace migration (not `oxid state migrate`, which migrates oxid's own
+  schema), recorded in the table `migration_records` and in runs
+  ([guide](docs/migrating.md#6-the-guided-migration-oxid-migration)):
+  - `assess`: ready, degraded or blocked per workspace, with a versioned JSON report, from static
+    checks; `-check-credentials` adds one metadata call per backend and, for HCP Terraform, the
+    execution mode, agent pool, variable names, variable sets and run triggers (GET only, never a
+    value); `-bundle FILE` writes a masked, owner-only tar for a support request;
+  - `verify`: OpenTofu's and oxid's plans of a copy of the state, with refresh, in an owner-only
+    temporary directory, normalized and compared (`equal`, `accepted`, `differs`,
+    `inconclusive`), with accepted differences in `-accepted FILE`; the reference is OpenTofu
+    1.11.5 or 1.12.16 (`-reference-version`, downloaded and checked against a built-in SHA-256),
+    or `-reference PATH` / `OXID_REFERENCE_BIN`; the reference's backend is replaced by a local
+    one in that directory, and a configuration that would make it initialize another is refused;
+  - `freeze`, `cutover`, `status`, `reconfirm [-adopt-source]`, `handback [-cancel]`, `retire`,
+    `abort` and `bulk assess|verify|cutover -inventory FILE` (canary first). Freeze, cutover and
+    handback refuse while an oxid older than 0.11.4 ran on the workspace recently.
+  - After the cut-over oxid watches the old backend on every write, `plan`, `drift` and `status`
+    (a metadata call; `OXID_SOURCE_WATCH_TIMEOUT`, default 10 s), and refuses writes once
+    Terraform wrote it (`source_written`).
+- `oxid sync -accept-source` (end a handback whose source differs from oxid's export, a person)
+  and `oxid sync -json` (`workspace`, `updated`, `added`, `removed`, `fidelity`).
+- `-strict-fidelity` on `init`, `import tfstate` and `sync`: refuse a state with fields oxid does
+  not keep (`unsupported`, before writing), and fail when what oxid wrote differs from it.
+- `oxid state pending inspect [ADDRESS]` (reads only; agents may run it) and `oxid state pending
+  reconcile ADDRESS` with `-accept-read`, `-keep-state` or `-absent`, which reads the object back
+  and records what is true ([recovery](docs/state-and-safety.md#unfinished-operations-inspect-and-reconcile)).
+- Forward-compatible schema: a later oxid can mark a numbered migration as readable by 0.11.4,
+  which then opens that database read-only (plans and queries work; writes refused
+  `schema_too_new` with `details.mode: "read_only"`). Unknown columns read as NULL in `oxid
+  query`.
+- PostgreSQL write functions version 4, keeping every version 3 function 0.11.3 calls, and the
+  tables `migration_records`, `plan_keys` and `client_sightings`.
+- Error codes `migration_in_progress`, `migration_precondition`, `source_written`,
+  `verify_reference`, `quarantined`, `encryption_downgrade`, `key_succession_unverified`,
+  `state_corrupt` and `record_changed` ([agents](docs/agents.md#error-codes-of-0114)).
+- A capability matrix ([docs/capability-matrix.md](docs/capability-matrix.md)) generated from
+  `tests/capabilities.csv`, and a test that fails on a language construct the parser reads that is
+  neither tested nor refused by name.
+- OpenTofu 1.12.16 as a second reference: the weekly corpus runs against 1.11.5 and 1.12.16, each
+  with its own baseline, and the differences are listed in
+  [compatibility](docs/compatibility.md#opentofu-112).
+- Tested backup and restore: CI restores a `VACUUM INTO` copy and a `pg_dump` (PostgreSQL 14, 16
+  and 17) over a later state and plans no changes ([backups](docs/state-and-safety.md#backups)).
+- `bench/run.sh` measures peak memory, database writes, lock wait and the error rate over
+  `BENCH_REPEAT` runs, and times `import tfstate`; `tests/e2e/evidence.sh` writes the release's
+  evidence report.
+- Every 0.10 to 0.11.3 fix in this file is mapped to the test that guards it
+  (`tests/fixtures/regressions.csv`, checked by a test), and fixes that had none have one now.
+- CI runs the upgrade tests against 0.11.3 too, runs 0.11.3 and this build on one SQLite file
+  and one PostgreSQL schema, checks 0.11.3 on version 4 functions and that plans never cross the
+  two versions, and verifies the accepted parity fixtures against OpenTofu 1.11.5 and 1.12.16.
+  (#52)
+
+### Fixed
+
+- A Google Cloud KMS call gives up after 45 seconds, the token fetch included, with
+  `encryption_key_missing` naming Google's token service or Cloud KMS; before, a stalled network
+  path could hold the command.
+- A plan whose refresh finds an object deleted lists it in the plan JSON's `resource_drift` as a
+  delete, as OpenTofu 1.11.5 does.
+- Plan JSON reports each resource's provider schema version; it said 0 for every resource, so
+  `oxid migration verify` could never pass on resources whose schema is above version 0 (an AWS VPC,
+  subnet, security group or DynamoDB table, among others).
+- A plan whose refresh finds an object changed outside oxid lists it in `resource_drift` as an
+  update, as OpenTofu does; before, only deleted objects were listed. The streamed drift and
+  `resource_drift` now compare the same objects.
+- `oxid migration reconfirm`'s `noop_plan` refusal names the addresses that differ, the source's
+  extra resources and the outputs that differ, in its text and in the `-json` details.
+- `oxid migration handback -cancel` refuses when the source holds no state, unless a person passes
+  `-source-gone-ok` (refused in agent mode); before, it warned and went ahead.
+- A verify directory kept with `-keep` is never removed by the 24-hour sweep of killed runs'
+  directories.
+- The error for a key that does not match the workspace's names `oxid state encryption rotate-key`.
+- Two `oxid migration cutover` runs at once: the second is refused (`migration_precondition`,
+  `state`) while the first may still be running, instead of redoing its final sync so that both
+  failed. A rerun after a cutover that ended waits for that process to be gone; on Windows, which
+  cannot tell, it waits out the lock time (10 minutes) since the record's last change.
+- A cutover on another host counts as running while it renews its workspace lock, which it now
+  holds through its verify too (a `sync` meanwhile waits for it), so a verify longer than the lock
+  time no longer lets a rerun in; a rerun that resumes a committed final sync waits the same way.
+  A cutover that fails before its take-over (a final sync that fails, a verify that does not pass,
+  a source written since) clears the runs it stored, so a rerun from another host does not wait
+  for it.
+- `oxid migration handback` after `oxid migration reconfirm` and an apply exports above the source
+  serial reconfirm accepted; before, it was refused unless `-force`. A handback refused because the
+  source was written leaves the record as it was; before, it moved to `hand_back_pending`.
+- `oxid migration reconfirm` saves the source's new serial only once the record moved to
+  `oxid_owned`: a reconfirm that lost a race (a handback or abort meanwhile) leaves the export
+  check on the old serial.
+
+### Security
+
+- Saved plans no longer hold a plain SHA-256 of each variable value: the configuration and
+  variable values are bound by HMAC-SHA-256 commitments, and the whole file by a MAC, under a
+  key per workspace (derived from the data key with encryption on; otherwise a random key in
+  `<database>.plan-keys/<workspace id>` on SQLite, owner-only, or the private table `plan_keys`
+  on PostgreSQL). A key file readable by others is made private with a warning; one others can
+  write is refused.
+- #101 and #102: the plaintext downgrade and the unvouched key swap above.
+- A key swap that deletes every key row and inserts one current key-service key is refused with
+  `key_succession_unverified` when the newest run's key differs and no enable, rotate-key or rekey
+  names the new key.
+- `oxid migration verify` redacts sensitive numbers and booleans in its report, not only strings.
+- #168, shipped in 0.11.2, gains a test for a plain history value written by hand in mode
+  `full`, beside the existing ones (an OpenBao redirect to plain http, a plain pending operation,
+  recovery into another workspace).
+- `oxid migration verify` gives the reference oxid's environment without oxid's secrets, the
+  CLI argument and data-directory overrides or trace logging, refuses `-keep` and a chosen
+  reference binary in agent mode, and masks sensitive values in its report. The `assess` bundle
+  masks run secrets, credential-like environment values, tokens read from files and
+  `Authorization` headers. HCP Terraform is read with GET only, and variable values are never
+  kept or printed.
+- Free text stored with a migration step (`-paused`, `-by`, `-attest`) is sanitized (control
+  characters and escapes removed, at most 512 characters), and refused when empty or when it
+  looks like a secret.
+
+### Known limits
+
+- Only OpenTofu 1.11 and 1.12 are `verify` references; Terraform is not.
+- The source watch detects a Terraform write after the cut-over on the next oxid run; it does not
+  prevent one. A 0.11.3 runner does not honour the migration's refusals; on SQLite its writes
+  during a handback go through (PostgreSQL's version 4 functions refuse them). On SQLite the
+  guard compares each runner's own clock.
+- The downgrade refusal (#101) relies on run history, which whoever can write the database can
+  delete; `enforced = true` is the defence that holds. A fresh workspace with one key row and no
+  sealed value yet can have that row swapped undetected (#102); `enforced` writes defend it.
+- `oxid migration verify` exports the state under the workspace lock, so on PostgreSQL it needs a
+  writer login. It runs provider reads and data sources with the environment's credentials: use
+  read-only ones.
+- Resource identity (#137) is not stored yet: `verify` and the 1.12 corpus leave it out of the
+  comparison, and `oxid state export` writes states without it.
+- PostgreSQL has no query view of `migration_records`; `oxid migration status` reads it.
+- Against OpenTofu 1.12, oxid still lists ephemeral resources in the plan JSON, prints 1.11's
+  text for imported resources, and names no `action_reason` where 1.12 names
+  `replace_by_triggers` ([compatibility](docs/compatibility.md#opentofu-112)).
+
 ## v0.11.3 (2026-12-28)
 
 - Behaviour change: every read of a Terraform backend (`init`, `import tfstate`, `sync`, `state export`, `apply -take-over`, the listing of its other workspaces) gives up after 60 seconds (`OXID_BACKEND_READ_TIMEOUT` changes it), the S3 SDK's retries and a pg connect included, naming the backend and its endpoint without credentials. Before, an s3 or pg backend that accepted the connection and never answered held the command forever. The gcs, http, remote and azurerm readers' HTTP timeout follows it, 5 seconds later, so a stalled read ends with that message too (before, at the default 60 seconds, the client's "error sending request" came first); cloud credential and key service requests keep their 60 seconds, and an invalid `OXID_BACKEND_READ_TIMEOUT` is warned of once. (#192)

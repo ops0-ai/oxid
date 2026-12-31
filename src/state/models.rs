@@ -725,6 +725,8 @@ pub struct ImportResult {
     pub imported: usize,
     pub skipped: usize,
     pub warnings: Vec<String>,
+    /// What the import wrote, for the fidelity report (design 0010, 7).
+    pub written: Written,
 }
 
 #[derive(Debug, Clone)]
@@ -732,6 +734,78 @@ pub struct SyncResult {
     pub updated: usize,
     pub added: usize,
     pub removed: usize,
+    /// What the sync wrote, for the fidelity report (design 0010, 7).
+    pub written: Written,
+}
+
+/// The rows, root outputs and deposed journal rows an import or sync wrote, built inside its
+/// transaction, so the fidelity report needs no second read or lock (design 0010, 7).
+#[derive(Debug, Clone, Default)]
+pub struct Written {
+    pub rows: Vec<ResourceState>,
+    pub outputs: Vec<OutputValue>,
+    pub deposed: Vec<PendingOp>,
+}
+
+// ─── Workspace migrations (design 0010) ─────────────────────────────────────
+
+/// A row of the `migration_records` side table (design 0010, 5.1): JSON columns as stored,
+/// times as RFC 3339.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MigrationRecordRow {
+    /// The migration id (a UUID).
+    pub id: String,
+    pub workspace_id: String,
+    /// A `migration::record::MigrationState`, as stored.
+    pub state: String,
+    /// Until aborted, `source_owned` or retired.
+    pub active: bool,
+    /// The source fingerprints by step (design 0010, 5.6).
+    pub source_json: String,
+    /// `{by, at, paused}` once `source_frozen`.
+    pub attestation_json: Option<String>,
+    /// The last verify: `{run_id, at, serial, result, report_sha256}`, and the stored run ids.
+    pub verify_json: Option<String>,
+    /// The plan-operation run of the newest event.
+    pub last_event_run_id: Option<String>,
+    pub last_event_at: String,
+    pub created_at: String,
+    /// Any put.
+    pub updated_at: String,
+    /// The last put that changed `state` (the commit guard's cut-off).
+    pub state_changed_at: String,
+    /// Compare and set.
+    pub version: i64,
+}
+
+/// The runs of one oxid version on one host in a workspace (design 0010, 5.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerSeen {
+    pub oxid_version: Option<String>,
+    pub hostname: Option<String>,
+    pub holder: Option<String>,
+    pub last_started_at: String,
+    pub runs: i64,
+}
+
+/// A write by an older oxid, noted by PostgreSQL's write functions (`client_sightings`,
+/// design 0010, 5.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientSighting {
+    pub db_user: String,
+    /// The `oxid.client` setting it wrote with (none: older than 0.11.4).
+    pub client: Option<String>,
+    pub last_seen: String,
+}
+
+/// The newest succeeded encryption event of a workspace (design 0010, 12.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncryptionEvent {
+    /// `enable`, `rotate-key`, `rekey` or a disable.
+    pub kind: String,
+    pub kid: Option<String>,
+    pub run_id: String,
+    pub at: String,
 }
 
 /// A snapshot of a resource change for audit history.

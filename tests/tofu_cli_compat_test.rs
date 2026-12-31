@@ -114,6 +114,41 @@ fn usage_errors_exit_1_and_unknown_flags_are_refused() {
     assert!(text(&o).contains("Error handling -chdir option"));
 }
 
+/// Typos next to the commands 0.11.4 adds (`migration`, `state pending inspect`) get clap's tip,
+/// as every visible command's do (`oxid pla` names `plan`); a new command refuses another's
+/// flags as any command does.
+#[test]
+fn hidden_commands_change_no_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let stderr = |args: &[&str]| {
+        let o = oxid(d, args);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(o.stdout.is_empty(), "{}", text(&o));
+        // clap names the binary as invoked: `oxid.exe` on Windows.
+        String::from_utf8_lossy(&o.stderr).replace("oxid.exe", "oxid")
+    };
+    assert_eq!(
+        stderr(&["migrate"]),
+        "error: unrecognized subcommand 'migrate'\n\n  tip: a similar subcommand exists: \
+         'migration'\n\nUsage: oxid [OPTIONS] <COMMAND>\n\nFor more information, try \
+         '--help'.\n"
+    );
+    assert_eq!(
+        stderr(&["state", "pending", "inspec"]),
+        "error: unrecognized subcommand 'inspec'\n\n  tip: a similar subcommand exists: \
+         'inspect'\n\nUsage: oxid state pending [OPTIONS] <COMMAND>\n\nFor more \
+         information, try '--help'.\n"
+    );
+    // `-cancel` is `migration handback`'s, not `freeze`'s: refused as another visible
+    // command's flag is (`oxid plan -lockfile=x`), by clap.
+    let t = stderr(&["migration", "freeze", "-cancel"]);
+    assert!(
+        t.starts_with("error: unexpected argument '--cancel' found"),
+        "{t}"
+    );
+}
+
 #[test]
 fn tofu_flags_are_accepted() {
     let dir = project();

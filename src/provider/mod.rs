@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod failure;
 pub mod install;
 pub mod lockfile;
 pub mod manager;

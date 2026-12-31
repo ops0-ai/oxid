@@ -43,7 +43,16 @@ the ported tests above do; small each, but each needs a Windows run to check):
 | `hardening_sec_test`: `azure_cli_gets_no_oxid_secrets`, `azure_cli_calls_are_bounded` (helper `plan_with_az`) | `az` stubbed by a shell script (`exec sleep`, `exec yes`); on Windows oxid runs `az.cmd`, so an `az.cmd` stub would do for the first, a hang and an endless writer for the second. |
 | `hardening_sec2_test`: `local_exec_output_is_bounded` | `head -c 8000000 /dev/zero \| tr`; needs a PowerShell `interpreter`. |
 | `telemetry_test`: `test_tf_log_keeps_provider_stderr_quiet_without_tf_log_provider` | Shell-script stub provider (`echo >&2`, `sleep 2`); a `.cmd` stub as in `provider_env_test` with `ping -n 3 127.0.0.1` for the sleep. |
+| `migration_cutover_test`: `a_write_during_verify_is_not_recorded`, `a_stray_sync_is_never_taken_over` | verify's reference is a `/bin/sh` wrapper that runs `oxid sync` before `exec`ing tofu; a port needs a `.cmd` wrapper. |
 | `cli_regressions_test`: `gitignore_hint_does_not_run_the_repositorys_fsmonitor`; `module_install_test`: `test_git_fetch_runs_no_fsmonitor` | The `core.fsmonitor` hook is a shell script; git for Windows runs hooks through its own `sh`, so a port may work as it is but needs checking. |
+
+Same-host reaping of a killed run (Windows does not tell a dead holder's process apart; its
+locks and runs wait out the lease there):
+
+| Test | Reason |
+|---|---|
+| `backup_restore_test`: `integrity_check_after_a_reaped_crash` | The killed apply is reaped (`crashed`) by the next one. |
+| `plan_v2_test`: the killed-rekey half of `encrypted_plans_follow_the_data_key_*` | The plan after the killed rekey needs its locks reaped; the first half runs on Windows. |
 
 File modes, symbolic links and devices:
 

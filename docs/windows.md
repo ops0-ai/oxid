@@ -47,6 +47,19 @@ the file as downloaded from the internet.
 | Module downloads | Credentials from `%USERPROFILE%\_netrc` (or `NETRC`). A symlink in a module archive is extracted as a copy of the file it names (inside the package). |
 | Path functions | `pathexpand` uses `HOME`, then `USERPROFILE`. `abspath` and `path.cwd` return `/`-separated paths, `dirname` and `pathexpand` `\`-separated ones, and `basename` and `dirname` take both separators, as OpenTofu on Windows does. |
 
+## Migration and saved plans (0.11.4)
+
+`oxid migration assess`, `verify` and the saved-plan key file work on Windows, with these limits:
+
+- `oxid migration verify -reference-version` downloads the pinned OpenTofu for windows amd64.
+  Its temporary directory and the plan key file next to the database
+  (`.oxid\oxid.db.plan-keys\`) are created with an owner-only access list; oxid cannot check
+  the permissions of an existing one on Windows, as it does on Unix.
+- `verify` copies the configuration tree into the temporary directory: a deep module tree can
+  pass the 260-character path limit, and the copy then fails, unless long paths are enabled.
+- The end-to-end scripts (`tests/e2e/*.sh`, `verify_fixtures.sh` among them) do not run on
+  Windows.
+
 ## Tests
 
 CI runs `cargo clippy` and `cargo test --all-features` on `windows-latest` with PostgreSQL and

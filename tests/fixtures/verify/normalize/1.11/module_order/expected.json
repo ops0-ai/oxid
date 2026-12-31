@@ -1,0 +1,51 @@
+{
+  "errored": false,
+  "output_changes": {},
+  "resource_changes": {
+    "module.a.null_resource.x": {
+      "address": "module.a.null_resource.x",
+      "change": {
+        "actions": [
+          "no-op"
+        ],
+        "after": {
+          "id": "a"
+        },
+        "before": {
+          "id": "a"
+        }
+      },
+      "mode": "managed",
+      "provider_name": "hashicorp/null",
+      "type": "null_resource"
+    },
+    "module.b.null_resource.x": {
+      "address": "module.b.null_resource.x",
+      "change": {
+        "actions": [
+          "no-op"
+        ],
+        "after": {
+          "id": "b"
+        },
+        "before": {
+          "id": "b"
+        }
+      },
+      "mode": "managed",
+      "provider_name": "hashicorp/null",
+      "type": "null_resource"
+    }
+  },
+  "resource_drift": {},
+  "schema_versions": {
+    "module.a.null_resource.x": {
+      "planned": 0,
+      "prior": 0
+    },
+    "module.b.null_resource.x": {
+      "planned": 0,
+      "prior": 0
+    }
+  }
+}

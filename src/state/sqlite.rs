@@ -11,16 +11,20 @@ use super::crypto::{self, KeyCache, KeyRow, Reseal, ResealReport};
 use super::error::{CommitUnknown, Refused, StateError};
 use super::keys;
 use super::lock::{find_lock_conflict, lock_expiry, normalize_lock_addresses};
-use super::migration;
+use super::migration::{self, SchemaAccess};
 use super::models::*;
+use super::side_tables;
+use super::sqlite_integrity;
 
 /// SQLite-backed state store for local development and single-user workflows (on a local
 /// disk: a network file system can stall every call).
 pub struct SqliteBackend {
-    conn: Arc<Mutex<Connection>>,
+    pub(super) conn: Arc<Mutex<Connection>>,
     keys: KeyCache,
     /// The database file (none in memory): lock renewals open their own connection to it.
     path: Option<String>,
+    /// What the last migrate found this oxid may do (design 0010, 4.2).
+    access: Arc<Mutex<SchemaAccess>>,
 }
 
 impl SqliteBackend {
@@ -63,13 +67,17 @@ impl SqliteBackend {
                 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                done => break done?,
+                done => {
+                    break done
+                        .map_err(|e| sqlite_integrity::refuse_corrupt(e.into(), Some(db_path)))?
+                }
             }
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             keys: KeyCache::default(),
             path: Some(db_path.to_string()),
+            access: Arc::new(Mutex::new(SchemaAccess::ReadWrite)),
         })
     }
 
@@ -81,11 +89,20 @@ impl SqliteBackend {
             conn: Arc::new(Mutex::new(conn)),
             keys: KeyCache::default(),
             path: None,
+            access: Arc::new(Mutex::new(SchemaAccess::ReadWrite)),
         })
     }
 
-    fn now() -> String {
+    pub(super) fn now() -> String {
         chrono::Utc::now().to_rfc3339()
+    }
+
+    /// Fails `schema_too_new` when a newer oxid's migration lets this one only read.
+    fn writable(&self) -> Result<()> {
+        self.access
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refuse_write()
     }
 
     /// Run `f` on the connection on a blocking thread, one call at a time: a file system that
@@ -93,7 +110,7 @@ impl SqliteBackend {
     /// fires). A call that panicked leaves the connection usable (its transaction rolled back
     /// as it unwound): the poisoned lock is taken over. A caller that stops waiting (a
     /// timeout) does not stop the call.
-    async fn call<T: Send + 'static>(
+    pub(super) async fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -103,7 +120,7 @@ impl SqliteBackend {
         })
         .await;
         match ran {
-            Ok(r) => r,
+            Ok(r) => r.map_err(|e| sqlite_integrity::refuse_corrupt(e, self.path.as_deref())),
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => Err(anyhow::anyhow!(
                 "the state database call was cancelled: {e}"
@@ -210,14 +227,39 @@ impl SqliteBackend {
 impl StateBackend for SqliteBackend {
     // ─── Initialization ─────────────────────────────────────────────────────
 
+    async fn initialize(&self) -> Result<()> {
+        self.migrate(false).await?;
+        let Some(path) = self.path.clone().filter(|_| self.writable().is_ok()) else {
+            return Ok(());
+        };
+        self.call(move |conn| sqlite_integrity::check_after_crash(conn, &path))
+            .await
+    }
+
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>> {
-        self.call(move |conn| migration::migrate_sqlite(conn, dry_run))
+        let (pending, access) = self
+            .call(move |conn| migration::migrate_sqlite_access(conn, dry_run))
+            .await?;
+        *self.access.lock().unwrap_or_else(PoisonError::into_inner) = access;
+        Ok(pending)
+    }
+
+    fn schema_access(&self) -> SchemaAccess {
+        self.access
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn integrity_check(&self) -> Result<Vec<String>> {
+        self.call(|conn| sqlite_integrity::quick_problems(conn))
             .await
     }
 
     // ─── Workspace Operations ───────────────────────────────────────────────
 
     async fn create_workspace(&self, name: &str) -> Result<String> {
+        self.writable()?;
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now();
         let name = name.to_string();
@@ -269,9 +311,40 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn delete_workspace(&self, name: &str) -> Result<()> {
+        self.writable()?;
         let name = name.to_string();
         self.call(move |conn| {
-            conn.execute("DELETE FROM workspaces WHERE name = ?1", params![name])?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Its records go with it, unless a migration past `assessed` is under way (their
+            // foreign key restricts the delete otherwise; design 0010, 5.1).
+            if has_table(&tx, "migration_records")? {
+                let active: Option<String> = tx
+                    .query_row(
+                        "SELECT r.state FROM migration_records r JOIN workspaces w
+                           ON w.id = r.workspace_id
+                         WHERE w.name = ?1 AND r.active = 1 AND r.state <> 'assessed'",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(state) = active {
+                    return Err(Refused::error(
+                        "migration_in_progress",
+                        format!(
+                            "Workspace {name} is being migrated ({state}): finish or abort the \
+                             migration (`oxid migration status`) before deleting it. Nothing was \
+                             deleted."
+                        ),
+                    ));
+                }
+                tx.execute(
+                    "DELETE FROM migration_records
+                     WHERE workspace_id IN (SELECT id FROM workspaces WHERE name = ?1)",
+                    params![name],
+                )?;
+            }
+            tx.execute("DELETE FROM workspaces WHERE name = ?1", params![name])?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -284,6 +357,7 @@ impl StateBackend for SqliteBackend {
         only_if: Option<&str>,
         fence: &str,
     ) -> Result<bool> {
+        self.writable()?;
         let (ws, pin, only_if) = (
             workspace_id.to_string(),
             pin.cloned(),
@@ -293,6 +367,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             let n = tx.execute(
                 "UPDATE workspaces SET pin_commit = ?1, pin_tree = ?2, pin_advance = ?3, updated_at = ?4
                  WHERE id = ?5 AND (?6 IS NULL OR (pin_commit = ?6 AND pin_advance))",
@@ -318,6 +393,7 @@ impl StateBackend for SqliteBackend {
         serial: i64,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let (ws, lineage, fence) = (
             workspace_id.to_string(),
             lineage.to_string(),
@@ -326,6 +402,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             tx.execute(
                 "UPDATE workspaces SET lineage = COALESCE(NULLIF(?1, ''), lineage), serial = MAX(serial, ?2), updated_at = ?3
                  WHERE id = ?4",
@@ -560,6 +637,7 @@ impl StateBackend for SqliteBackend {
         depends_on: &[(String, String)],
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let (resource_id, depends_on) = (resource_id.to_string(), depends_on.to_vec());
         let fence = fence.to_string();
         self.call(move |conn| {
@@ -573,6 +651,7 @@ impl StateBackend for SqliteBackend {
                 .optional()?
                 .with_context(|| format!("No resource {resource_id} in state"))?;
             check_fence(&tx, &fence, [(target.0.as_str(), target.1.as_str())])?;
+            side_tables::sqlite_guard(&tx, target.0.as_str(), None, &fence)?;
             tx.execute(
                 "DELETE FROM resource_dependencies WHERE resource_id = ?1",
                 params![resource_id],
@@ -627,6 +706,7 @@ impl StateBackend for SqliteBackend {
         workspace_id: &str,
         info: &LockInfo,
     ) -> Result<Lock> {
+        self.writable()?;
         let mut locks = self
             .acquire_locks_inner(
                 workspace_id,
@@ -641,6 +721,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn release_lock(&self, lock_id: &str) -> Result<()> {
+        self.writable()?;
         let lock_id = lock_id.to_string();
         self.call(move |conn| {
             let rows = conn.execute(
@@ -656,6 +737,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn force_unlock(&self, address: &str, workspace_id: &str) -> Result<bool> {
+        self.writable()?;
         let (address, ws) = (address.to_string(), workspace_id.to_string());
         self.call(move |conn| {
             let removed = conn.execute(
@@ -670,21 +752,15 @@ impl StateBackend for SqliteBackend {
     async fn is_locked(&self, address: &str, workspace_id: &str) -> Result<Option<Lock>> {
         let (address, ws) = (address.to_string(), workspace_id.to_string());
         self.call(move |conn| {
-            let now = Self::now();
-
-            // Clean expired locks
-            conn.execute(
-                "DELETE FROM resource_locks
-                 WHERE workspace_id = ?1 AND expires_at IS NOT NULL AND expires_at < ?2",
-                params![ws, now],
-            )?;
-
+            // A read, as PostgreSQL's: an expired lock is not a lock (taking one reclaims it), and
+            // nothing is deleted, so it works on a database this oxid may only read.
             let mut stmt = conn.prepare(
                 "SELECT resource_address, workspace_id, locked_at, locked_by, lock_id, operation, expires_at, info
-                 FROM resource_locks WHERE resource_address = ?1 AND workspace_id = ?2",
+                 FROM resource_locks WHERE resource_address = ?1 AND workspace_id = ?2
+                   AND (expires_at IS NULL OR expires_at >= ?3)",
             )?;
             let result = stmt
-                .query_row(params![address, ws], |row| {
+                .query_row(params![address, ws, Self::now()], |row| {
                     Ok(Lock {
                         resource_address: row.get(0)?,
                         workspace_id: row.get(1)?,
@@ -709,6 +785,7 @@ impl StateBackend for SqliteBackend {
         holder: &str,
         ttl_secs: u64,
     ) -> Result<Vec<Lock>> {
+        self.writable()?;
         let locks = self
             .acquire_locks_inner(workspace_id, addresses, holder, "run", None, Some(ttl_secs))
             .await;
@@ -718,6 +795,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn release_locks(&self, lock_ids: &[String]) -> Result<()> {
+        self.writable()?;
         let lock_ids = lock_ids.to_vec();
         self.call(move |conn| {
             let tx = conn.transaction()?;
@@ -731,6 +809,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn renew_locks(&self, lock_ids: &[String], ttl_secs: u64) -> Result<()> {
+        self.writable()?;
         // A TTL with no expiry (0, out of range) would turn the locks permanent: refused.
         let expires_at = lock_expiry(chrono::Utc::now(), Some(ttl_secs))
             .with_context(|| format!("invalid lock TTL {ttl_secs}s for a renewal"))?
@@ -803,6 +882,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn release_holder(&self, workspace_id: &str, holder: &str) -> Result<usize> {
+        self.writable()?;
         let (ws, holder) = (workspace_id.to_string(), holder.to_string());
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1037,12 +1117,14 @@ impl StateBackend for SqliteBackend {
         expected_version: Option<i64>,
         fence: &str,
     ) -> Result<i64> {
+        self.writable()?;
         let k = keys::write_keys(self, &r.workspace_id).await?;
         let r = crypto::seal_resource(k.as_deref(), r)?.into_owned();
         let fence = fence.to_string();
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(r.workspace_id.as_str(), r.address.as_str())])?;
+            side_tables::sqlite_guard(&tx, r.workspace_id.as_str(), None, &fence)?;
             let version = upsert_checked(&tx, &r, expected_version)?;
             tx.commit()?;
             Ok(version)
@@ -1057,6 +1139,7 @@ impl StateBackend for SqliteBackend {
         expected_version: i64,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let (ws, address, fence) = (
             workspace_id.to_string(),
             address.to_string(),
@@ -1065,6 +1148,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             delete_checked(&tx, &ws, &address, expected_version)?;
             tx.commit()?;
             Ok(())
@@ -1078,6 +1162,7 @@ impl StateBackend for SqliteBackend {
         moves: &[Move],
         fence: &str,
     ) -> Result<Vec<i64>> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         let (ws, moves, fence) = (workspace_id.to_string(), moves.to_vec(), fence.to_string());
         self.call(move |conn| {
@@ -1086,6 +1171,7 @@ impl StateBackend for SqliteBackend {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let targets = moves.iter().flat_map(|m| [m.from.as_str(), m.to.as_str()]);
             check_fence(&tx, &fence, targets.map(|a| (workspace_id, a)))?;
+            side_tables::sqlite_guard(&tx, workspace_id, None, &fence)?;
             let mut versions = Vec::with_capacity(moves.len());
             for m in &moves {
                 let (module_path, resource_name, index_key) = move_target(&m.to)?;
@@ -1175,6 +1261,7 @@ impl StateBackend for SqliteBackend {
     // ─── Intent journal ─────────────────────────────────────────────────────
 
     async fn add_pending_op(&self, op: &PendingOp, fence: &str) -> Result<()> {
+        self.writable()?;
         let k = keys::write_keys(self, &op.workspace_id).await?;
         let op = crypto::seal_op(k.as_deref(), op)?.into_owned();
         let fence = fence.to_string();
@@ -1185,6 +1272,7 @@ impl StateBackend for SqliteBackend {
                 &fence,
                 [(op.workspace_id.as_str(), op.address.as_str())],
             )?;
+            side_tables::sqlite_guard(&tx, op.workspace_id.as_str(), op.run_id.as_deref(), &fence)?;
             insert_pending_op(&tx, &op)?;
             tx.commit()?;
             Ok(())
@@ -1224,6 +1312,7 @@ impl StateBackend for SqliteBackend {
         all: bool,
         fence: &str,
     ) -> Result<usize> {
+        self.writable()?;
         let (ws, address, fence) = (
             workspace_id.to_string(),
             address.to_string(),
@@ -1232,6 +1321,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            // No migration guard: journal clears are exempt (design 0010, 5.3).
             let n = tx.execute(
                 "DELETE FROM pending_ops WHERE workspace_id = ?1 AND address = ?2
                    AND (?3 OR action NOT IN ('deposed', 'replace-destroy'))",
@@ -1244,6 +1334,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn remove_pending_op(&self, id: &str, fence: &str) -> Result<()> {
+        self.writable()?;
         let (id, fence) = (id.to_string(), fence.to_string());
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1257,6 +1348,7 @@ impl StateBackend for SqliteBackend {
             // Gone: nothing to remove.
             if let Some((ws, address)) = target {
                 check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+                // No migration guard: journal clears are exempt (design 0010, 5.3).
                 tx.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])?;
             }
             tx.commit()?;
@@ -1266,6 +1358,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn commit_change(&self, c: &ChangeCommit<'_>, fence: &str) -> Result<Option<i64>> {
+        self.writable()?;
         let sealed = keys::seal_batch(self, &[BatchWrite::Change(*c)]).await?;
         let c = OwnedWrite::all(&[BatchWrite::Change(crypto::sealed_commit(&sealed[0], c))]);
         let fence = fence.to_string();
@@ -1275,6 +1368,7 @@ impl StateBackend for SqliteBackend {
             };
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(c.workspace_id, c.address)])?;
+            side_tables::sqlite_guard(&tx, c.workspace_id, c.run_id, &fence)?;
             let version = write_change(&tx, &c)?;
             tx.commit()?;
             Ok(version)
@@ -1287,13 +1381,27 @@ impl StateBackend for SqliteBackend {
         writes: &[BatchWrite<'_>],
         fence: &str,
     ) -> Result<Vec<Option<i64>>> {
+        self.writable()?;
         let sealed = keys::seal_batch(self, writes).await?;
         let writes = OwnedWrite::all(&crypto::sealed_batch(&sealed, writes));
         let fence = fence.to_string();
         self.call(move |conn| {
             let writes: Vec<BatchWrite<'_>> = writes.iter().map(OwnedWrite::borrow).collect();
+            // The guard checks one workspace: the first write's (as PostgreSQL's).
+            let ws = writes.first().map(|w| w.target().0);
+            anyhow::ensure!(
+                writes.iter().all(|w| Some(w.target().0) == ws),
+                "a state batch writes one workspace"
+            );
+            let run_id = writes.iter().find_map(|w| match w {
+                BatchWrite::Change(c) => c.run_id,
+                BatchWrite::Journal(_) => None,
+            });
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, writes.iter().map(BatchWrite::target))?;
+            if let Some(ws) = ws {
+                side_tables::sqlite_guard(&tx, ws, run_id, &fence)?;
+            }
             let mut out = Vec::with_capacity(writes.len());
             for w in &writes {
                 out.push(match w {
@@ -1318,6 +1426,7 @@ impl StateBackend for SqliteBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<Vec<String>> {
+        self.writable()?;
         let (from, to) = provider_pair(from, to)?;
         let (ws, run_id, fence) = (
             workspace_id.to_string(),
@@ -1344,6 +1453,7 @@ impl StateBackend for SqliteBackend {
                 &fence,
                 changes.iter().map(|(a, ..)| (workspace_id, a.as_str())),
             )?;
+            side_tables::sqlite_guard(&tx, workspace_id, run_id.as_deref(), &fence)?;
             if changes.is_empty() {
                 return Ok(vec![]);
             }
@@ -1381,11 +1491,13 @@ impl StateBackend for SqliteBackend {
         to: &str,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let (ws, address) = (workspace_id.to_string(), address.to_string());
         let (from, to, fence) = (from.to_string(), to.to_string(), fence.to_string());
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), None, &fence)?;
             let n = tx.execute(
                 "UPDATE resources SET provider_source = ?1, version = version + 1, updated_at = ?2
                  WHERE workspace_id = ?3 AND address = ?4 AND provider_source = ?5",
@@ -1422,6 +1534,7 @@ impl StateBackend for SqliteBackend {
         output_type: Option<&str>,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         // Without one given, the type an import stored is kept while the value stays the
         // same (compared in plain text: sealed values never compare equal).
@@ -1446,6 +1559,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             conn.execute(
                 "INSERT INTO resource_outputs (id, workspace_id, module_path, output_name, output_value, sensitive, output_type)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1533,6 +1647,7 @@ impl StateBackend for SqliteBackend {
         keep: &[String],
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let keep = serde_json::to_string(keep)?;
         let (ws, module_path, fence) = (
             workspace_id.to_string(),
@@ -1542,6 +1657,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             let n = conn.execute(
                 "DELETE FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2
                    AND output_name NOT IN (SELECT value FROM json_each(?3))",
@@ -1575,6 +1691,7 @@ impl StateBackend for SqliteBackend {
         fence: &str,
         serial: i64,
     ) -> Result<bool> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         let sealed = outputs
             .iter()
@@ -1590,6 +1707,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             let now: i64 = conn.query_row(
                 "SELECT serial FROM workspaces WHERE id = ?1",
                 params![ws],
@@ -1628,6 +1746,7 @@ impl StateBackend for SqliteBackend {
         module_path: &str,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let (ws, module_path, fence) = (
             workspace_id.to_string(),
             module_path.to_string(),
@@ -1636,6 +1755,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |guard| {
             let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_workspace_fence(&conn, &ws, &fence)?;
+            side_tables::sqlite_guard(&conn, &ws, None, &fence)?;
             conn.execute(
                 "DELETE FROM resource_outputs WHERE workspace_id = ?1 AND module_path = ?2",
                 params![ws, module_path],
@@ -1649,21 +1769,25 @@ impl StateBackend for SqliteBackend {
 
     // ─── Runs ───────────────────────────────────────────────────────────────
 
-    async fn start_run(
+    async fn start_run_with_id(
         &self,
         workspace_id: &str,
+        run_id: &str,
         operation: &str,
         resources_planned: i32,
         provenance: &RunProvenance,
     ) -> Result<String> {
-        let (ws, operation, provenance) = (
+        self.writable()?;
+        let (ws, run_id, operation, provenance) = (
             workspace_id.to_string(),
+            run_id.to_string(),
             operation.to_string(),
             provenance.clone(),
         );
         self.call(move |conn| {
             Ok(insert_run(
                 conn,
+                Some(&run_id),
                 &ws,
                 &operation,
                 run_status::RUNNING,
@@ -1684,6 +1808,7 @@ impl StateBackend for SqliteBackend {
         error_code: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<()> {
+        self.writable()?;
         let now = Self::now();
         let (run_id, status) = (run_id.to_string(), status.to_string());
         let (error_code, error_message) = (
@@ -1725,6 +1850,7 @@ impl StateBackend for SqliteBackend {
         error_code: &str,
         message: &str,
     ) -> Result<String> {
+        self.writable()?;
         let (ws, operation, provenance) = (
             workspace_id.to_string(),
             operation.to_string(),
@@ -1739,6 +1865,7 @@ impl StateBackend for SqliteBackend {
             }
             let inserted = insert_run(
                 conn,
+                None,
                 &ws,
                 &operation,
                 run_status::REFUSED,
@@ -1761,6 +1888,7 @@ impl StateBackend for SqliteBackend {
         provenance: &RunProvenance,
         resources_planned: i32,
     ) -> Result<String> {
+        self.writable()?;
         let (ws, provenance) = (workspace_id.to_string(), provenance.clone());
         self.call(move |conn| {
             // Best effort (the plan file does not need the row): one attempt, never waiting on a
@@ -1768,6 +1896,7 @@ impl StateBackend for SqliteBackend {
             conn.busy_timeout(std::time::Duration::ZERO)?;
             let inserted = insert_run(
                 conn,
+                None,
                 &ws,
                 PLAN_OPERATION,
                 run_status::SUCCEEDED,
@@ -1787,6 +1916,7 @@ impl StateBackend for SqliteBackend {
         run_id: &str,
         results: &[ResourceResult],
     ) -> Result<()> {
+        self.writable()?;
         let (run_id, results) = (run_id.to_string(), results.to_vec());
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1869,6 +1999,7 @@ impl StateBackend for SqliteBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<()> {
+        self.writable()?;
         let k = keys::write_keys(self, workspace_id).await?;
         let attributes_json = crypto::seal_history(k.as_deref(), address, attributes_json, &[])?;
         let (ws, address, action) = (
@@ -1880,6 +2011,7 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_fence(&tx, &fence, [(ws.as_str(), address.as_str())])?;
+            side_tables::sqlite_guard(&tx, ws.as_str(), run_id.as_deref(), &fence)?;
             insert_history(
                 &tx,
                 &ws,
@@ -2035,6 +2167,7 @@ impl StateBackend for SqliteBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<ImportResult> {
+        self.writable()?;
         let state = TfState::parse(state_json)?;
         let k = keys::write_keys(self, workspace_id).await?;
         // Also the workspace's stored secrets: an import evaluates no configuration.
@@ -2047,10 +2180,12 @@ impl StateBackend for SqliteBackend {
         self.call(move |conn| {
         let (workspace_id, k) = (ws.as_str(), k.as_deref());
         let (mut imported, mut skipped, mut warnings) = (0, 0, Vec::new());
+        let mut addresses = Vec::new();
         let now = Self::now();
         // One transaction: a row that fails fails the import, which then writes nothing.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_fence(&tx, &fence, [(workspace_id, WORKSPACE_LOCK_ADDRESS)])?;
+        side_tables::sqlite_guard(&tx, workspace_id, run_id.as_deref(), &fence)?;
         refuse_lineage_taken(&tx, workspace_id, &state)?;
         let rows: Vec<(String, String, String, String, String)> = tx
             .prepare(
@@ -2120,6 +2255,7 @@ impl StateBackend for SqliteBackend {
                 continue;
             }
             imported += 1;
+            addresses.push(address.clone());
             let attrs =
                 crypto::seal_history(k, &address, Some(&instance.history(&marks)?), &extra)?;
             insert_history(
@@ -2167,17 +2303,20 @@ impl StateBackend for SqliteBackend {
         for op in &mut known {
             crypto::open_op(k, op)?;
         }
-        for op in state.new_deposed_ops(workspace_id, run_id.as_deref(), &known) {
-            insert_pending_op(&tx, &*crypto::seal_op(k, &op)?)
+        let deposed = state.new_deposed_ops(workspace_id, run_id.as_deref(), &known);
+        for op in &deposed {
+            insert_pending_op(&tx, &*crypto::seal_op(k, op)?)
                 .with_context(|| format!("Failed to record the deposed object of {}", op.address))?;
         }
         bump_serial(&tx, workspace_id)?;
         adopt_lineage(&tx, workspace_id, &state, adopt)?;
+        let written = written(&tx, workspace_id, &addresses, k, &state, deposed)?;
         tx.commit()?;
         Ok(ImportResult {
             imported,
             skipped,
             warnings,
+            written,
         })
         })
         .await
@@ -2190,6 +2329,7 @@ impl StateBackend for SqliteBackend {
         run_id: Option<&str>,
         fence: &str,
     ) -> Result<SyncResult> {
+        self.writable()?;
         let state = TfState::parse(state_json)?;
         let k = keys::write_keys(self, workspace_id).await?;
         // Also the workspace's stored secrets: an import evaluates no configuration.
@@ -2210,6 +2350,7 @@ impl StateBackend for SqliteBackend {
         // One transaction: a row that fails fails the sync, which then writes nothing.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_fence(&tx, &fence, [(workspace_id, WORKSPACE_LOCK_ADDRESS)])?;
+        side_tables::sqlite_guard(&tx, workspace_id, run_id, &fence)?;
         refuse_lineage_taken(&tx, workspace_id, &state)?;
         let adopt = resource_count(&tx, workspace_id)? == 0;
         for (address, r, instance) in state.instances() {
@@ -2335,8 +2476,9 @@ impl StateBackend for SqliteBackend {
             "DELETE FROM pending_ops WHERE workspace_id = ?1 AND action = ?2",
             params![workspace_id, DEPOSED_ACTION],
         )?;
-        for op in state.deposed_ops(workspace_id, run_id) {
-            insert_pending_op(&tx, &*crypto::seal_op(k, &op)?)?;
+        let deposed = state.deposed_ops(workspace_id, run_id);
+        for op in &deposed {
+            insert_pending_op(&tx, &*crypto::seal_op(k, op)?)?;
         }
         // Rows no longer in the state file are removed.
         let stored: Vec<String> = tx
@@ -2355,11 +2497,14 @@ impl StateBackend for SqliteBackend {
         }
         bump_serial(&tx, workspace_id)?;
         adopt_lineage(&tx, workspace_id, &state, adopt)?;
+        let seen: Vec<String> = seen.into_iter().collect();
+        let written = written(&tx, workspace_id, &seen, k, &state, deposed)?;
         tx.commit()?;
         Ok(SyncResult {
             updated: added,
             added,
             removed,
+            written,
         })
         })
         .await
@@ -2373,6 +2518,7 @@ impl StateBackend for SqliteBackend {
         source: &str,
         version: &str,
     ) -> Result<String> {
+        self.writable()?;
         let id = uuid::Uuid::new_v4().to_string();
         let (ws, source, version) = (
             workspace_id.to_string(),
@@ -2405,6 +2551,58 @@ impl StateBackend for SqliteBackend {
             Ok(rows)
         })
         .await
+    }
+
+    // ─── Workspace migrations and recovery (side_tables.rs) ─────────────────
+
+    async fn migration_record(&self, workspace_id: &str) -> Result<Option<MigrationRecordRow>> {
+        self.side_migration_record(workspace_id).await
+    }
+
+    async fn put_migration_record(
+        &self,
+        row: &MigrationRecordRow,
+        expected_version: Option<i64>,
+    ) -> Result<i64> {
+        self.writable()?;
+        self.side_put_migration_record(row, expected_version).await
+    }
+
+    async fn recent_runners(&self, workspace_id: &str, since_secs: u64) -> Result<Vec<RunnerSeen>> {
+        self.side_recent_runners(workspace_id, since_secs).await
+    }
+
+    async fn older_client_seen(
+        &self,
+        workspace_id: &str,
+        since_secs: u64,
+    ) -> Result<Vec<ClientSighting>> {
+        self.side_older_client_seen(workspace_id, since_secs).await
+    }
+
+    async fn provenance_runs(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<(RunRecord, serde_json::Value)>> {
+        self.side_provenance_runs(workspace_id, key, limit).await
+    }
+
+    async fn plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>> {
+        self.side_plan_key(workspace_id).await
+    }
+
+    async fn all_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>> {
+        self.side_all_pending_ops(workspace_id).await
+    }
+
+    async fn locks_of(&self, workspace_id: &str) -> Result<Vec<Lock>> {
+        self.side_locks_of(workspace_id).await
+    }
+
+    async fn latest_encryption_event(&self, workspace_id: &str) -> Result<Option<EncryptionEvent>> {
+        self.side_latest_encryption_event(workspace_id).await
     }
 
     // ─── Encryption at rest ─────────────────────────────────────────────────
@@ -2473,7 +2671,32 @@ impl StateBackend for SqliteBackend {
         .await
     }
 
+    async fn holds_values_sealed_with(&self, workspace_id: &str, kid: &str) -> Result<bool> {
+        anyhow::ensure!(
+            kid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "a key id oxid did not make: {kid:?}"
+        );
+        let (ws, plain) = (workspace_id.to_string(), format!("oxenc:1:{kid}:%"));
+        let quoted = format!("%\"{}", plain);
+        self.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM resources WHERE workspace_id = ?1
+                        AND (attributes_json LIKE ?3 OR CAST(private AS TEXT) LIKE ?2))
+                     OR EXISTS (SELECT 1 FROM resource_history WHERE workspace_id = ?1
+                        AND attributes_json LIKE ?3)
+                     OR EXISTS (SELECT 1 FROM pending_ops WHERE workspace_id = ?1
+                        AND planned_json LIKE '\"' || ?2)
+                     OR EXISTS (SELECT 1 FROM resource_outputs WHERE workspace_id = ?1
+                        AND output_value LIKE ?2)",
+                params![ws, plain, quoted],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
     async fn put_encryption_keys(&self, current: &KeyRow, retired: &[KeyRow]) -> Result<()> {
+        self.writable()?;
         let (current, retired) = (current.clone(), retired.to_vec());
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2514,6 +2737,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn update_encryption_keys(&self, rows: &[KeyRow]) -> Result<()> {
+        self.writable()?;
         let rows = rows.to_vec();
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2537,6 +2761,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn delete_encryption_keys(&self, workspace_id: &str, kids: &[String]) -> Result<()> {
+        self.writable()?;
         let (ws, kids) = (workspace_id.to_string(), kids.to_vec());
         self.call(move |conn| {
             for kid in &kids {
@@ -2551,6 +2776,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn reseal_workspace(&self, workspace_id: &str, plan: &Reseal) -> Result<ResealReport> {
+        self.writable()?;
         let mut report = ResealReport::default();
         let mut batch = 0;
         let dry_run = plan.dry_run;
@@ -2581,6 +2807,8 @@ impl StateBackend for SqliteBackend {
                             // `oxid_reseal`: a lease lost between batches writes nothing more.
                             let holder = super::lock::process_holder();
                             check_fence(&tx, holder, [(ws.as_str(), WORKSPACE_LOCK_ADDRESS)])?;
+                            // No migration guard, as `oxid_reseal` has none (design 0010,
+                            // 4.5): a reseal changes how values are sealed, not the values.
                             tx.commit()?;
                         }
                         Ok((last, done))
@@ -2603,6 +2831,7 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn compact(&self) -> Result<bool> {
+        self.writable()?;
         self.call(|conn| {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
                 .context("Failed to compact the state database")?;
@@ -3032,13 +3261,30 @@ fn has_table(db: &Connection, table: &str) -> rusqlite::Result<bool> {
 }
 
 /// Copy `table` of `src` into `dst`: the same columns (untyped, so every value keeps its
-/// type) and, with `rows`, its rows in rowid order.
+/// type) and, with `rows`, its rows in rowid order. A table or column a newer oxid added is
+/// copied empty: this one does not know what in it to redact (design 0010, 4.3).
 // shortcut: copies whole tables into memory per query; for very large states, copy only the
 // columns and rows a query needs.
 fn copy_table(src: &Connection, dst: &Connection, table: &str, rows: bool) -> rusqlite::Result<()> {
     let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
-    let mut select = src.prepare(&format!("SELECT * FROM main.{}", quote(table)))?;
-    let columns: Vec<String> = select.column_names().map(quote).collect();
+    let names: Vec<String> = src
+        .prepare(&format!("SELECT * FROM main.{} LIMIT 0", quote(table)))?
+        .column_names()
+        .map(str::to_string)
+        .collect();
+    let read: Vec<String> = (names.iter())
+        .map(|c| match migration::known_column(table, c) {
+            true => quote(c),
+            false => format!("NULL AS {}", quote(c)),
+        })
+        .collect();
+    let mut select = src.prepare(&format!(
+        "SELECT {} FROM main.{}",
+        read.join(", "),
+        quote(table)
+    ))?;
+    let rows = rows && migration::known_table(table);
+    let columns: Vec<String> = names.iter().map(|c| quote(c)).collect();
     dst.execute_batch(&format!(
         "CREATE TABLE {} ({})",
         quote(table),
@@ -3113,6 +3359,41 @@ fn query_read_only(conn: &Connection, sql: &str) -> Result<(Vec<String>, Vec<ser
         out.push(row);
     }
     Ok((column_names, out))
+}
+
+/// What an import or sync of `state` wrote, in its transaction `tx`: the rows at `addresses` as
+/// stored and opened, the state's root outputs and the `deposed` journal rows (design 0010, 7).
+// shortcut: holds every row written in memory (a sync holds the whole state); stream them to the
+// fidelity report if states of tens of thousands of rows make that too large.
+fn written(
+    tx: &Connection,
+    workspace_id: &str,
+    addresses: &[String],
+    k: Option<&crypto::WorkspaceKeys>,
+    state: &TfState,
+    deposed: Vec<PendingOp>,
+) -> Result<Written> {
+    let mut rows: Vec<ResourceState> = tx
+        .prepare(
+            "SELECT id, workspace_id, module_path, resource_type, resource_name,
+                resource_mode, provider_source, index_key, address, status,
+                attributes_json, sensitive_attrs, schema_version, created_at, updated_at, version, private, skip_destroy,
+             config_commit, config_dirty, config_tree, config_worktree, config_hash, config_run_id
+             FROM resources WHERE workspace_id = ?1
+               AND address IN (SELECT value FROM json_each(?2)) ORDER BY address",
+        )?
+        .query_map(params![workspace_id, serde_json::to_string(addresses)?], |row| {
+            Ok(resource_from_row(row))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for row in &mut rows {
+        crypto::open_resource(k, row)?;
+    }
+    Ok(Written {
+        rows,
+        outputs: super::backend::written_outputs(workspace_id, state),
+        deposed,
+    })
 }
 
 fn resource_from_row(row: &rusqlite::Row<'_>) -> ResourceState {
@@ -3481,7 +3762,7 @@ fn insert_pending_op(conn: &Connection, op: &PendingOp) -> Result<()> {
     Ok(())
 }
 
-fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
+pub(super) fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
     Ok(PendingOp {
         id: r.get(0)?,
         workspace_id: r.get(1)?,
@@ -3496,8 +3777,12 @@ fn pending_op_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingOp> {
 /// The one INSERT of a run row, and the only write of its provenance columns (design 0006,
 /// 3.2). A run that is not `running` is recorded already completed; `refusal` is its error code
 /// and message. The JSON columns hold compact JSON text; `db_user` stays NULL.
+// The run row's fields.
+#[allow(clippy::too_many_arguments)]
 fn insert_run(
     conn: &Connection,
+    // None: a new UUID
+    id: Option<&str>,
     workspace_id: &str,
     operation: &str,
     status: &str,
@@ -3505,7 +3790,7 @@ fn insert_run(
     refusal: Option<(&str, &str)>,
     p: &RunProvenance,
 ) -> rusqlite::Result<String> {
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
     let now = SqliteBackend::now();
     let json = |v: &Option<serde_json::Value>| v.as_ref().map(|v| v.to_string());
     conn.execute(
@@ -3557,11 +3842,12 @@ fn insert_run(
     Ok(id)
 }
 
-const RUN_COLUMNS: &str = "id, workspace_id, started_at, completed_at, status, operation,
+pub(super) const RUN_COLUMNS: &str =
+    "id, workspace_id, started_at, completed_at, status, operation,
     resources_planned, resources_succeeded, resources_failed, error_message, holder, agent_id,
     error_code";
 
-fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+pub(super) fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
         id: row.get(0)?,
         workspace_id: row.get(1)?,

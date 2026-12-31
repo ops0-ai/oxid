@@ -49,6 +49,17 @@ image always check the signature or provenance of 0.10.0 and later releases.
 
 Releases before 0.10.0 have only the `.sha256` files.
 
+## How a release is approved
+
+- `main` requires a pull request whose most recent push was approved by someone other than its
+  author ("require approval of the most recent push"), so a commit pushed after the review
+  needs a new approval.
+- A release tag must be on `main`, and the release waits for a green CI run of that commit (the
+  jobs `release.yml` lists: tests on Linux, macOS, Windows and Linux arm64, PostgreSQL 14 and
+  17, the upgrade and mixed-version tests, the build and the security audit).
+- The release needs one approval, in the `release` environment, before its draft is made;
+  signing, publishing and the Homebrew update run in an environment only `v*` tags can use.
+
 ## Rebuilding a release
 
 From 0.11.3 the release archives are reproducible: the compiler is the one in

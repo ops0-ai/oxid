@@ -3,10 +3,12 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use super::crypto::{KeyCache, KeyRow, Reseal, ResealReport};
+use super::migration::SchemaAccess;
 use super::models::{
-    BatchWrite, ChangeCommit, ImportResult, Lock, LockInfo, Move, Origin, OutputValue, PendingOp,
-    Pin, RemoteReads, ResourceFilter, ResourceHistory, ResourceResult, ResourceState, Revision,
-    RunProvenance, RunRecord, RunWriter, SyncResult, Workspace,
+    BatchWrite, ChangeCommit, ClientSighting, EncryptionEvent, ImportResult, Lock, LockInfo,
+    MigrationRecordRow, Move, Origin, OutputValue, PendingOp, Pin, RemoteReads, ResourceFilter,
+    ResourceHistory, ResourceResult, ResourceState, Revision, RunProvenance, RunRecord, RunWriter,
+    RunnerSeen, SyncResult, TfState, Workspace,
 };
 
 /// Pluggable state backend trait.
@@ -32,8 +34,33 @@ pub trait StateBackend: Send + Sync {
     /// migrators, and return their versions in order (empty when the schema is current).
     /// `dry_run` returns the same versions and only reads (opening the backend may still
     /// create an empty SQLite file or PostgreSQL schema). Refuses a database written by a newer
-    /// oxid (`StateError::SchemaTooNew`).
+    /// oxid (`StateError::SchemaTooNew`) unless its marker rows let this one read it; it then
+    /// applies nothing and [`schema_access`](Self::schema_access) says whether it may write.
     async fn migrate(&self, dry_run: bool) -> Result<Vec<i64>>;
+
+    /// Open for a command that changes no state: never migrates, never makes views or a schema
+    /// (design 0010, 4.4).
+    async fn initialize_read(&self) -> Result<()> {
+        self.initialize().await
+    }
+
+    /// Whether this oxid may write the database it opened: read-only when a newer oxid's
+    /// migration allows older ones to read only (design 0010, 4.2).
+    fn schema_access(&self) -> SchemaAccess {
+        SchemaAccess::ReadWrite
+    }
+
+    /// Whether this database login may write state (a read-only PostgreSQL login may not):
+    /// a read-only command then skips its housekeeping writes (design 0010, 4.4).
+    fn may_write(&self) -> bool {
+        true
+    }
+
+    /// The SQLite file's integrity problems, as `PRAGMA quick_check` lists them (none: it is
+    /// sound; design 0010, 10.6).
+    async fn integrity_check(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 
     /// PostgreSQL: the installed and this oxid's version of the write functions when `migrate`
     /// would install them again (no migration number: see `postgres_schema`), else `None`.
@@ -444,6 +471,27 @@ pub trait StateBackend: Send + Sync {
         operation: &str,
         resources_planned: i32,
         provenance: &RunProvenance,
+    ) -> Result<String> {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.start_run_with_id(
+            workspace_id,
+            &run_id,
+            operation,
+            resources_planned,
+            provenance,
+        )
+        .await
+    }
+
+    /// [`start_run`](Self::start_run) with the run's id given (a migration's stored run ids,
+    /// design 0010, 9.1). Returns it.
+    async fn start_run_with_id(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        operation: &str,
+        resources_planned: i32,
+        provenance: &RunProvenance,
     ) -> Result<String>;
 
     /// Complete an execution run; `error_code` says why a failed (or refused) run stopped, and
@@ -569,6 +617,58 @@ pub trait StateBackend: Send + Sync {
     /// List providers for a workspace.
     async fn list_providers(&self, workspace_id: &str) -> Result<Vec<(String, String, String)>>; // (id, source, version)
 
+    // ─── Workspace migrations and recovery (design 0010) ────────────────────
+    //
+    // Implemented in `side_tables.rs` for both backends. Records, like locks and runs, are not
+    // state and take no fence: they are compare and set.
+
+    /// The workspace's active migration record (none: no migration, or none stored yet).
+    async fn migration_record(&self, workspace_id: &str) -> Result<Option<MigrationRecordRow>>;
+
+    /// Insert or update `row` only if the stored record's version is `expected_version` (`None`:
+    /// none may exist); returns the new version. Fails `record_changed` on a mismatch and
+    /// `migration_precondition` on a state change `migration::record::allowed` refuses.
+    async fn put_migration_record(
+        &self,
+        row: &MigrationRecordRow,
+        expected_version: Option<i64>,
+    ) -> Result<i64>;
+
+    /// The oxid versions and hosts that started runs in the workspace in the last `since_secs`
+    /// (design 0010, 5.5).
+    async fn recent_runners(&self, workspace_id: &str, since_secs: u64) -> Result<Vec<RunnerSeen>>;
+
+    /// PostgreSQL: writes by an older oxid the write functions noted in the last `since_secs`
+    /// (SQLite: none).
+    async fn older_client_seen(
+        &self,
+        workspace_id: &str,
+        since_secs: u64,
+    ) -> Result<Vec<ClientSighting>>;
+
+    /// The workspace's runs whose `provenance_json` has `key`, newest first, of every operation,
+    /// with that entry.
+    async fn provenance_runs(
+        &self,
+        workspace_id: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<(RunRecord, serde_json::Value)>>;
+
+    /// The workspace's plan commitment key when encryption is off (PostgreSQL, made on first
+    /// use; SQLite: none, it keeps a key file; design 0010, 12.4).
+    async fn plan_key(&self, workspace_id: &str) -> Result<Option<Vec<u8>>>;
+
+    /// Every journal row of the workspace, whoever holds a lock there (unlike
+    /// [`list_pending_ops`](Self::list_pending_ops)).
+    async fn all_pending_ops(&self, workspace_id: &str) -> Result<Vec<PendingOp>>;
+
+    /// The workspace's unexpired locks.
+    async fn locks_of(&self, workspace_id: &str) -> Result<Vec<Lock>>;
+
+    /// The workspace's newest succeeded encryption event (design 0010, 12.1).
+    async fn latest_encryption_event(&self, workspace_id: &str) -> Result<Option<EncryptionEvent>>;
+
     // ─── Encryption at rest (design 0008, section 8) ────────────────────────
 
     /// This backend's keys, unwrapped for this process (see `state::keys`).
@@ -585,6 +685,10 @@ pub trait StateBackend: Send + Sync {
     /// Whether any stored value of the workspace is sealed (`oxenc:1:`): a workspace with such
     /// values and no key row was changed by hand, and is refused.
     async fn holds_sealed_values(&self, workspace_id: &str) -> Result<bool>;
+
+    /// Whether any stored value of the workspace is sealed with key `kid` (`oxenc:1:<kid>:`):
+    /// a retired `lost_key` row vouches for nothing while one is (design 0010, 12.2).
+    async fn holds_values_sealed_with(&self, workspace_id: &str, kid: &str) -> Result<bool>;
 
     /// In one transaction: each of `retired` written over the row of its kid, then `current`
     /// inserted. Fails, writing nothing, when the workspace already has another current key.
@@ -617,4 +721,20 @@ pub trait StateBackend: Send + Sync {
     async fn pgcrypto_outputs(&self, _workspace_id: &str) -> Result<usize> {
         Ok(0)
     }
+}
+
+/// The root outputs an import or sync of `state` wrote, as plain values (design 0010, 7).
+pub(crate) fn written_outputs(workspace_id: &str, state: &TfState) -> Vec<OutputValue> {
+    (state.outputs.iter())
+        .map(|(name, output)| OutputValue {
+            id: String::new(),
+            workspace_id: workspace_id.to_string(),
+            module_path: String::new(),
+            output_name: name.clone(),
+            output_value: output.value.to_string(),
+            sensitive: output.sensitive.unwrap_or(false),
+            output_type: output.type_json(),
+            decrypt_error: None,
+        })
+        .collect()
 }

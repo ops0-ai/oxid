@@ -1,0 +1,41 @@
+{
+ "provider_schemas": {
+  "registry.opentofu.org/hashicorp/fake": {
+   "resource_schemas": {
+    "fake_thing": {
+     "block": {
+      "attributes": {
+       "id": {
+        "type": "string"
+       },
+       "tags": {
+        "type": [
+         "set",
+         "string"
+        ]
+       }
+      },
+      "block_types": {
+       "rule": {
+        "block": {
+         "attributes": {
+          "cidrs": {
+           "type": [
+            "set",
+            "string"
+           ]
+          },
+          "port": {
+           "type": "number"
+          }
+         }
+        },
+        "nesting_mode": "set"
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

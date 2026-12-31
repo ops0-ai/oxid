@@ -22,7 +22,8 @@ flowchart LR
    row with a history row, under the run's id. After a crash, the next run lists what may exist
    but is not in state.
 5. Locks are released when the run ends. A running apply renews them. A crashed run's locks are
-   taken back by the next run on the same host, and expire after 10 minutes on other hosts.
+   taken back by the next run on the same host once the dead process misses a renewal (up to
+   about 3 minutes), and expire after 10 minutes on other hosts.
 
 More: [state, guardrails and crash safety](state-and-safety.md).
 

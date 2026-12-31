@@ -40,7 +40,13 @@ claude-code-prompt.md
 *.tfstate.*
 # Corpus fixtures read by terraform_remote_state (no real state).
 !tests/e2e/corpus-local/**/*.tfstate
+# OpenTofu-encrypted state an override test imports (test passphrases only).
+!tests/fixtures/override/**/*.tfstate
+# Fidelity fixtures, one per engine version (tests/fixtures/fidelity/generate.sh).
+!tests/fixtures/fidelity/**/*.tfstate
 .terraform.lock.hcl
+# The lock file of an assess fixture (no provider installed).
+!tests/fixtures/assess/**/.terraform.lock.hcl
 
 # CDKTF Fixtures
 node_modules/

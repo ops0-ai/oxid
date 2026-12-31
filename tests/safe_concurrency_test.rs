@@ -775,8 +775,8 @@ both!(
 );
 
 /// The upgrade with the released binary itself, when `OXID_TEST_RELEASE_0_10_0` names it (the
-/// suite downloads nothing): state 0.10.0 wrote upgrades and keeps working, and 0.10.0 then
-/// refuses it as newer.
+/// suite downloads nothing): state 0.10.0 wrote upgrades (on PostgreSQL by `oxid state migrate`)
+/// and keeps working, and 0.10.0 then refuses it as newer.
 fn release_0_10_0_round_trip(db: &Db) {
     let Ok(release) = std::env::var("OXID_TEST_RELEASE_0_10_0") else {
         eprintln!(
@@ -791,6 +791,10 @@ fn release_0_10_0_round_trip(db: &Db) {
     let old = |args: &[&str]| released(&w, &release, &dir, args);
     ok(old(&["init"]));
     ok(old(&["apply", "-auto-approve"]));
+    // On PostgreSQL a plan runs no DDL: the owner migrates once, as an upgrading user would.
+    if matches!(db, Db::Pg { .. }) {
+        ok(w.run(&dir, &["state", "migrate"]));
+    }
     let o = w.run(&dir, &["plan", "-detailed-exitcode"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     write(&dir, &config(&[("kept", "0.11"), ("added", "0.11")]));
@@ -1711,7 +1715,7 @@ fn edited_plan_revision_is_ignored(db: &Db) {
     let file = old.join("p.tfplan");
     let t = fails(w.run(&old, &["apply", "p.tfplan"]));
     assert!(t.contains("does not contain the pinned commit"), "{t}");
-    // Claim the pinned commit and recompute the hash.
+    // Claim the pinned commit and recompute the hash: the body's MAC still refuses it.
     use sha2::Digest;
     let mut v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -1723,8 +1727,7 @@ fn edited_plan_revision_is_ignored(db: &Db) {
     v["body"] = body.into();
     std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
     let t = fails(w.run(&old, &["apply", "p.tfplan"]));
-    assert!(t.contains("does not contain the pinned commit"), "{t}");
-    assert_eq!(w.refused_code(&old), "pin_not_satisfied");
+    assert!(t.contains("its MAC does not check"), "{t}");
     let r = w.query(
         &main,
         "SELECT config_commit FROM resources WHERE address = 'terraform_data.r'",

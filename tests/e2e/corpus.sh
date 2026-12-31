@@ -26,13 +26,18 @@
 #   tests/e2e/corpus.sh gate BASE RESULTS    the 0.10 release gate: RESULTS (this release) against
 #                                            BASE (the 0.9.1 run); exit 1 if a threshold fails
 #   tests/e2e/corpus.sh check RESULTS [BASE] the weekly check: exit 1 if a case that is a same plan
-#                                            in BASE (default tests/e2e/corpus-baseline.csv) is
+#                                            in BASE (default: CORPUS_REFERENCE's baseline) is
 #                                            not one in RESULTS, the same-plan count is lower, or
 #                                            oxid crashed; every case needs a BASE row
 #   tests/e2e/corpus.sh selftest             checks the bucketing and the gate on made-up rows
 # Env:
 #   OXID_BIN            oxid binary (default: <repo>/target/release/oxid)
-#   TOFU_BIN            OpenTofu binary (default: tofu; 1.11.5 expected)
+#   TOFU_BIN            OpenTofu binary (default: tofu), of CORPUS_REFERENCE's version
+#   CORPUS_REFERENCE    the reference: 1.11.5 (default; baseline tests/e2e/corpus-baseline.csv) or
+#                       1.12.x (tests/e2e/corpus-baseline-1.12.csv); TOFU_BIN must be that version
+#                       1.12.x leaves resource identity out of the comparison (#137, see
+#                       reference_gaps); corpus-baseline-1.12-changes.csv lists each case whose
+#                       bucket differs from the 1.11.5 baseline, and why
 #   E2E_PROVIDER_CACHE  oxid's shared providers dir (default ~/.cache/oxid-e2e/providers)
 #   TOFU_PLUGIN_CACHE   tofu's plugin cache (default ~/.cache/oxid-e2e/tofu-plugins)
 #   CORPUS_SRC          module checkouts, kept between runs (default ~/.cache/oxid-e2e/corpus-src)
@@ -279,7 +284,36 @@ def ami_name(rx):
     except re.error:
         return None
 
-def selftest():
+BASELINES = {"1.11": "corpus-baseline.csv", "1.12": "corpus-baseline-1.12.csv"}
+
+def baseline_for(reference, d):
+    """The baseline file of CORPUS_REFERENCE (1.11.5, 1.12.x or 1.12.16)."""
+    m = re.fullmatch(r"1\.(11|12)\.(\d+|x)", reference)
+    if not m or (m.group(1) == "11" and m.group(2) != "5"):
+        raise SystemExit(f"CORPUS_REFERENCE={reference}: 1.11.5 or 1.12.x")
+    return os.path.join(d, BASELINES["1." + m.group(1)])
+
+def reference_matches(reference, version_text):
+    """Whether `tofu version`'s first line is CORPUS_REFERENCE's version."""
+    want = re.escape(reference).replace(r"x", r"\d+")
+    return re.fullmatch(rf"OpenTofu v{want}", version_text.strip()) is not None
+
+def selftest(d):
+    assert baseline_for("1.11.5", d).endswith("/corpus-baseline.csv")
+    assert baseline_for("1.12.x", d).endswith("/corpus-baseline-1.12.csv")
+    assert baseline_for("1.12.16", d).endswith("/corpus-baseline-1.12.csv")
+    for bad in ("1.11.4", "1.13.0", "1.12", "x"):
+        try:
+            baseline_for(bad, d)
+        except SystemExit:
+            continue
+        raise AssertionError(f"{bad} has no baseline")
+    assert reference_matches("1.12.x", "OpenTofu v1.12.16")
+    assert reference_matches("1.12.16", "OpenTofu v1.12.16")
+    assert not reference_matches("1.12.16", "OpenTofu v1.12.1")
+    assert not reference_matches("1.11.5", "OpenTofu v1.12.16")
+    assert os.path.isfile(baseline_for("1.11.5", d)) and os.path.isfile(baseline_for("1.12.x", d)), \
+        "each reference has its baseline committed"
     def raw(case, plan, text="match", js="match", flags=""):
         return {"case": case, "plan": plan, "text": text, "json": js, "flags": flags}
     expect = [
@@ -363,20 +397,40 @@ elif cmd == "placeholders":
 elif cmd == "scan":
     print("\n".join(scan(sys.argv[2])))
 elif cmd == "selftest":
-    selftest()
+    selftest(sys.argv[2])
+elif cmd == "baseline":
+    print(baseline_for(sys.argv[3], sys.argv[2]))
+elif cmd == "reference-ok":
+    sys.exit(0 if reference_matches(sys.argv[2], sys.argv[3]) else 1)
 EOF
 }
 
+CORPUS_REFERENCE=${CORPUS_REFERENCE:-1.11.5}
 case "${1:-}" in
   gate)
     [ $# = 3 ] || { echo "usage: $0 gate BASELINE_RESULTS RESULTS" >&2; exit 2; }
     corpus_py gate "$CASES_FILE" "$2" "$3"; exit $? ;;
   check)
     [ $# = 2 ] || [ $# = 3 ] || { echo "usage: $0 check RESULTS [BASELINE]" >&2; exit 2; }
-    corpus_py check "$CASES_FILE" "${3:-$REPO/tests/e2e/corpus-baseline.csv}" "$2"; exit $? ;;
+    base=${3:-$(corpus_py baseline "$REPO/tests/e2e" "$CORPUS_REFERENCE")} || exit 2
+    corpus_py check "$CASES_FILE" "$base" "$2"; exit $? ;;
   selftest)
-    corpus_py selftest; exit $? ;;
+    corpus_py selftest "$REPO/tests/e2e"; exit $? ;;
 esac
+
+# reference_gaps: the plan JSON (stdin) without what the reference writes and oxid does not yet,
+# a documented gap: OpenTofu 1.12's resource identity (#137): `identity` and
+# `identity_schema_version` of a resource (an object with address and mode), `after_identity`
+# and `before_identity` of a change. Unchanged for 1.11.
+reference_gaps() {
+  case "$CORPUS_REFERENCE" in
+    1.12.*) jq 'walk(if type == "object" and has("address") and has("mode")
+                     then del(.identity, .identity_schema_version) else . end
+                   | if type == "object" and has("actions")
+                     then del(.after_identity, .before_identity) else . end)' ;;
+    *) cat ;;
+  esac
+}
 
 # ─── one case, in two phases (each run by xargs, in its own process) ────────
 # init: every case, one at a time (provider caches are not safe for concurrent installs, and
@@ -451,7 +505,8 @@ plan_case() {
     (cd "$t" && "${TMO[@]}" "${TOFU[@]}" show -json p) > "$w/tofu.plan.json" 2> "$w/tofu.show.log" || t_show=$?
     (cd "$o" && "${TMO[@]}" "$OXID_BIN" show --json p) > "$w/oxid.plan.json" 2> "$w/oxid.show.log" || o_show=$?
     [ "$o_show" = 142 ] && o_show=124
-    normalize "$w/tofu.plan.json" > "$w/tofu.norm.json"; normalize "$w/oxid.plan.json" > "$w/oxid.norm.json"
+    normalize "$w/tofu.plan.json" | reference_gaps > "$w/tofu.norm.json"
+    normalize "$w/oxid.plan.json" | reference_gaps > "$w/oxid.norm.json"
     json=$(same "$w/tofu.norm.json" "$w/oxid.norm.json" "$w/json.diff")
     [ "$t_show$o_show" = 00 ] || json="exit tofu $t_show oxid $o_show"
   fi
@@ -486,6 +541,9 @@ SRC=${CORPUS_SRC:-$HOME/.cache/oxid-e2e/corpus-src}
 JOBS=${CORPUS_JOBS:-2}
 [ -x "$OXID_BIN" ] || { echo "oxid binary not found: $OXID_BIN" >&2; exit 2; }
 command -v "$TOFU_BIN" > /dev/null || { echo "tofu not found: $TOFU_BIN" >&2; exit 2; }
+corpus_py baseline "$REPO/tests/e2e" "$CORPUS_REFERENCE" > /dev/null || exit 2
+corpus_py reference-ok "$CORPUS_REFERENCE" "$("$TOFU_BIN" version | head -1)" ||
+  { echo "TOFU_BIN is $("$TOFU_BIN" version | head -1), not CORPUS_REFERENCE=$CORPUS_REFERENCE" >&2; exit 2; }
 for tool in jq git curl python3 perl; do
   command -v "$tool" > /dev/null || { echo "corpus.sh needs $tool" >&2; exit 2; }
 done
@@ -744,7 +802,7 @@ export AWS_ENDPOINT_URL="http://127.0.0.1:$STUB_PORT"
 
 # ─── run, then bucket ───────────────────────────────────────────────────────
 
-export ROOT CASES_FILE OXID_BIN TOFU_BIN TOFU_PLUGINS CACHE SRC CORPUS_TIMEOUT
+export ROOT CASES_FILE OXID_BIN TOFU_BIN TOFU_PLUGINS CACHE SRC CORPUS_TIMEOUT CORPUS_REFERENCE
 # shellcheck disable=SC2086  # one case per word
 printf '%s\n' $CASES | xargs -n 1 "$SELF" __init
 # shellcheck disable=SC2086

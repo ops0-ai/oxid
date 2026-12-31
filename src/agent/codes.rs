@@ -208,6 +208,52 @@ pub const CODES: &[Code] = &[
         "ask_human",
         "The Terraform state was written after oxid last read it (or cannot be read): a human decides between `oxid sync` and -force, which overwrites it.",
     ),
+    // Design 0010 (0.11.4).
+    code(
+        "migration_in_progress",
+        "ask_human",
+        "Workspace migration (`oxid migration ...`): its state refuses this now; the message names the command that ends it.",
+    ),
+    code(
+        "migration_precondition",
+        "fix",
+        "Workspace migration (`oxid migration ...`): the step's precondition failed (details.precondition); fix it and run the step again.",
+    ),
+    code(
+        "source_written",
+        "ask_human",
+        "Terraform or OpenTofu wrote the source after the cut-over: a human runs `oxid migration reconfirm`, `handback` or `retire`.",
+    ),
+    code(
+        "verify_reference",
+        "fix",
+        "Use the pinned OpenTofu reference (-reference-version), or a binary of OpenTofu 1.11 or 1.12.",
+    ),
+    code(
+        "quarantined",
+        "ask_human",
+        "An earlier run's operation here has an unknown outcome: a human runs `oxid state pending reconcile <address>`.",
+    ),
+    code(
+        "encryption_downgrade",
+        "ask_human",
+        "The workspace was encrypted and its key rows are gone: a human restores them from a backup.",
+    ),
+    code(
+        "key_succession_unverified",
+        "ask_human",
+        "The retired key does not vouch for the current one: a human checks the key table and runs `oxid state encryption rekey`.",
+    ),
+    code(
+        "state_corrupt",
+        "ask_human",
+        "The state database is damaged: a human restores it from a backup.",
+    ),
+    code(
+        "record_changed",
+        "retry",
+        "The migration record changed meanwhile; run the command again.",
+    ),
 ];
 
 /// The entry of `code`, if it is one.

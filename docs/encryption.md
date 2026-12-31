@@ -115,6 +115,8 @@ change: they decrypt with the key.
   an OpenTofu-encrypted file: its values are never written in plain text.
 - **A workspace that already has state** is never rewritten implicitly. Every command warns once
   ("encryption is configured but not enabled") until you run `oxid state encryption enable`.
+  From 0.11.4 that holds only for a workspace that was never encrypted: one whose run history
+  shows it was, and whose key rows are gone, refuses writes ([downgrade](#a-workspace-that-lost-its-key-rows)).
 - **`state { enforced = true }`** in the block (or in `TF_ENCRYPTION`) refuses a write to a
   workspace that is not encrypted (`encryption_enforced`). An encrypted one is written normally.
 - **The same key for every command.** The key in the `encryption` block also encrypts oxid's own
@@ -132,15 +134,76 @@ Nothing falls back to plain text, and nothing is written, when a key is wrong or
 | `encryption_key_mismatch` | the database's key table names another KMS key or mode than this runner's, or has a second current key |
 | `encryption_value_invalid` | a stored value was changed or copied to another row by hand; plain provider private data or a plain errored file in an encrypted workspace; in `full` mode, a plain value written over a ciphertext, also in history or a pending operation (0.11.2) |
 | `encryption_enforced` | `enforced = true` and the workspace is not encrypted |
+| `encryption_downgrade` | a write to a workspace that was encrypted and has no key rows any more (0.11.4, [below](#a-workspace-that-lost-its-key-rows)) |
+| `key_succession_unverified` | the current key row is not vouched for by the retired one (0.11.4, [key succession](#key-succession)) |
 
 A plain plan file for an encrypted workspace is refused as `plan_file_invalid`. In `sensitive`
 mode, a plain value written by hand over a ciphertext is not detected.
 
-Known gap: deleting the key rows of a workspace and the encrypted values it holds (in its rows,
-history, journal and outputs) makes it a plain workspace: oxid warns and stores new secrets in
-plain text. Anyone who can write the database can remove any sign kept there, so set
-`enforced = true` (in the block, or `TF_ENCRYPTION`) on every runner of an encrypted
-workspace: its writes are then refused instead.
+### A workspace that lost its key rows
+
+From 0.11.4 (#101), a write is refused with `encryption_downgrade` when a key is configured, the
+workspace has state but no key rows and no sealed values, and its run history shows it was
+encrypted: the newest succeeded `enable`, `rotate-key` or `rekey` is newer than every succeeded
+`disable`, or a recent run names a key id of the workspace after the last disable.
+
+```text
+workspace <workspace id> was encrypted (run <run id>, key <kid>) and now has no key: its key rows were removed. Restore them from a backup, or run `oxid state encryption enable`. Nothing was written.
+```
+
+Reads keep the warning. A workspace that was never encrypted (an `encryption` block added to an
+existing workspace) keeps the warning and writes plain, as before. To record the evidence, 0.11.4
+writes a `plan`-operation run for each `enable`, `rotate-key` and `rekey`
+(`provenance.details.encryption_event`, whether it succeeded or failed) and the key id on every
+state-writing run of an encrypted workspace (`provenance.details.kid`).
+
+Limits. Run history is evidence, not proof: whoever can write the database (a SQLite file's
+owner, a PostgreSQL writer login) can delete runs too, and so the evidence. A workspace 0.11.3
+encrypted has evidence only from its first 0.11.4 run that reads its key, or its first 0.11.4
+`enable`, `rotate-key` or `rekey`. With no key configured at all, nothing is refused. The defence
+that holds is `enforced = true` (in the block, or `TF_ENCRYPTION`) on every runner of an
+encrypted workspace, with enforced writes on PostgreSQL: its writes are then refused whatever
+the database holds.
+
+## Key succession
+
+From 0.11.4 (#102). For a key from a key service (`aws_kms`, `gcp_kms`, `openbao`, `external`),
+a login may be able to make a wrapped key (KMS `Encrypt`, a transit `datakey`) without being able
+to unwrap one, and could swap the workspace's current key row for one that wraps a key it knows,
+keeping the old row as retired so old values still open. So each `rekey` now has the retired key
+vouch for its successor: the retired row's `provider_meta` holds `successor = {kid, mac}`, an
+HMAC-SHA-256 keyed from the old data key over the workspace, the new key id, an identifier
+derived from the new data key, and the mode. `rotate-key` carries it over when it re-wraps.
+
+At unlock, a current row with a retired row beside it must be named by a retired row whose
+`successor` verifies against the new data key. Otherwise the command refuses with
+`key_succession_unverified`:
+
+```text
+workspace <workspace id>'s retired key does not vouch for its current key <kid>: someone changed encryption_keys, or a rekey started by oxid 0.11.3 is unfinished. Run `oxid state encryption rekey` with the key that opens the retired one configured, to make a fresh key from it (values sealed with key <kid> are refused: restore them from a backup). Nothing was written.
+```
+
+Recovery, by a person: `oxid state encryption rekey`, with the key that opens the retired row
+configured. It makes a fresh data key that the trusted retired key vouches for, re-seals every
+value the retired key opens, and keeps the unverified row as retired and untrusted, never opened.
+A value sealed only with the unverified key stops it before it changes anything: restore that
+value from a backup, or pass `-drop-unreadable` to drop it.
+
+- Passphrase keys need no check: a row that unwraps with the configured passphrase was made by
+  someone who holds it.
+- Rows 0.11.3 wrote in steady state (one current row, no retired one) are accepted unchanged.
+- **Rotate and rekey with 0.11.4 only.** 0.11.3 ignores `successor`, and its `rotate-key` drops it:
+  after one, the next unlock of a key-service workspace with a retired row refuses, until a
+  0.11.4 `rekey`.
+- Not covered: a workspace with a single current row and no sealed value yet (a fresh one) has no
+  predecessor to vouch, so its row can be swapped undetected. `enforced` writes are the defence
+  there.
+
+## Google Cloud KMS deadline
+
+From 0.11.4 a `gcp_kms` call gives up after 45 seconds, Google's token fetch included (10 seconds
+to connect), and is refused with `encryption_key_missing` naming the token service or Cloud KMS
+and asking to check the network path (proxy, firewall, VPC endpoint). Nothing is written.
 
 ## Commands
 
@@ -151,8 +214,8 @@ refused (`human_only_command`).
 |---|---|
 | `oxid state encryption status [-json]` | Mode, key provider, key id, when it was created and last re-wrapped, rows not yet encrypted, and whether 0.10's `OXID_STATE_ENCRYPTION_KEY` is still needed |
 | `oxid state encryption enable [-mode sensitive\|full] [-accept-plain] [-auto-approve]` | `-mode` must match `OXID_STATE_ENCRYPTION_MODE`. Encrypts a workspace that has state, in batches (a killed run resumes), then compacts the database (`VACUUM`; PostgreSQL `VACUUM FULL`, which locks the tables while it runs). Until the compaction is done, the plain copies stay in the SQLite file's free pages or in PostgreSQL's old row versions: an `enable` stopped before it (from 0.11.2) is reported by `status` and warned by every command, and running `enable` again finishes it. On PostgreSQL, a `VACUUM FULL` that failed (not the tables' owner) leaves them until autovacuum reuses the space: run `VACUUM FULL` on oxid's tables as their owner. Refused while a run holds a lock in the workspace. In mode full, a plain value in an encrypted workspace that no unfinished `enable` explains (written outside oxid: changed by hand, or a restored plain backup) stops it, and `rekey` too, with nothing changed; `-accept-plain` seals such values as they are, recorded in the key row (`plain_accepted_at`), and is refused in agent mode |
-| `oxid state encryption rotate-key` | Re-wraps the data key with a new key. `OXID_STATE_OLD_PASSPHRASE` or `OXID_STATE_OLD_ENCRYPTION` names the current one. No value changes. Scheduled hygiene: whoever could unwrap the data key before may have kept it |
-| `oxid state encryption rekey [-drop-unreadable] [-auto-approve]` | A new data key under a new key (it refuses the current one), every value encrypted again, the old data key deleted after the last row. For "someone with the key left" or a suspected leak. Resumes after a kill (until it finishes, the workspace opens with the new key only). A value no key opens (changed or copied by hand) stops it before it writes anything, naming the row, and the workspace still opens with the current key; `-drop-unreadable` drops each such value (null), lists its row, and finishes |
+| `oxid state encryption rotate-key` | Re-wraps the data key with a new key. `OXID_STATE_OLD_PASSPHRASE` or `OXID_STATE_OLD_ENCRYPTION` names the current one. No value changes. Scheduled hygiene: whoever could unwrap the data key before may have kept it. From 0.11.4 it keeps each retired row's `successor` ([key succession](#key-succession)): rotate with 0.11.4 only |
+| `oxid state encryption rekey [-drop-unreadable] [-auto-approve]` | A new data key under a new key (it refuses the current one), every value encrypted again, the old data key deleted after the last row. For "someone with the key left" or a suspected leak. Resumes after a kill (until it finishes, the workspace opens with the new key only). A value no key opens (changed or copied by hand) stops it before it writes anything, naming the row, and the workspace still opens with the current key; `-drop-unreadable` drops each such value (null), lists its row, and finishes. From 0.11.4 the retired key vouches for the new one, and on `key_succession_unverified` it replaces the unverified key ([key succession](#key-succession)) |
 | `oxid state encryption disable [-auto-approve]` | Decrypts everything and deletes the key. Refused under `enforced = true` |
 | `oxid state encryption disable -lost-key [-auto-approve]` | The key is gone for good: drops every value no key opens (null; sensitive outputs are removed), lists each address, and deletes the key row, or, with a new key configured, keeps the workspace encrypted under it. For a lost passphrase only: refused for a KMS key, while the configured key still opens the workspace, and in `full` mode. Asks for the workspace name typed back (unless `-auto-approve`). Dropped values stay null and a plan may show no change for them (a `random_password`, a `tls_private_key`): replace those resources with `oxid apply -replace=ADDRESS` |
 
@@ -181,6 +244,21 @@ passphrase in your team's secret manager.
 They carry the workspace's wrapped data key, so they open with the key provider alone. They are
 bound to their workspace and kind (a plan, an errored file), not to the run. Ones made before a
 `rotate-key` or `rekey` open only with the old key.
+
+**Plan keys (0.11.4).** A saved plan (`oxid-plan-v2`) binds the configuration and each variable
+value with HMAC-SHA-256 commitments, and the whole file with a MAC, under a key per workspace:
+
+- with encryption on, a key derived from the workspace's current data key (HKDF-SHA-256), and the
+  plan records that key's id. Any login that opens the data key can `plan -out`, a read-only
+  PostgreSQL login included. A plan made before a finished `rekey` is refused as stale
+  (`saved_plan_mismatch`): plan again;
+- with encryption off, 32 random bytes: on SQLite in `<database>.plan-keys/<workspace id>`
+  (owner-only), on PostgreSQL in the private table `plan_keys`, made by the first
+  `plan -out` of a writer or planner login ([migrating](migrating.md#upgrading-from-oxid-0113)).
+
+A plan file holds no plain digest of a variable value any more, so a short or guessable value
+(`"prod"`, `"10"`) cannot be found by hashing candidates. The values themselves are still in the
+plan body, as Terraform's are: keep plan files private, or encrypt them.
 
 ## Exporting
 

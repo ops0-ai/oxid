@@ -3,13 +3,20 @@
 How to bring an existing Terraform or OpenTofu project to oxid, run both side by side for a
 while, hand the state back, and upgrade oxid itself.
 
+From 0.11.4, `oxid migration` walks a workspace through the move and records each step: assess,
+verify against OpenTofu, freeze, cut over, and hand back
+([the guided migration](#6-the-guided-migration-oxid-migration)). The steps below still work on
+their own, and the guided commands are built on them.
+
 ## The flow
 
 Until a person takes a Terraform workspace over, oxid only reads it. Going back is an export, a
 push and one `oxid sync`.
 
-1. **Upgrade every oxid runner first** (laptops, CI, Atlantis) to the same release, 0.11.3 or
-   later: an older runner on the same database keeps its own, weaker rules.
+1. **Upgrade every oxid runner first** (laptops, CI, Atlantis) to the same release, 0.11.4 or
+   later: an older runner on the same database keeps its own, weaker rules, and the guided
+   commands refuse to freeze, cut over or hand back while one has run recently
+   ([mixed versions](#upgrading-from-oxid-0113)).
 2. **Preflight**, changing nothing: `oxid init -backend=false && oxid validate`
    ([below](#1-preflight)).
 3. **Choose the state database**: for a team or CI, set `OXID_DATABASE_URL` before the first
@@ -18,7 +25,16 @@ push and one `oxid sync`.
    remote backend becomes a read-only mirror: `oxid plan`, `oxid query` (on PostgreSQL after
    `oxid state setup-query-role`), `oxid output` and `oxid drift` work, and every write is
    refused (`mirror_workspace`).
-5. **The take-over, by a person**: stop Terraform's writers, then
+5. **The take-over, by a person**: after `oxid migration assess` and a passing
+   `oxid migration verify -reference-version 1.11.5`
+   ([section 6](#6-the-guided-migration-oxid-migration)), stop Terraform's writers, then
+
+   ```bash
+   oxid migration freeze -paused "what was stopped, in words"
+   oxid migration cutover -reference-version 1.11.5
+   ```
+
+   or, as in 0.11.3, by hand:
 
    ```bash
    oxid sync
@@ -26,7 +42,8 @@ push and one `oxid sync`.
    oxid apply -take-over
    ```
 
-Steps 2 to 4 are safe for an agent, except `oxid state setup-query-role`, which a person runs.
+Steps 2 to 4 are safe for an agent, except `oxid state setup-query-role`, which a person runs;
+so are `oxid migration assess`, `verify` and `status`.
 Step 5 and the rollback ([going back](#5-going-back)) need a person, and oxid refuses them in
 agent mode. Agent mode is a convenience, not a control: the
 control that holds is encrypting the state and withholding the key
@@ -395,6 +412,10 @@ was taken over and no rollback is wanted.
 
 ## 5. Going back
 
+A workspace cut over with `oxid migration cutover` goes back with
+[`oxid migration handback`](#handing-back), which records the handback and refuses oxid writes
+until the push is synced. The steps below are the manual way, for any other workspace.
+
 `oxid state export` writes the selected workspace's state as a Terraform state file. A workspace
 imported from Terraform state keeps that state's lineage, and the export's serial is one above
 the serial the backend holds when oxid checks it (below), so a plain push takes it, also right
@@ -471,6 +492,330 @@ that plan settles it. OpenTofu plans no changes.
 - A workspace imported by oxid 0.10 has its own random lineage: its first push needs `-force`.
 - Details and limits: [moving back to Terraform or OpenTofu](commands.md#moving-back-to-terraform-or-opentofu).
 
+## 6. The guided migration: `oxid migration`
+
+New in 0.11.4. `oxid migration` is a workspace migration: it moves a Terraform or OpenTofu
+workspace to oxid, and back. It is not `oxid state migrate`, which applies a schema migration to
+oxid's own database.
+
+Each step checks its preconditions and refuses, naming the one that failed, before it changes
+anything. Each step is recorded in a migration record (one active record per workspace, in the
+table `migration_records`) and as a `plan` run with `migration_event` in its provenance, so
+`oxid migration status` and `oxid query` show who did what and when. oxid never writes, locks or
+pushes to the old backend.
+
+| Command | Does | Agent mode |
+|---|---|---|
+| `oxid migration assess` | Report whether each workspace is ready to move: `ready`, `degraded` or `blocked`. Reads only: no provider, no backend write | allowed |
+| `oxid migration verify` | Plan with OpenTofu and oxid on a copy of the state, with refresh, and compare | allowed (pinned reference only, no `-keep`) |
+| `oxid migration freeze -paused TEXT` | Record that Terraform's writers are stopped (a person's statement) | refused |
+| `oxid migration cutover` | Final sync, verify, and take the workspace over | refused |
+| `oxid migration status` | Show the record, check the old backend, list recent events and verifies | allowed |
+| `oxid migration reconfirm` | Accept a Terraform write made after the cut-over, with a fresh verify | refused |
+| `oxid migration handback` | Hand the workspace back: refuse oxid writes, export the current state | refused |
+| `oxid migration retire -attest TEXT` | Stop watching the old backend once it is decommissioned or archived | refused |
+| `oxid migration abort` | Abandon the migration before the cut-over | refused |
+| `oxid migration bulk assess\|verify\|cutover` | Run one step for many workspaces, canary first | `assess` and `verify` allowed, `cutover` refused |
+
+Agent mode refuses with `approval_required`. Every command takes `-json`, which prints one
+document on standard output (`{"format_version": "1", ...}`; an error is the usual error
+document). Exit codes: 0 done, 1 error or refusal, 2 needs attention (`assess`: a workspace is
+degraded or blocked; `verify`: the plans differ or the result is inconclusive; `status`: the
+source was written after the cut-over, or the record is invalidated).
+
+### The migration record
+
+| State | Reached by | What it refuses |
+|---|---|---|
+| `assessed` | `assess` on a workspace oxid already holds | nothing |
+| `snapshotted` | `verify` took a copy of the state | a bare `apply -take-over`, `init -adopt-lineage`, `workspace delete` |
+| `shadow_verified` | a passing `verify` (`equal` or `accepted`) | the same |
+| `source_frozen` | `freeze` | the same |
+| `final_sync` | `cutover`: the final sync committed and the source has not moved since the freeze | the same |
+| `cutover_verified` | `cutover`: the verify at that serial passed | the same |
+| `oxid_owned` | `cutover`: the take-over committed | a bare `apply -take-over`, `init -adopt-lineage`, `workspace delete` (`retire` ends it; `handback` starts the way back); the old backend is watched |
+| `source_written` | the watch saw Terraform or OpenTofu write the old backend | every oxid write but `oxid sync`, `oxid state export`, `state recover` and `state pending reconcile` (`source_written`) |
+| `hand_back_pending` | `handback` | every oxid write but `oxid sync` and `oxid state export` (`migration_in_progress`) |
+| `source_owned` | the `oxid sync` of the pushed export | nothing (ended) |
+| `aborted` | `abort` | nothing (ended) |
+| `retired` | `retire` | nothing (ended); the watch stops |
+
+`assess` only notes that an assessment ran: nothing is refused until `verify` snapshots the
+workspace. A bare `apply -take-over` or `init -adopt-lineage` over an `assessed` record moves it
+to `aborted`. After an ended state a new migration may start, with a new id.
+
+A record before `oxid_owned`, or in `hand_back_pending`, is **invalidated** when something other
+than the migration wrote the workspace after its last event (a `sync`, an apply). `freeze` and
+`cutover` then refuse (`record_current`). A passing `verify` brings the record up to date again,
+before or after the freeze; after the freeze, a failing one drops the freeze (back to
+`shadow_verified`).
+
+### A worked example: an s3 backend into PostgreSQL
+
+The configuration keeps its `backend "s3"` block. oxid's state goes to a shared PostgreSQL
+database, so every runner sees the same record.
+
+```bash
+export OXID_DATABASE_URL=postgres://oxid@db.internal/oxid   # every runner, before the first init
+oxid init                                      # imports the s3 state as a read-only mirror
+oxid migration assess -check-credentials       # one HeadObject on the state key; no body read
+```
+
+```text
+default  ready     0 findings
+```
+
+`assess` checks, without a provider or a state download: what `oxid validate` would warn of, the
+backend and its settings, the lock file (versions, `h1:` and `zh:` hashes, constraints met),
+installed modules, the `encryption` block, and oxid's own copy. `-check-credentials` adds one
+metadata call per backend (s3 `HeadObject`, gcs object metadata, azurerm blob `HEAD`, http
+`HEAD`, pg `SELECT 1`, HCP workspace `GET`) and, for HCP Terraform, the workspace's execution
+mode, agent pool, variable names, variable sets and run triggers, all with GET and never a
+variable's value: these are listed to move by hand. `-bundle FILE` writes an owner-only tar of the
+report, the versions and this run's log, with secrets masked, for a support request.
+`-all-workspaces` assesses every workspace oxid holds and, with `-check-credentials`, every one
+the backend lists; `-workspace NAME` picks some.
+
+**Shadow period.** Terraform still applies; oxid follows and compares.
+
+```bash
+oxid migration verify -reference-version 1.11.5
+```
+
+```text
+verify default against OpenTofu 1.11.5: equal (42 addresses: 42 equal, 0 differ, 0 oxid only, 0 reference only, 0 drift, 0 accepted, 0 inconclusive; 0 destructive)
+```
+
+`verify` copies the configuration (the root and its local modules, without `.terraform`, `.oxid`
+and `.git`) and an export of oxid's state into a new owner-only directory,
+`$TMPDIR/oxid-verify-<16 hex>`. There it runs `tofu init`, `tofu plan -refresh=true` and oxid's
+own plan on an import of the same state, then compares the two plan JSON documents after
+normalizing what may differ (timestamps, versions, ordering, registry host names). The backend
+is replaced by a local one inside that directory, so neither engine reads or writes the old
+backend. The directory is removed at the end, unless `-keep` (it holds a copy of the state): a
+kept directory is never removed by oxid, so delete it when done. A verify that is killed leaves
+it behind until a later verify removes this user's `oxid-verify-*` directories older than 24
+hours (never kept ones): delete it by hand if the state is sensitive.
+Pass this run's `-var` and `-var-file`, as for `oxid plan`.
+
+The reference is OpenTofu 1.11 or 1.12. Name it every time:
+
+- `-reference-version 1.11.5` or `1.12.16`: downloaded from OpenTofu's GitHub release into
+  `.oxid/reference/<version>/` and checked against a SHA-256 built into oxid (linux and darwin on
+  amd64 and arm64, and windows amd64; on another platform use `-reference`);
+- `-reference PATH`, or `OXID_REFERENCE_BIN`: a binary you trust, which must print
+  `OpenTofu v1.11.x` or `v1.12.x`. Agent mode refuses both.
+
+Without one, `verify` is refused (`verify_reference`). Verify runs data sources, provider reads
+and provider functions with this environment's credentials: run it with read-only cloud
+credentials, on a checkout you trust. The state copy is exported under the workspace lock, so on
+PostgreSQL the login needs lock rights (a writer login).
+
+Results: `equal`, `accepted` (every difference is listed in `-accepted FILE`), `differs`, or
+`inconclusive` (a refreshed value moved between two runs). Exit 0 for the first two, 2 for the
+others. A difference is destructive when one engine deletes or creates where the other does not.
+Accepted differences are a JSON list kept in the repository:
+
+```json
+[{"address": "aws_s3_bucket.logs", "path": ["tags", "Owner"],
+  "reason": "set by a tag policy after apply", "accepted_by": "alice",
+  "accepted_at": "2026-12-30", "reference": "1.11.5"}]
+```
+
+An entry without `path` covers the whole address; `reference` (optional) limits it to that
+OpenTofu version, so leave it out to accept a difference against any. An entry that matches nothing is warned about
+as stale. In CI, keep the mirror current and verify on each run:
+
+```bash
+oxid sync && oxid migration verify -reference-version 1.11.5 -accepted accepted.json
+```
+
+The first passing verify moves the record to `shadow_verified`. A `verify` on a workspace with no
+record records nothing.
+
+**Freeze**, by a person, after stopping every Terraform writer (for s3: a bucket policy that
+denies `s3:PutObject` on the state key, and the CI jobs that run `terraform apply` turned off):
+
+```bash
+oxid migration freeze -paused "deploy-prod pipeline disabled; bucket policy denies PutObject"
+```
+
+```text
+  note: A later `oxid sync` needs `oxid migration verify` again before `oxid migration cutover`.
+
+  ✓ Frozen: workspace migration 6f0c... is source_frozen.
+```
+
+`-paused` says in words what was stopped; `-by NAME` says who did (default: the run's actor). The
+freeze records the source's version (for s3, the object's version id or ETag). A verify after the
+freeze that does not pass drops the freeze (back to `shadow_verified`): fix the difference,
+verify, and freeze again.
+
+**Cut over**, by a person:
+
+```bash
+oxid migration cutover -reference-version 1.11.5
+```
+
+In order, refusing at the first step that fails: the record is frozen and current; no oxid older
+than 0.11.4 ran on the workspace recently; the database is not a SQLite file in CI; the final
+sync reads the same source version the freeze recorded; the verify at that serial passes; oxid's
+plan with refresh has no changes; the source is still at that version when the take-over starts.
+The take-over is an `apply -take-over` with no changes.
+
+```text
+  ✓ Cut over: oxid owns the workspace: workspace migration 6f0c... is oxid_owned.
+```
+
+A cutover that fails after the final sync leaves the record at `final_sync` or
+`cutover_verified`: run it again and it resumes, also after a crash once the take-over committed
+(it finds its own take-over run and records `oxid_owned`). Or `oxid migration abort`.
+
+**After the cut-over**, keep the `backend "s3"` block. oxid watches the old backend on every
+write, `plan`, `drift` and `status`: a metadata call (s3 `HeadObject`, gcs object metadata,
+azurerm blob `HEAD`, HCP's current state version) or, for http, pg and local, a read of the body.
+The watch gives up after 10 seconds (`OXID_SOURCE_WATCH_TIMEOUT`). It detects a stray Terraform
+write; it does not prevent one.
+
+| The watch finds | oxid does |
+|---|---|
+| the same version | nothing |
+| another version | the record moves to `source_written`; writes are refused (`source_written`); `plan` and `drift` warn and go on |
+| no state there | warns `source_gone`, naming `oxid migration retire` |
+| it cannot read it (deadline, credentials) | warns and goes on |
+| not enough settings to find it | warns that the watch is blind for the workspace |
+
+A runner without the old backend's credentials warns on every run. Once the old backend is
+decommissioned or archived, end the watch:
+
+```bash
+oxid migration retire -attest "state bucket archived, Terraform writers removed"
+oxid migration status            # the record, the watch, the last 10 events and verifies
+```
+
+### After a Terraform write: `reconfirm`
+
+When the record is `source_written`, look at what Terraform wrote (`tofu state pull`), then one of:
+
+- `oxid migration reconfirm -reference-version 1.11.5`: the new source state holds the same
+  resources and outputs as oxid's, a verify on it passes, and oxid's plan has no changes. The
+  record goes back to `oxid_owned` with the new version. Otherwise it is refused (`noop_plan`),
+  naming `-adopt-source`.
+- `oxid migration reconfirm -adopt-source -reference-version 1.11.5`: Terraform's write is taken
+  as the truth. The source must have oxid's lineage and a higher serial. It is written into the
+  workspace (which stays oxid's), verified, and the record goes back to `oxid_owned`; the plan
+  summary shows what oxid would change back. When the source lacks resources oxid holds, or
+  holds them otherwise, it is refused (`source_differs`, listing them) unless `-accept-source`.
+- `oxid migration handback`, to give the workspace back to Terraform; or `retire`, only when the
+  source is gone or cannot be read.
+
+### Handing back
+
+From `oxid_owned` or `source_written`, by a person:
+
+```bash
+oxid migration handback -out=oxid.tfstate
+tofu state push oxid.tfstate
+oxid sync
+```
+
+`handback` refuses while an oxid older than 0.11.4 ran recently; takes the workspace lock (so it
+is refused, `lock_held`, while an apply runs; `-lock-timeout` waits); refuses while operations
+are unfinished (`pending_operations`); records `hand_back_pending`; and exports the current state
+as `oxid state export` does (encrypted for the `encryption` block unless `-unencrypted`). From
+`source_written` the export's own check refuses, since Terraform wrote: pass `-force` once you
+have decided oxid's state is the one to hand back. With `-json`, `-out` is required. Always give
+`-out`: without it the export goes to standard output with the closing line after it.
+
+From `hand_back_pending` every oxid write is refused until the push is synced. The `oxid sync`
+that ends it must read the configured backend (not a file or standard input) and find oxid's
+export as pushed, or a higher serial of its lineage (Terraform wrote on top of the push). In the
+second case, when the source lacks objects oxid holds or holds them otherwise, the sync stops
+(`source_differs`, listing them in `details.missing` and `details.differing`) until a person
+compares the two and runs `oxid sync -accept-source`. Then the record is `source_owned` and the
+workspace is a mirror again.
+
+- An interrupted export (a write error, a killed process): run `oxid migration handback -out=...`
+  again. It exports again and moves nothing.
+- A change of mind before the push: `oxid migration handback -cancel` goes back to `oxid_owned`.
+  It is refused when the source moved from what oxid took over (the push may have landed: push
+  and sync instead), when the source cannot be checked, and when the handback began in
+  `source_written`, and when the source holds no state (Terraform may be writing to another
+  backend): a person who checked passes `-source-gone-ok` (refused in agent mode).
+- A 0.11.3 `oxid sync` after the push mirrors the state but cannot end the record: the next 0.11.4
+  `oxid sync` or `oxid migration status` records `source_owned`.
+
+### Refusals and how to recover
+
+Every refusal says what failed and that nothing was changed. `migration_precondition` names the
+step in `details.precondition`:
+
+| Precondition | Means | Recover |
+|---|---|---|
+| `state` | the record is not in the state this command needs (or there is none) | follow the order assess, verify, freeze, cutover; `status` shows where it is |
+| `record_current` | the workspace was written after the record's last event (a sync, an apply) | `verify` again; a passing verify makes the record current |
+| `attestation` | no freeze attestation | `oxid migration freeze -paused TEXT` |
+| `old_runner` | an oxid older than 0.11.4 ran on the workspace recently (run history; on PostgreSQL also a write the database saw from it) | upgrade every runner, then wait until the date the message gives (below) |
+| `sqlite_ci` | the cutover runs in CI on a SQLite file | cut over from the shared PostgreSQL database |
+| `fingerprint` | the source moved since the freeze or the final sync, cannot be read, or these settings name another state | stop the writer, then `abort`, `assess`, `verify`, `freeze`; pass the same `-backend-config` flags as `init` |
+| `verify` | the verify did not pass | fix the difference, or accept it with a reason in `-accepted FILE` |
+| `noop_plan` | oxid's plan with refresh has changes | apply them first; for `reconfirm`, `-adopt-source` |
+| `pending_operations` | unfinished provider operations or errored files | `oxid state pending inspect`, `reconcile`, `oxid state recover` ([recovery](state-and-safety.md#unfinished-operations-inspect-and-reconcile)) |
+| `source_differs` | Terraform's state lacks or changes objects oxid holds | compare `tofu state pull` with `oxid state list`; a person passes `-accept-source` |
+| `transition` | the record may not move between those two states (`details.from`, `details.to`) | `status`, then the step the record is at |
+
+Other codes:
+
+| Code | Means | Recover |
+|---|---|---|
+| `migration_in_progress` | a write during `hand_back_pending`, or a bare `-take-over`, `init -adopt-lineage` or `workspace delete` during a migration | push and `oxid sync`, or `handback -cancel`; `cutover` or `abort` |
+| `source_written` | Terraform wrote the old backend after the cut-over | `reconfirm`, `reconfirm -adopt-source`, `handback`, or `retire` when the source is gone |
+| `verify_reference` | no usable OpenTofu reference | `-reference-version 1.11.5` or `1.12.16` |
+| `record_changed` | another command moved the record meanwhile | run the command again |
+
+`state recover` and `state pending reconcile` are allowed in `source_written`, so recovery is
+never blocked.
+
+**The old-runner window.** `freeze`, `cutover` and a first `handback` look at the workspace's
+runs: a run by an oxid older than 0.11.4 (or with no version recorded) refuses until 7 days after
+its last run or, for a workspace that runs less often, twice the longest gap between its runs in
+the last 90 days (at most 180 days). The message gives the date. On PostgreSQL, a write by an
+older oxid that the database saw in the last 7 days refuses too, naming the login. Do not delete
+runs to get past it: runs decide whether a workspace is a mirror.
+
+### Many workspaces: `bulk`
+
+An inventory is JSON lines:
+
+```json
+{"name": "net-prod", "dir": "envs/prod/net", "workspace": "net-prod"}
+{"name": "app-prod", "dir": "envs/prod/app", "workspace": "app-prod"}
+```
+
+```bash
+oxid migration bulk assess -inventory inventory.jsonl
+oxid migration bulk verify -inventory inventory.jsonl -reference-version 1.11.5
+oxid migration bulk cutover -inventory inventory.jsonl -canary net-prod -reference-version 1.11.5
+```
+
+Each entry runs as `oxid -chdir <dir> migration <step> -json` with `OXID_WORKSPACE` set to its
+`workspace` (an oxid workspace; a relative `dir` is relative to the inventory file), at most
+`-concurrency N` at a time (default 4). `-canary NAME` (default: the first entry) runs alone
+first. A failure stops the rest: nothing new starts, running ones finish. For `cutover` an entry
+that needs attention (exit 2) counts as a failure; for `assess` and `verify` it is reported and
+the run goes on. `-backend-config`, `-reference`, `-reference-version` and `-accepted` are given
+to every entry. Exit 0 when every entry succeeded, 2 when any needs attention, 1 when any failed.
+
+### Known limits
+
+- Only OpenTofu 1.11 and 1.12 are references; Terraform is not.
+- The watch detects a Terraform write after the cut-over on the next oxid run; it cannot stop
+  one. Keep the writers stopped.
+- On SQLite, the guard inside each commit compares times from each runner's clock: a SQLite file
+  shared between machines with skewed clocks can misorder them. Use PostgreSQL for a team.
+- `terraform_remote_state` data sources read what they name in both engines during `verify`;
+  one that names the workspace's own backend is a read of it, and the report notes it.
+
 ## SSH provisioners and the SSH agent
 
 From 0.11.1 oxid runs `remote-exec` and `file` over SSH, and logs in with your SSH agent as
@@ -478,6 +823,69 @@ OpenTofu does (`agent`, or `SSH_AUTH_SOCK` set). Unlike OpenTofu, it never forwa
 the server: a remote script that uses your keys from there (`git clone git@...` over SSH, `ssh`
 to a third host) fails under oxid. Give the server its own credential instead: a deploy key
 uploaded with `file`, an HTTPS clone with a token, or a key the machine image already has.
+
+## Upgrading from oxid 0.11.3
+
+0.11.4 needs no numbered schema migration (the schema stays at 13), and 0.11.3 and 0.11.4
+runners can share one database. Upgrade every runner that shares a database anyway, before the
+first `oxid migration` command: the guided commands refuse to freeze, cut over or hand back
+while a 0.11.3 runner has run on the workspace recently, and 0.11.3 does not honour what they
+record.
+
+What 0.11.4 adds to a database: the tables `migration_records` (both backends), `plan_keys` and
+`client_sightings` (PostgreSQL), created when a 0.11.4 writer opens it; on SQLite, a
+`<database>.plan-keys/` directory and a `<database>.integrity-checked` file next to the database;
+on PostgreSQL, write functions version 4, which keep every version 3 function 0.11.3 calls.
+
+**PostgreSQL: run `oxid state migrate` with 0.11.4 first**, as the owner of oxid's tables, at a
+quiet time (creating the tables briefly blocks writes to `workspaces`). Until then:
+
+- after `setup-roles`, every writer login that is not a member of the owner role is refused its
+  first 0.11.4 write (`migration_required`, naming `oxid state migrate`); before `setup-roles`,
+  every login that does not own oxid's tables is;
+- `plan -out` is refused (`migration_required`): the plan key function does not exist yet;
+- read-only commands (`plan`, `show`, `query`, `output`, ...) still read; from 0.11.4 they never
+  change the schema, and refuse a pending numbered migration instead of applying it.
+
+Then run `oxid state setup-roles` with 0.11.4 again if you use enforced writes: 0.11.3's
+`setup-roles` refuses a version 4 schema (it finds functions it did not make), and a plan-only
+group that 0.11.3's `grant-writer -plan-only` makes cannot run `plan -out` until
+`grant-writer -plan-only` runs with 0.11.4.
+
+**Mixed versions on one database.**
+
+| | 0.11.3 does | 0.11.4 does |
+|---|---|---|
+| Migration records | ignores them; `oxid query` on SQLite shows the table | follows them |
+| A write during `hand_back_pending` or `source_written` | on SQLite it goes through (SQLite has no server-side guard); on PostgreSQL the version 4 functions refuse it (`OXW10`); a sync or export goes through on both | refuses it, except a sync or export |
+| `workspace delete` of a workspace with a migration record | fails on the record and deletes nothing | refuses during a migration; deletes an `assessed` or ended record with the workspace |
+| Saved plans | refuses 0.11.4's `oxid-plan-v2` files | refuses 0.11.3's `oxid-plan-v1` files |
+| Key rows | ignores `successor` on retired rows; its `rotate-key` drops it | accepts 0.11.3's steady-state rows |
+| `oxid sync` after a handback's push | mirrors it, but cannot end the record | ends it on the next `oxid sync` or `oxid migration status` |
+| Quarantine, the downgrade refusal, the watch | not applied | applied |
+
+Plans never cross versions: an `oxid plan -out` made by one version is refused by the other.
+Plan again after the upgrade. Rotate encryption keys with 0.11.4 only: after a 0.11.3
+`rotate-key`, a workspace whose key comes from a key service (KMS, OpenBao, external) and has a
+retired key row is refused at the next unlock (`key_succession_unverified`) until
+`oxid state encryption rekey` ([encryption](encryption.md#key-succession)).
+
+**Saved plans (`oxid-plan-v2`).** A saved plan now binds the configuration and each variable value
+with keyed commitments (HMAC-SHA-256) instead of plain SHA-256 digests, so a plan file no longer
+reveals a short or guessable variable value, and the whole file carries a MAC. The key is derived
+from the workspace's data key when encryption is on (any login that opens the key can `plan -out`).
+Without encryption it is a random key per workspace: on SQLite in
+`<database>.plan-keys/<workspace id>` (owner-only; for `.oxid/oxid.db`,
+`.oxid/oxid.db.plan-keys/`), on PostgreSQL in the private table `plan_keys`, made by the first
+`plan -out` of a writer or planner login. Back up the `.plan-keys` directory with the database: restored without it,
+earlier plans are refused as stale (`saved_plan_mismatch`); plan again. A CI job that carries
+only the database file between plan and apply must carry `.oxid/oxid.db.plan-keys/` too, and
+anyone who can download that artifact holds the plan key: in CI prefer PostgreSQL or encryption
+at rest. A key file that others can read is made private with a warning (if others could read
+it, delete it and plan again); one others can write is refused. On PostgreSQL a planner login
+needs `oxid_plan_key`, which 0.11.4's `setup-roles` and `grant-writer -plan-only` grant.
+
+Other behaviour changes are listed in the [CHANGELOG](../CHANGELOG.md).
 
 ## Upgrading from oxid 0.11.2
 

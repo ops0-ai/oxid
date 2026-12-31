@@ -121,6 +121,10 @@ pub struct PlannedChange {
     /// changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgraded_schema_version: Option<i32>,
+    /// The provider schema's version of this resource type, which plan JSON reports for it
+    /// (`None`: no schema).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i32>,
     /// Count index (0, 1, ...) or for_each key for indexed resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<serde_json::Value>,
@@ -201,6 +205,14 @@ pub struct PlannedChange {
     /// With `refreshed`: the provider says the object is gone; apply removes its row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refreshed_gone: bool,
+    /// A plan's refresh found the stored object (this, as stored) deleted outside oxid: it is
+    /// planned anew, and plan JSON lists the deletion in `resource_drift`, as OpenTofu does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<serde_json::Value>,
+    /// A plan's refresh found the stored object (this, as stored) changed outside oxid: plan
+    /// JSON lists the change in `resource_drift`, as OpenTofu does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drifted: Option<serde_json::Value>,
     /// The paths that held an ephemeral value (write-only paths once the sink check passed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ephemeral_paths: Vec<String>,
@@ -1100,6 +1112,7 @@ impl ResourceEngine {
                     .await
             };
             let schema = schema.ok().flatten();
+            change.schema_version = schema.as_deref().and_then(schema_version_of);
             change.schema_sensitive = schema
                 .as_deref()
                 .map(schema_sensitive_keys)
@@ -3167,7 +3180,7 @@ impl ResourceEngine {
         let mut results = walker
             .walk_with_filter(
                 &graph,
-                Arc::new(executor),
+                Arc::new(locating(executor, run_id)),
                 crate::dag::walker::WalkMode::Apply,
                 Some(changed_for_walker),
             )
@@ -3467,7 +3480,7 @@ impl ResourceEngine {
         }))
         .await;
         let prov = destroy_provisioners_of(workspace, to_destroy.iter().map(String::as_str));
-        let executor = Arc::new(destroy_executor(
+        let executor = destroy_executor(
             Arc::clone(&self.provider_manager),
             writer.clone(),
             workspace_id.to_string(),
@@ -3478,7 +3491,8 @@ impl ResourceEngine {
             Arc::clone(&to_destroy),
             Arc::new(moves),
             Arc::new(prov),
-        ));
+        );
+        let executor = Arc::new(locating(executor, run_id));
 
         // Progress is shown only for what is destroyed.
         let shown: Arc<HashMap<String, String>> = Arc::new(
@@ -3658,7 +3672,7 @@ impl ResourceEngine {
                         );
                         match &read.new_state {
                             None => crate::output::json_ui::record_drift(address, "delete"),
-                            Some(r) if *r != stored.state => {
+                            Some(r) if *r != padded => {
                                 crate::output::json_ui::record_drift(address, "update")
                             }
                             _ => {}
@@ -4219,6 +4233,21 @@ async fn deposed_changes(
 
 /// Destroy the plan's deposed objects (after the walk: their replacements and what uses them
 /// are applied), each then removed from the journal. One result per object.
+/// `executor` with each classified provider failure given its instance and run (design 0010,
+/// M6.3): the provider manager knows neither.
+fn locating(executor: NodeExecutor, run_id: Option<&str>) -> NodeExecutor {
+    let run_id = run_id.map(String::from);
+    Box::new(move |idx, node| {
+        let address = node.address().to_string();
+        let run_id = run_id.clone();
+        let done = executor(idx, node);
+        Box::pin(async move {
+            let located = |e| crate::provider::failure::locate(e, &address, run_id.as_deref());
+            done.await.map_err(located)
+        })
+    })
+}
+
 async fn destroy_deposed(
     pm: &ProviderManager,
     writer: &StateWriter,
@@ -5337,6 +5366,7 @@ fn orphan_change(
         prior_private: stored.private.clone(),
         deposed: None,
         upgraded_schema_version: None,
+        schema_version: None,
         index: row.index_key.as_ref().map(|k| match k.parse::<u64>() {
             Ok(n) => serde_json::Value::from(n),
             Err(_) => serde_json::Value::String(k.trim_matches('"').to_string()),
@@ -5360,6 +5390,8 @@ fn orphan_change(
         importing: None,
         refreshed: false,
         refreshed_gone: false,
+        gone: None,
+        drifted: None,
         ephemeral_paths: Vec::new(),
     }
 }
@@ -5891,6 +5923,7 @@ impl NodePlanner {
                 Ok(None)
             }
             Err(e) => {
+                let e = crate::provider::failure::locate(e, node.address(), None);
                 let msg = format!("{:#}", e);
                 lock(&self.errors).insert(idx, e);
                 Err(anyhow::anyhow!(msg))
@@ -6068,6 +6101,8 @@ impl NodePlanner {
 
                 // Refresh: call ReadResource to get actual cloud state (a destroy plan
                 // refreshed it already). Plan never writes state.
+                let mut gone = None;
+                let mut drifted = None;
                 let prior_state = match prior_state_padded {
                     Some(padded) if self.refresh && !self.destroy => {
                         let masked = stored
@@ -6078,7 +6113,7 @@ impl NodePlanner {
                             address,
                             provider_source,
                             resource_type,
-                            (&padded, stored_current.as_ref()),
+                            (&padded, Some(&padded)),
                             &prior_private,
                             &masked,
                         )
@@ -6090,6 +6125,9 @@ impl NodePlanner {
                                 // it if nothing else changes it, as Terraform saves refreshes.
                                 // shortcut: new private data alone is not saved; compare it
                                 // too if a provider relies on it.
+                                if padded != refreshed {
+                                    drifted = Some(padded.clone());
+                                }
                                 if stored_current.as_ref() != Some(&refreshed) {
                                     upgraded_schema_version = upgraded_schema_version
                                         .or(stored.and_then(|s| s.schema_version))
@@ -6109,6 +6147,7 @@ impl NodePlanner {
                                 // path overwrites the stale state row.
                                 info!(address = %address, "Resource no longer exists, planning create");
                                 resource_states.remove(address);
+                                gone = Some(padded);
                                 None
                             }
                         }
@@ -6306,6 +6345,7 @@ impl NodePlanner {
                     prior_private,
                     deposed: None,
                     upgraded_schema_version,
+                    schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
                     // Its own marks, which `plan` completes with the schema's.
@@ -6332,6 +6372,8 @@ impl NodePlanner {
                     importing,
                     refreshed: false,
                     refreshed_gone: false,
+                    gone,
+                    drifted,
                     ephemeral_paths,
                 }))
             }
@@ -6360,6 +6402,7 @@ impl NodePlanner {
                     prior_private: vec![],
                     deposed: None,
                     upgraded_schema_version: None,
+                    schema_version: None,
                     index: resource_index_to_json(index.as_ref()),
                     sensitive_attrs: Vec::new(),
                     new_sensitive: own_marks,
@@ -6380,11 +6423,14 @@ impl NodePlanner {
                     importing: None,
                     refreshed: false,
                     refreshed_gone: false,
+                    gone: None,
+                    drifted: None,
                     ephemeral_paths: Vec::new(),
                 };
 
-                // --refresh=false: skip data source cloud reads, use cached state
-                if !self.refresh {
+                // A plan with `-refresh=false` reads them too, as OpenTofu does (#199); a
+                // destroy plan with it reads none (OpenTofu's SkipRefresh), using cached state.
+                if self.destroy && !self.refresh {
                     let cached = self.prior_states.get(address).map(|c| c.state.clone());
                     return Ok(match cached {
                         Some(cached) => {
@@ -6393,17 +6439,9 @@ impl NodePlanner {
                             let marks = marks.map(|c| c.sensitive_attrs.clone());
                             Some(read_change(Some(cached), None, marks.unwrap_or_default()))
                         }
-                        None => {
-                            println!(
-                                "{}: {}",
-                                address,
-                                "Skipped (no cached state, use --refresh to read)".dimmed()
-                            );
-                            None
-                        }
+                        None => None,
                     });
                 }
-
                 let data_ctx = self.instance_ctx(node);
                 let lc = &config.lifecycle;
                 if !self.destroy {
@@ -6670,7 +6708,7 @@ fn scoped(ws: &WorkspaceConfig) -> impl Iterator<Item = &crate::config::types::R
 }
 
 /// ReadResource of `prior` (`(object sent, object compared)`: drift is noted against the
-/// second), with OpenTofu's `Refreshing state...` line and the JSON UI's messages
+/// second, padded to the schema as the plan's `resource_drift` compares it), with OpenTofu's `Refreshing state...` line and the JSON UI's messages
 /// (`masked`: its sensitive paths).
 async fn refresh_object(
     pm: &ProviderManager,

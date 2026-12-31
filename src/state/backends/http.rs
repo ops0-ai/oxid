@@ -3,7 +3,8 @@
 
 use anyhow::{bail, Context, Result};
 
-use super::{flag, refuse_settings, text, Read, Settings};
+use super::{flag, refuse_settings, text, Probe, Read, Settings};
+use crate::state::source::SourceVersion;
 
 pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
     // Its one state lands in whichever oxid workspace is selected; only asking for a named
@@ -16,6 +17,75 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
              OXID_WORKSPACE=<name> to choose where its one state lands."
         );
     }
+    let (req, source) = request(settings, reqwest::Method::GET)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("backend \"http\": GET {source} failed"))?;
+    let status = resp.status();
+    let meta = SourceVersion {
+        etag: (resp.headers().get(reqwest::header::ETAG))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        ..SourceVersion::default()
+    };
+    // As OpenTofu: 200 is the state, 204 and 404 (and an empty body) are none.
+    let state = match status.as_u16() {
+        200 => {
+            let body = crate::provider::registry::read_text_capped(
+                resp,
+                crate::provider::registry::MAX_LARGE,
+            )
+            .await
+            .context("backend \"http\": reading the state")?;
+            (!body.trim().is_empty()).then_some(body)
+        }
+        204 | 404 => None,
+        401 | 403 => bail!(
+            "backend \"http\": GET {source} was refused ({status}): check username and password \
+             (or TF_HTTP_USERNAME and TF_HTTP_PASSWORD)"
+        ),
+        _ => bail!("backend \"http\": GET {source} returned {status}"),
+    };
+    Ok(Read {
+        version: super::version_of(state.as_deref(), meta),
+        state,
+        source,
+        notes: Vec::new(),
+    })
+}
+
+/// `HEAD` of the address (design 0010, 6.1): never a GET, whose body is the state. A server
+/// that does not answer HEAD leaves it unchecked.
+pub(super) async fn probe(settings: &Settings) -> Result<Probe> {
+    let (req, source) = request(settings, reqwest::Method::HEAD)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("backend \"http\": HEAD {source} failed"))?;
+    let status = resp.status();
+    Ok(match status.as_u16() {
+        200..=299 | 404 => Probe::Ready,
+        401 | 403 => Probe::Denied(format!(
+            "backend \"http\": HEAD {source} was refused ({status}): check username and \
+             password (or TF_HTTP_USERNAME and TF_HTTP_PASSWORD)"
+        )),
+        405 | 501 => Probe::Unchecked(format!(
+            "backend \"http\": {source} does not answer HEAD ({status}), and a GET would read \
+             the state"
+        )),
+        _ => Probe::Unchecked(format!("backend \"http\": HEAD {source} returned {status}")),
+    })
+}
+
+/// A `method` request for `address`, with basic auth from `username` and `password` (or the
+/// address's own), and the address as messages show it (no credentials, no query).
+fn request(
+    settings: &Settings,
+    method: reqwest::Method,
+) -> Result<(reqwest::RequestBuilder, String)> {
     check_settings(settings)?;
     let Some(address) = text(settings, "address") else {
         bail!(
@@ -45,7 +115,7 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
     shown.set_query(None);
     shown.set_fragment(None);
     let source = shown.to_string();
-    let mut req = super::reader_client(insecure)?.get(bare);
+    let mut req = super::reader_client(insecure)?.request(method, bare);
     let decode = |s: &str| super::percent_decode(s);
     let user = (text(settings, "username").map(str::to_string))
         .or(Some(decode(url.username())).filter(|u| !u.is_empty()));
@@ -60,35 +130,7 @@ pub async fn read(settings: &Settings, _workspace: &str) -> Result<Read> {
         }
         req = req.basic_auth(user, password);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .with_context(|| format!("backend \"http\": GET {source} failed"))?;
-    let status = resp.status();
-    // As OpenTofu: 200 is the state, 204 and 404 (and an empty body) are none.
-    let state = match status.as_u16() {
-        200 => {
-            let body = crate::provider::registry::read_text_capped(
-                resp,
-                crate::provider::registry::MAX_LARGE,
-            )
-            .await
-            .context("backend \"http\": reading the state")?;
-            (!body.trim().is_empty()).then_some(body)
-        }
-        204 | 404 => None,
-        401 | 403 => bail!(
-            "backend \"http\": GET {source} was refused ({status}): check username and password \
-             (or TF_HTTP_USERNAME and TF_HTTP_PASSWORD)"
-        ),
-        _ => bail!("backend \"http\": GET {source} returned {status}"),
-    };
-    Ok(Read {
-        state,
-        source,
-        notes: Vec::new(),
-    })
+    Ok((req, source))
 }
 
 /// `url`'s host is this machine (`localhost`, `127.0.0.0/8`, `::1`).

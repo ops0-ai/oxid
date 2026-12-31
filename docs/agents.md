@@ -142,6 +142,43 @@ without a mark (an attribute the provider schema does not mark sensitive, a remo
 sensitive output copied into a resource) shows in a query of unencrypted state. The control that holds is encrypting the state
 ([encryption at rest](encryption.md)) and withholding the key from the agent.
 
+## Error codes of 0.11.4
+
+| Code | `next` | Meaning |
+|---|---|---|
+| `migration_required` | `ask_human` | Schema migration: oxid's database needs one only an administrator applies (`oxid state migrate`). Not a workspace migration |
+| `migration_in_progress` | `ask_human` | Workspace migration (`oxid migration ...`): the workspace's migration state refuses this command now (a handback waiting for its push, a Terraform write after the cut-over); the message names the command that ends it; `details` has `migration` (its id), `state` and `since` (when it entered that state) |
+| `migration_precondition` | `fix` | Workspace migration (`oxid migration ...`): a step's precondition failed, named in `details.precondition` (`state`, `record_current`, `attestation`, `old_runner`, `sqlite_ci`, `fingerprint`, `verify`, `noop_plan`, `pending_operations`, `source_differs`, or `transition` with `from` and `to`). `source_differs` is a person's decision despite `next: "fix"`: agent mode refuses `oxid sync -accept-source`, so ask a human (`details.missing`, `details.differing` list the addresses) |
+| `source_written` | `ask_human` | Workspace migration: Terraform or OpenTofu wrote the source after the cut-over; a human runs `oxid migration reconfirm`, `handback` or `retire` |
+| `verify_reference` | `fix` | `oxid migration verify` cannot use its OpenTofu reference: use the pinned one (`-reference-version`) |
+| `quarantined` | `ask_human` | An earlier run's operation at this address has an unknown outcome: a human runs `oxid state pending reconcile <address>` |
+| `encryption_downgrade` | `ask_human` | The workspace was encrypted and its key rows are gone: a human restores them from a backup |
+| `key_succession_unverified` | `ask_human` | The retired data key does not vouch for the current one: a human checks the key table and runs `oxid state encryption rekey` |
+| `state_corrupt` | `ask_human` | The state database is damaged: a human restores it from a backup |
+| `record_changed` | `retry` | The workspace's migration record changed while the command ran: run it again |
+
+In agent mode (0.11.4), these workspace migration and recovery commands are for a person
+(`approval_required`): `oxid migration freeze`, `cutover`, `handback`, `reconfirm`, `retire`,
+`abort` and `bulk cutover`, `oxid migration verify -keep`, and `oxid state pending reconcile`.
+`verify -reference PATH` and `OXID_REFERENCE_BIN` are refused with `verify_reference`: only the
+pinned `-reference-version` download is accepted, since a binary an agent chose would read the
+state copy. Agents may run
+`oxid migration assess`, `verify`, `status`, `bulk assess` and `bulk verify`, and
+`oxid state pending inspect`, which only read (verify writes only to its temporary directory, and
+records the result when the workspace has a migration record). An agent that meets `quarantined`
+runs `oxid state pending inspect` and shows the result to a person.
+
+`oxid sync -accept-source` (mirroring a handed-back workspace whose objects Terraform's state
+holds otherwise than oxid) is refused in agent mode (`approval_required`). From 0.11.4 `oxid sync`
+takes `-json`: `{"format_version": "1", "workspace", "updated", "added", "removed", "fidelity"}`.
+
+A provider call that fails adds `details.provider_failure` to the error, whatever its code:
+`{"provider", "address", "stage", "retryable", "run_id"}`, `stage` one of `install`, `start`,
+`schema`, `configure`, `validate`, `plan`, `apply`, `read`, `import`, `upgrade`, `close`.
+`retryable: true` (the provider or its API was unreachable, too slow or throttled) means the same
+command may succeed if run again; otherwise it fails the same way. Details that already had a
+value other than an object keep it under `details.value`.
+
 ## Who ran it (0.9.0)
 
 From 0.9.0, every run row also records who or what started it: `initiator_kind` (`agent`,

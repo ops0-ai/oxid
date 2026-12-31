@@ -1,0 +1,55 @@
+{
+  "reasons": [
+    {
+      "action_reason": null,
+      "actions": [
+        "create"
+      ],
+      "address": "local_file.f"
+    },
+    {
+      "action_reason": "replace_because_cannot_update",
+      "actions": [
+        "delete",
+        "create"
+      ],
+      "address": "terraform_data.t"
+    }
+  ],
+  "resource_drift": [
+    {
+      "address": "local_file.f",
+      "change": {
+        "actions": [
+          "delete"
+        ],
+        "after": null,
+        "after_sensitive": false,
+        "after_unknown": {},
+        "before": {
+          "content": "hi",
+          "content_base64": null,
+          "content_base64sha256": "j0NDRmSPa5bfid2pAcUXaxCm2Dlh3TwayItZstwyeqQ=",
+          "content_base64sha512": "FQoU7VvqbMcxz4bEFWasQnqNtI7xuf1iZmSzv7uZBx+kySLzPd44cZuMg1Tit6udd+Dmf8EoQ5IKcS5z1Vjhlw==",
+          "content_md5": "49f68a5c8493ec2c0bf489821c21fc3b",
+          "content_sha1": "c22b5f9178342609428d6f51b2c5af4c0bde6a42",
+          "content_sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+          "content_sha512": "150a14ed5bea6cc731cf86c41566ac427a8db48ef1b9fd626664b3bfbb99071fa4c922f33dde38719b8c8354e2b7ab9d77e0e67fc12843920a712e73d558e197",
+          "directory_permission": "0777",
+          "file_permission": "0777",
+          "filename": "./out.txt",
+          "id": "c22b5f9178342609428d6f51b2c5af4c0bde6a42",
+          "sensitive_content": null,
+          "source": null
+        },
+        "before_sensitive": {
+          "sensitive_content": true
+        }
+      },
+      "mode": "managed",
+      "name": "f",
+      "provider_name": "registry.opentofu.org/hashicorp/local",
+      "type": "local_file"
+    }
+  ]
+}

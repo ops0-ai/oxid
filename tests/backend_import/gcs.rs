@@ -90,3 +90,71 @@ fn gcs_prefix_layout_and_token() {
         assert!(!state5.join("oxid.db").exists());
     }
 }
+
+/// #201 (design 0010, M8.3): a first `init` against gcs whose Google token endpoint never
+/// answers ends at the reader deadline, naming the backend, with nothing created; one whose
+/// workspace listing never answers still imports and finishes with a warning.
+#[test]
+fn gcs_first_init_stalls_end_at_a_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let state_json = tfstate(root.path(), &["a"], "default");
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let token_uri = format!("http://{}/token", silent.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in silent.incoming().flatten() {
+            held.push(s);
+        }
+    });
+    let stub = Stub::start(move |r| match r.path.as_str() {
+        p if p.ends_with("alt=media") => (200, "application/json", state_json.clone()),
+        // The workspace listing (`hint_other_workspaces`) stalls.
+        _ => {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            (500, "text/plain", String::new())
+        }
+    });
+    let backend = |creds: &str| {
+        format!(
+            "terraform {{\n  backend \"gcs\" {{\n    bucket = \"bkt\"\n    prefix = \"app\"\n{creds}    storage_custom_endpoint = \"{}/storage/v1/\"\n  }}\n}}\n{}",
+            stub.url(),
+            config(&["a"])
+        )
+    };
+    let deadline = [("OXID_TEST_READER_TIMEOUT_SECS", "2")];
+    // gcloud's user credentials, refreshed at a token endpoint that never answers.
+    let creds = root.path().join("adc.json");
+    std::fs::write(
+        &creds,
+        serde_json::json!({
+            "type": "authorized_user", "client_id": "c", "client_secret": "s",
+            "refresh_token": "r", "token_uri": token_uri,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Forward slashes: a Windows path's backslashes are escapes in an HCL string.
+    let creds = creds.display().to_string().replace('\\', "/");
+    let setting = format!("    credentials = \"{creds}\"\n");
+    let (dir, state) = project(root.path(), "stalled-token", &backend(&setting));
+    let start = std::time::Instant::now();
+    let t = fails(oxid(&dir, &state, &["init"], &deadline));
+    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{t}");
+    assert!(t.contains("backend \"gcs\": no answer from"), "{t}");
+    assert!(!state.join("oxid.db").exists());
+    // The state reads; the listing after the import stalls: a warning, and init succeeds.
+    let (dir, state) = project(
+        root.path(),
+        "stalled-listing",
+        &backend("    access_token = \"gtok\"\n"),
+    );
+    let start = std::time::Instant::now();
+    let t = ok(oxid(&dir, &state, &["init"], &deadline));
+    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{t}");
+    assert!(t.contains("Imported 1"), "{t}");
+    assert!(
+        t.contains("could not list the gcs backend's other workspaces")
+            && t.contains("no answer from"),
+        "{t}"
+    );
+}

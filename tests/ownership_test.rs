@@ -82,7 +82,8 @@ fn remote_import_then_take_over(db: bool) {
         t.contains("Terraform still owns workspace \"default\" (a read-only mirror)")
             && t.contains(
                 "`oxid sync`, `oxid plan -detailed-exitcode` and `oxid apply -take-over`"
-            ),
+            )
+            && t.contains("`oxid migration`"),
         "{t}"
     );
     let warned = "the state of workspace \"default\" is now only in";

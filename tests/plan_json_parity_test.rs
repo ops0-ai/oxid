@@ -508,3 +508,201 @@ variable "c" {
         serde_json::from_str(&ok(oxid(dir.path(), &["show", "--json", "p2"]))).unwrap();
     assert_eq!(plan["variables"]["c"], json!({"value": "7"}));
 }
+
+#[allow(dead_code)]
+mod common;
+
+/// A local state whose output `v` is `value`.
+fn producer(value: &str) -> String {
+    format!(
+        r#"{{"version": 4, "terraform_version": "1.11.5", "serial": 1, "lineage": "aaaaaaaa-1111-2222-3333-444444444444", "outputs": {{"v": {{"value": "{value}", "type": "string"}}}}, "resources": []}}"#
+    )
+}
+
+const REFRESH_OFF: &str = r#"
+data "terraform_remote_state" "s" {
+  backend = "local"
+  config = {
+    path = "${path.module}/producer.tfstate"
+  }
+}
+resource "terraform_data" "use" {
+  input = data.terraform_remote_state.s.outputs.v
+}
+"#;
+
+/// #199 with `run` (an engine: args to exit code and text): apply, then `plan -refresh=false`
+/// plans nothing while the remote state is unchanged, and the update when it changed (the data
+/// source is read; only managed resources skip refresh).
+fn refresh_off_reads_data(dir: &Path, run: &dyn Fn(&[&str]) -> (i32, String)) -> Vec<i32> {
+    std::fs::write(dir.join("main.tf"), REFRESH_OFF).unwrap();
+    std::fs::write(dir.join("producer.tfstate"), producer("one")).unwrap();
+    assert_eq!(run(&["init"]).0, 0);
+    let (code, t) = run(&["apply", "-auto-approve"]);
+    assert_eq!(code, 0, "{t}");
+    let plan = ["plan", "-refresh=false", "-detailed-exitcode"];
+    let (same, t) = run(&plan);
+    assert_eq!(same, 0, "{t}");
+    std::fs::write(dir.join("producer.tfstate"), producer("two")).unwrap();
+    let (changed, t) = run(&plan);
+    assert!(t.contains(r#""one" -> "two""#), "{t}");
+    vec![same, changed]
+}
+
+#[test]
+fn test_refresh_off_reads_data_sources_as_tofu() {
+    let output = |o: Output| {
+        let t = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.code().unwrap_or(-1), t)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = refresh_off_reads_data(dir.path(), &|args| output(oxid(dir.path(), args)));
+    // What `tofu plan -refresh=false -detailed-exitcode` 1.11.5 exits with on these steps (the
+    // run below, recorded on darwin_arm64): 0 while the remote output is unchanged, 2 after.
+    assert_eq!(ours, [0, 2]);
+    let Some(tofu) = common::require("tofu", "compares #199 with `tofu plan`") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = refresh_off_reads_data(dir.path(), &|args| {
+        let mut cmd = Command::new(&tofu);
+        cmd.current_dir(dir.path())
+            .args(args)
+            .args(["-input=false", "-no-color"])
+            .env("TF_IN_AUTOMATION", "1")
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null());
+        output(cmd.output().unwrap())
+    });
+    assert_eq!(ours, theirs);
+}
+
+/// A destroy plan with `-refresh=false` reads no data source (OpenTofu's SkipRefresh walk):
+/// with the remote state made unreadable (a directory) after the apply, a normal plan fails
+/// reading it (exit 1) and the destroy plan plans the destroy (exit 2).
+fn destroy_refresh_off(dir: &Path, run: &dyn Fn(&[&str]) -> (i32, String)) -> Vec<i32> {
+    std::fs::write(dir.join("main.tf"), REFRESH_OFF).unwrap();
+    std::fs::write(dir.join("producer.tfstate"), producer("one")).unwrap();
+    assert_eq!(run(&["init"]).0, 0);
+    let (code, t) = run(&["apply", "-auto-approve"]);
+    assert_eq!(code, 0, "{t}");
+    std::fs::remove_file(dir.join("producer.tfstate")).unwrap();
+    std::fs::create_dir(dir.join("producer.tfstate")).unwrap();
+    let (read, _) = run(&["plan", "-refresh=false", "-detailed-exitcode"]);
+    let destroy = ["plan", "-destroy", "-refresh=false", "-detailed-exitcode"];
+    let (destroyed, t) = run(&destroy);
+    assert!(t.contains("1 to destroy"), "{t}");
+    vec![read, destroyed]
+}
+
+#[test]
+fn test_destroy_refresh_off_reads_no_data_source() {
+    let output = |o: Output| {
+        let t = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.code().unwrap_or(-1), t)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = destroy_refresh_off(dir.path(), &|args| output(oxid(dir.path(), args)));
+    // What `tofu` 1.11.5 exits with on these steps (the run below, recorded on darwin_arm64).
+    assert_eq!(ours, [1, 2]);
+    let Some(tofu) = common::require("tofu", "compares a refresh-off destroy plan with tofu")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = destroy_refresh_off(dir.path(), &|args| {
+        let mut cmd = Command::new(&tofu);
+        cmd.current_dir(dir.path())
+            .args(args)
+            .args(["-input=false", "-no-color"])
+            .env("TF_IN_AUTOMATION", "1")
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null());
+        output(cmd.output().unwrap())
+    });
+    assert_eq!(ours, theirs);
+}
+
+const DRIFT: &str = r#"
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "2.5.2" }
+  }
+}
+resource "local_file" "f" {
+  filename = "${path.module}/out.txt"
+  content  = "hi"
+}
+resource "terraform_data" "t" {
+  triggers_replace = [var.v]
+}
+variable "v" {
+  default = "a"
+}
+"#;
+
+/// The parts of a saved plan's JSON compared: `resource_drift`, and each change's actions and
+/// reason; OpenTofu's registry host written as oxid's.
+fn drift_and_reasons(plan_json: &str) -> Value {
+    let plan: Value =
+        serde_json::from_str(&plan_json.replace("registry.opentofu.org", "registry.terraform.io"))
+            .unwrap();
+    let reasons: Vec<Value> = (plan["resource_changes"].as_array().unwrap().iter())
+        .map(|c| {
+            json!({"address": c["address"], "actions": c["change"]["actions"],
+                   "action_reason": c["action_reason"]})
+        })
+        .collect();
+    json!({"resource_drift": plan["resource_drift"], "reasons": reasons})
+}
+
+/// An object a plan's refresh finds deleted outside (the file removed by hand) is planned anew
+/// and listed in `resource_drift` as a delete of the stored object; a `terraform_data` replaced
+/// by `triggers_replace` gives OpenTofu 1.11.5's reason, `replace_because_cannot_update`
+/// (1.12 names it `replace_by_triggers`; 1.11.5 is the baseline). Expected: what `tofu show
+/// -json` 1.11.5 gave (`tests/fixtures/plan_json/drift-gone-tofu-1.11.5.json`), and live tofu.
+#[test]
+fn test_drift_of_a_deleted_object_and_trigger_reason_match_tofu() {
+    let steps = |dir: &Path, run: &dyn Fn(&[&str]) -> String| {
+        std::fs::write(dir.join("main.tf"), DRIFT).unwrap();
+        run(&["init"]);
+        run(&["apply", "-auto-approve"]);
+        std::fs::remove_file(dir.join("out.txt")).unwrap();
+        run(&["plan", "-var", "v=b", "-out", "p"]);
+        drift_and_reasons(&run(&["show", "-json", "p"]))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ours = steps(dir.path(), &|args| ok(oxid(dir.path(), args)));
+    let recorded = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/plan_json/drift-gone-tofu-1.11.5.json"
+    );
+    let recorded = std::fs::read_to_string(recorded).unwrap();
+    let recorded = recorded.replace("registry.opentofu.org", "registry.terraform.io");
+    assert_eq!(ours, serde_json::from_str::<Value>(&recorded).unwrap());
+    let Some(tofu) = common::require("tofu", "compares plan JSON drift with `tofu show -json`")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = steps(dir.path(), &|args| {
+        let o = Command::new(&tofu)
+            .current_dir(dir.path())
+            .args(args)
+            .args(["-input=false"].iter().filter(|_| args[0] != "show"))
+            .env("CHECKPOINT_DISABLE", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        ok(o)
+    });
+    assert_eq!(ours, theirs);
+}

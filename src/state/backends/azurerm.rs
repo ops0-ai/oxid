@@ -6,8 +6,9 @@
 
 use anyhow::{bail, Context, Result};
 
-use super::{flag, text, Read, Settings};
+use super::{flag, text, Read, Settings, Stat};
 use crate::cloud_auth::azure;
+use crate::state::source::SourceVersion;
 
 /// The Blob service version oxid speaks (bearer tokens need 2017-11-09 or later).
 const VERSION: &str = "2021-12-02";
@@ -117,6 +118,16 @@ impl Container {
 
     /// A GET of `blob` (`None`: the container) with `query`, authorized.
     fn get(&self, blob: Option<&str>, query: &[(&str, &str)]) -> Result<reqwest::RequestBuilder> {
+        self.request(reqwest::Method::GET, blob, query)
+    }
+
+    /// A `method` request for `blob` (`None`: the container) with `query`, authorized.
+    fn request(
+        &self,
+        method: reqwest::Method,
+        blob: Option<&str>,
+        query: &[(&str, &str)],
+    ) -> Result<reqwest::RequestBuilder> {
         let mut url = self.url.clone();
         if let Some(blob) = blob {
             url.path_segments_mut()
@@ -137,7 +148,7 @@ impl Container {
             Auth::Key(key) => Some(azure::shared_key(
                 &self.account,
                 key,
-                "GET",
+                method.as_str(),
                 &url,
                 &headers,
                 0,
@@ -145,7 +156,7 @@ impl Container {
             Auth::Bearer(token) => Some(format!("Bearer {token}")),
             Auth::Sas(_) => None,
         };
-        let mut req = self.client.get(url).timeout(self.timeout);
+        let mut req = self.client.request(method, url).timeout(self.timeout);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -225,6 +236,10 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
         .headers()
         .get("x-ms-error-code")
         .is_some_and(|c| c == "BlobNotFound");
+    let meta = SourceVersion {
+        etag: etag(&resp),
+        ..SourceVersion::default()
+    };
     let state = match resp.status().as_u16() {
         200 => Some(
             crate::provider::registry::read_text_capped(resp, crate::provider::registry::MAX_LARGE)
@@ -235,11 +250,56 @@ pub async fn read(settings: &Settings, workspace: &str) -> Result<Read> {
         404 if missing_blob => None,
         _ => return Err(failed(&format!("reading {source}"), &resp)),
     };
+    let state = state.filter(|s| !s.trim().is_empty());
     Ok(Read {
-        state: state.filter(|s| !s.trim().is_empty()),
+        version: super::version_of(state.as_deref(), meta),
+        state,
         source,
         notes: Vec::new(),
     })
+}
+
+/// A response's `ETag` header.
+fn etag(resp: &reqwest::Response) -> Option<String> {
+    (resp.headers().get(reqwest::header::ETAG))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// The blob's `HEAD` (design 0010, 5.6 and 6.1): its ETag, never its body. OpenTofu's lock
+/// writes the blob's metadata (`terraformlockid`), which changes the ETag and not the state:
+/// an ETag that differs is a change only when the body read then differs too.
+pub(super) async fn stat(settings: &Settings, workspace: &str) -> Result<Stat> {
+    if text(settings, "key").is_none() {
+        bail!("backend \"azurerm\": `key` is not set (in the block or -backend-config)");
+    }
+    // shortcut: without `access_key`, `sas_token` or `use_azuread_auth`, each call lists the
+    // account key through Resource Manager (one more request per watch); cache it per process
+    // if the watch's cost shows.
+    let container = Container::new(settings).await?;
+    let blob = blob_name(settings, workspace);
+    let source = container.shown(&blob);
+    let resp = azure::send(container.request(reqwest::Method::HEAD, Some(&blob), &[])?)
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("backend \"azurerm\": reading {source} failed"))?;
+    let code = (resp.headers().get("x-ms-error-code")).and_then(|v| v.to_str().ok());
+    let empty = (resp.headers().get(reqwest::header::CONTENT_LENGTH)).is_some_and(|v| v == "0");
+    match resp.status().as_u16() {
+        // An empty blob (OpenTofu's lock makes one) holds no state, as `read` says.
+        200 if empty => Ok(Stat::Missing),
+        200 => Ok(Stat::Found(SourceVersion {
+            etag: etag(&resp),
+            ..SourceVersion::default()
+        })),
+        // A HEAD answer has no body: the error code is in its header.
+        404 if code == Some("BlobNotFound") => Ok(Stat::Missing),
+        // HEAD of a blob in a missing container may say only 404.
+        401 | 403 | 404 => Ok(Stat::Denied(
+            failed(&format!("reading {source}"), &resp).to_string(),
+        )),
+        _ => Err(failed(&format!("reading {source}"), &resp)),
+    }
 }
 
 /// The Terraform workspaces other than `default` with state in this container: the

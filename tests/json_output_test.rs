@@ -366,9 +366,10 @@ fn test_providers_drift_import_init_refresh_payloads() {
         doc(ImportTfstate {
             imported: 2,
             skipped: 1,
-            warnings: vec!["w".into()]
+            warnings: vec!["w".into()],
+            fidelity: Default::default(),
         }),
-        r#"{"format_version":"1","imported":2,"skipped":1,"warnings":["w"]}"#
+        r#"{"format_version":"1","imported":2,"skipped":1,"warnings":["w"],"fidelity":{"addresses":0,"outputs":0,"differences":[],"unknown":[],"not_kept":[],"notes":[]}}"#
     );
     assert_eq!(
         doc(ImportResource {
@@ -388,9 +389,10 @@ fn test_providers_drift_import_init_refresh_payloads() {
                 source: "terraform.tfstate".into(),
                 imported: 3,
                 skipped: 0,
+                fidelity: Default::default(),
             }),
         }),
-        r#"{"format_version":"1","providers":[{"source":"hashicorp/aws","status":"cached","path":"/p/aws"}],"imported_state":{"source":"terraform.tfstate","imported":3,"skipped":0}}"#
+        r#"{"format_version":"1","providers":[{"source":"hashicorp/aws","status":"cached","path":"/p/aws"}],"imported_state":{"source":"terraform.tfstate","imported":3,"skipped":0,"fidelity":{"addresses":0,"outputs":0,"differences":[],"unknown":[],"not_kept":[],"notes":[]}}}"#
     );
     assert_eq!(
         doc(Init {

@@ -1,0 +1,10 @@
+[
+  {
+    "address": "terraform_data.secret",
+    "path": ["output"],
+    "reason": "oxid marks terraform_data's output sensitive when its input is; OpenTofu 1.11 and 1.12 mark only the input. Safe (oxid hides more), not destructive.",
+    "accepted_by": "track V",
+    "accepted_at": "2026-12-29",
+    "reference": null
+  }
+]

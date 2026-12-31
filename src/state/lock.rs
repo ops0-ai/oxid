@@ -163,8 +163,40 @@ fn host_id() -> &'static str {
             // Unknown: matches no other process, so no lock is ever taken over early.
             return uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         }
+        // macOS: the machine's persistent UUID (`kern.uuid`) in place of the hostname, which
+        // changes with the network (DHCP) and would make a crashed run's holder look like
+        // another host's, leaving its locks to their lease. The boot time stays in the hash: a
+        // pid from before a reboot names no process now. A holder written by 0.11.3 (hashed
+        // with the hostname) looks like another host's to this: its locks wait for their lease
+        // instead of being taken over early, which is safe.
+        #[cfg(target_os = "macos")]
+        if let Some(machine) = machine_uuid() {
+            return hex::encode(&Sha256::digest(format!("{machine}\0{boot}"))[..6]);
+        }
         hex::encode(&Sha256::digest(format!("{}\0{boot}", hostname()))[..6])
     })
+}
+
+/// `kern.uuid`: the machine's persistent UUID (none when it cannot be read: the hostname is
+/// used, as before).
+#[cfg(target_os = "macos")]
+fn machine_uuid() -> Option<String> {
+    let name = std::ffi::CString::new("kern.uuid").ok()?;
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: `buf` and `len` describe a valid output buffer; the name is NUL-terminated.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let text = std::str::from_utf8(buf.get(..len)?).ok()?;
+    let text = text.trim_end_matches('\0').trim();
+    (rc == 0 && !text.is_empty()).then(|| text.to_string())
 }
 
 /// Whether `holder` (see [`process_holder`]) is a process of this host and boot that no

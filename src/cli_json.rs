@@ -105,6 +105,20 @@ impl ErrorObject {
             .filter(|r| r.code == code)
             .last()
             .and_then(|r| r.details.clone());
+        // A classified provider failure (design 0010, 11, M6.3), under any code.
+        let failure = crate::provider::failure::ProviderFailure::of(e);
+        let details = match (details, failure.and_then(|f| serde_json::to_value(f).ok())) {
+            (Some(serde_json::Value::Object(mut d)), Some(f)) => {
+                d.insert("provider_failure".into(), f);
+                Some(serde_json::Value::Object(d))
+            }
+            (None, Some(f)) => Some(serde_json::json!({ "provider_failure": f })),
+            // Details that are not an object are kept beside it, never dropped.
+            (Some(other), Some(f)) => {
+                Some(serde_json::json!({ "value": other, "provider_failure": f }))
+            }
+            (details, None) => details,
+        };
         ErrorObject {
             code,
             // Every secret the run noted masked, as oxid's payloads always are.
@@ -328,6 +342,19 @@ pub struct ImportTfstate {
     pub imported: usize,
     pub skipped: usize,
     pub warnings: Vec<String>,
+    /// What the import kept of the state it read (design 0010, 7).
+    pub fidelity: crate::migration::fidelity::FidelityReport,
+}
+
+/// `sync`: what the sync wrote into the workspace.
+#[derive(Debug, Serialize)]
+pub struct Sync {
+    pub workspace: String,
+    pub updated: usize,
+    pub added: usize,
+    pub removed: usize,
+    /// What the sync kept of the state it read (design 0010, 7).
+    pub fidelity: crate::migration::fidelity::FidelityReport,
 }
 
 /// `import resource ADDRESS ID`.
@@ -362,6 +389,8 @@ pub struct InitImport {
     pub source: String,
     pub imported: usize,
     pub skipped: usize,
+    /// What the import kept of the state it read (design 0010, 7).
+    pub fidelity: crate::migration::fidelity::FidelityReport,
 }
 
 /// `refresh`: the instances the refresh read again and kept, and those the providers reported

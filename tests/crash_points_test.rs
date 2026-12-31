@@ -519,11 +519,30 @@ fn run_case(pg: bool, name: &str, case: &Case, bugs: bool) {
         wait_for_reaping();
         // The state opens; its rows are as before the command, or as after it.
         let listed = p.run(&["state", "list"], &[]);
+        // A PostgreSQL read refuses a pending migration (design 0010, 4.4): run migrate again.
+        let pending = name == "migrate_postgres"
+            && !migrated(&p)
+            && project::text(&listed).contains("needs migration(s) 13 before");
         assert!(
-            listed.status.success() || !opened,
+            listed.status.success() || !opened || pending,
             "{at}: {}",
             project::text(&listed)
         );
+        // A readable inspection (design 0010, 18.1 M5.1): nothing of the killed process is in
+        // flight any more.
+        if listed.status.success() {
+            let o = p.run(&["state", "pending", "inspect", "-json"], &[]);
+            let doc: serde_json::Value = serde_json::from_slice(&o.stdout)
+                .unwrap_or_else(|e| panic!("{at}: inspect: {e}: {}", project::text(&o)));
+            let ops = doc["operations"].as_array().cloned().unwrap_or_default();
+            let unknown = ops.iter().any(|o| o["state"] == "unknown");
+            assert_eq!(
+                o.status.code(),
+                Some(if unknown { 2 } else { 0 }),
+                "{at}: {doc}"
+            );
+            assert!(ops.iter().all(|o| o["state"] != "in_flight"), "{at}: {doc}");
+        }
         let killed = snapshot(&p);
         if !(case.done)(&p) {
             let again = p.run(&args, &[]);

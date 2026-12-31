@@ -1,10 +1,12 @@
 name: Corpus
 
 # The module corpus (tests/e2e/corpus.sh): every case of tests/e2e/corpus-cases.csv planned by oxid
-# and OpenTofu 1.11.5, offline after init, the human plan and the plan JSON compared. Fails when a
-# case that matched in tests/e2e/corpus-baseline.csv stops matching, or the "same plan" count drops
-# below the baseline's. Weekly, and by hand before a release. Module checkouts and both provider
-# caches are kept between runs.
+# and OpenTofu, offline after init, the human plan and the plan JSON compared, once per reference:
+# 1.11.5 (baseline tests/e2e/corpus-baseline.csv) and 1.12.16 (tests/e2e/corpus-baseline-1.12.csv).
+# Fails when a case that matched in the reference's baseline stops matching, or the "same plan"
+# count drops below the baseline's. Weekly, and by hand before a release. Module checkouts and
+# both provider caches are kept between runs. The bench job times this build and the released
+# 0.11.3 on 1,000 generated resources (bench/run.sh); it records numbers and gates nothing.
 on:
   schedule:
     - cron: "41 2 * * 2"
@@ -24,11 +26,16 @@ env:
 
 jobs:
   corpus:
-    name: Corpus
+    name: Corpus (OpenTofu ${{ matrix.reference }})
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        reference: ["1.11.5", "1.12.16"]
     env:
       PROFILE: ${{ inputs.profile || 'release' }}
+      CORPUS_REFERENCE: ${{ matrix.reference }}
       # corpus.sh's defaults for CORPUS_SRC, E2E_PROVIDER_CACHE and TOFU_PLUGIN_CACHE, all
       # under ~/.cache/oxid-e2e (the cached path below).
       CORPUS_JOBS: "4"
@@ -58,7 +65,7 @@ jobs:
         # The reference the corpus compares with. No wrapper: corpus.sh reads tofu's own exit codes.
         uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1.0.8
         with:
-          tofu_version: 1.11.5
+          tofu_version: ${{ matrix.reference }}
           tofu_wrapper: false
 
       - name: Restore module checkouts and providers
@@ -66,8 +73,10 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/oxid-e2e
-          key: ${{ runner.os }}-corpus-${{ hashFiles('tests/e2e/corpus-cases.csv') }}-${{ github.run_id }}
-          restore-keys: ${{ runner.os }}-corpus-
+          key: ${{ runner.os }}-corpus-${{ matrix.reference }}-${{ hashFiles('tests/e2e/corpus-cases.csv') }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-corpus-${{ matrix.reference }}-
+            ${{ runner.os }}-corpus-
 
       - name: Run the corpus
         # Exits 2 when a module cannot be fetched (a partial run cannot be checked).
@@ -80,13 +89,13 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/oxid-e2e
-          key: ${{ runner.os }}-corpus-${{ hashFiles('tests/e2e/corpus-cases.csv') }}-${{ github.run_id }}
+          key: ${{ runner.os }}-corpus-${{ matrix.reference }}-${{ hashFiles('tests/e2e/corpus-cases.csv') }}-${{ github.run_id }}
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: corpus-results
+          name: corpus-results-${{ matrix.reference }}
           path: |
             results.csv
             corpus.md
@@ -94,3 +103,65 @@ jobs:
 
       - name: Compare with the baseline
         run: tests/e2e/corpus.sh check results.csv | tee -a "$GITHUB_STEP_SUMMARY"
+
+  bench:
+    name: Bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install protoc and GNU time
+        # bench/run.sh reads each step's peak memory from /usr/bin/time -v.
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler time
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install && rustc -V
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-corpus-release-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-corpus-release-
+
+      - name: Build oxid
+        run: cargo build --locked --release
+
+      - name: Download oxid 0.11.3
+        # Checked against its published .sha256, as the upgrade job in ci.yml does.
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/oxid-0.11.3"
+          mkdir -p "$d"
+          url="https://github.com/ops0-ai/oxid/releases/download/v0.11.3/oxid-linux-amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url" -o "$d/oxid-linux-amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url.sha256" -o "$d/oxid-linux-amd64.tar.gz.sha256"
+          (cd "$d" && sha256sum -c oxid-linux-amd64.tar.gz.sha256)
+          tar xzf "$d/oxid-linux-amd64.tar.gz" -C "$d" oxid
+          "$d/oxid" version | head -n 1
+
+      - name: Bench 1,000 resources, this build and 0.11.3
+        # Three runs each (BENCH_REPEAT): run 1 measures memory, writes and lock wait, runs 2
+        # and 3 are timed. Shared runners are noisy: compare the two tables of one job only.
+        timeout-minutes: 150
+        run: |
+          set -euo pipefail
+          BENCH_TAG=this-build bench/run.sh 1000 oxid
+          OXID_BIN="$RUNNER_TEMP/oxid-0.11.3/oxid" BENCH_TAG=v0.11.3 bench/run.sh 1000 oxid
+          for f in bench/results/*-1000-this-build.md bench/results/*-1000-v0.11.3.md; do
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-results
+          path: |
+            bench/results/*-1000-this-build.md
+            bench/results/*-1000-v0.11.3.md
+          if-no-files-found: warn
