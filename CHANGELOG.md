@@ -172,6 +172,10 @@ runners can share one database. On PostgreSQL, run `oxid state migrate` with 0.1
 - A verify directory kept with `-keep` is never removed by the 24-hour sweep of killed runs'
   directories.
 - The error for a key that does not match the workspace's names `oxid state encryption rotate-key`.
+- Two `oxid migration cutover` runs at once: the second is refused (`migration_precondition`,
+  `state`) while the first may still be running, instead of redoing its final sync so that both
+  failed. A rerun after a cutover that ended waits for that process to be gone; on Windows, which
+  cannot tell, it waits out the lock time (10 minutes) since the record's last change.
 
 ### Security
 
