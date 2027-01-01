@@ -1,7 +1,7 @@
 # Atlantis with oxid: the oxid release binary, checked against its .sha256 and its keyless
 # signature (made by ops0-ai/oxid's release.yml at that tag), and repos.yaml as the server's
 # repo config.
-#   docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.3 .
+#   docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.4 .
 # OXID_VERSION must be v0.10.0 or later (earlier releases are not signed). Both images are
 # pinned by digest: change a tag and its digest together.
 ARG ATLANTIS_IMAGE=ghcr.io/runatlantis/atlantis:v0.50.0@sha256:83570c831dd301871704b02375a20914a2d14cdb3192ea66170877e4aad05832
@@ -11,7 +11,7 @@ FROM ${COSIGN_IMAGE} AS cosign
 
 # Download and verify in a stage of its own: only the verified binary leaves it.
 FROM ${ATLANTIS_IMAGE} AS verify
-ARG OXID_VERSION=v0.11.3
+ARG OXID_VERSION=v0.11.4
 ARG TARGETARCH
 USER root
 COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign

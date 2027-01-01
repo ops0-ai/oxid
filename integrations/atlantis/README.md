@@ -11,7 +11,7 @@ Run oxid from [Atlantis](https://www.runatlantis.io) pull request workflows.
 ## Set up
 
 ```bash
-docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.3 integrations/atlantis
+docker build -t atlantis-oxid --build-arg OXID_VERSION=v0.11.4 integrations/atlantis
 ```
 
 A build stage checks the release archive against its `.sha256` and its keyless signature
