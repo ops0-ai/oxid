@@ -649,15 +649,20 @@ fn change_summary(
         (n, true) => format!("{n} to import, "),
         (n, false) => format!("{n} imported, "),
     };
+    // An interrupt (Ctrl-C) or lost locks stopped the run, as `ApplySummary` says.
+    let done = match crate::state::lock::stop_sent() {
+        true => "interrupted.",
+        false => "complete!",
+    };
     let message = match operation {
         "plan" => format!(
             "Plan: {}{add} to add, {change} to change, {remove} to destroy{}",
             imports(true),
             forgotten(true)
         ),
-        "destroy" => format!("Destroy complete! Resources: {remove} destroyed."),
+        "destroy" => format!("Destroy {done} Resources: {remove} destroyed."),
         _ => format!(
-            "Apply complete! Resources: {}{add} added, {change} changed, {remove} destroyed{}",
+            "Apply {done} Resources: {}{add} added, {change} changed, {remove} destroyed{}",
             imports(false),
             forgotten(false)
         ),

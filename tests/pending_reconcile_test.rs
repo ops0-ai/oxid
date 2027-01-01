@@ -123,12 +123,13 @@ fn every_boundary(db: &Db) {
             assert_eq!(op["state"], "unknown", "{at}");
             assert_eq!(op["quarantined"], true, "{at}");
 
-            // A plan reports it; every change there is refused, a full destroy's too (a
-            // create in its scope included: destroying the rest would orphan what it made),
-            // and nothing changes.
-            p.ok(&["plan"]);
+            // Every change there is refused, a plan's and a full destroy's too (a create in
+            // its scope included: destroying the rest would orphan what it made), and nothing
+            // changes.
             for args in [
-                &["apply", "-auto-approve"][..],
+                &["plan"][..],
+                &["plan", "--destroy"],
+                &["apply", "-auto-approve"],
                 &["destroy", "-auto-approve"],
             ] {
                 let o = p.run(args, &[]);
@@ -141,6 +142,11 @@ fn every_boundary(db: &Db) {
                 );
             }
             assert_eq!(rows(&p).len(), before.len(), "{at}");
+            // An excluded create is out of the destroy's scope: not refused for it.
+            if case.action == "create" {
+                let exclude = format!("-exclude={}", case.address);
+                p.ok(&["plan", "--destroy", &exclude]);
+            }
 
             // Shown only (exit 2), then the choice is recorded.
             let shown = p.run(

@@ -526,7 +526,7 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     assert_eq!(pending.len(), 1, "{pending:?}\n{out}");
     assert_eq!(pending[0]["address"], "time_sleep.slow");
     assert_eq!(pending[0]["action"], "create");
-    let plan = ok(oxid(dir.path(), &["plan"]));
+    let plan = fails(oxid(dir.path(), &["plan"]));
     assert!(plan.contains("time_sleep.slow (create, run"), "{plan}");
     let again = fails(oxid(dir.path(), &["apply", "--auto-approve"]));
     assert!(
@@ -589,19 +589,59 @@ fn an_interrupted_create_with_no_object_stays_pending() {
             stderr.contains("may have made the object anyway"),
             "{stderr}"
         );
+        // Not "Apply complete!": the run was interrupted.
+        let summary = rest.iter().find(|l| l.contains("Resources:"));
+        assert!(
+            summary.is_some_and(|l| l.starts_with("Apply interrupted.")),
+            "{rest:?}"
+        );
         assert!(query(dir.path(), "SELECT address FROM resources").is_empty());
         let pending = query(dir.path(), "SELECT address, action FROM pending_ops");
         assert_eq!(pending.len(), 1, "{pending:?}\n{stderr}");
         assert_eq!(pending[0]["address"], addr);
         assert_eq!(pending[0]["action"], "create");
 
+        // Reconcile cannot read a create with no id: inspect and apply name what resolves it.
+        let absent = "`oxid state pending reconcile time_static.a -absent`";
+        let import = "`oxid import resource time_static.a <id>`";
         let out = text(&oxid(dir.path(), &["state", "pending", "inspect"]));
         assert!(out.contains(addr), "{out}");
-        let out = ok(oxid(dir.path(), &["plan"]));
+        assert!(out.contains(absent) && out.contains(import), "{out}");
+        assert!(!out.contains("oxid:unknown"), "{out}");
+        // The plan is refused as the apply is, not shown as a create (or an import) to apply.
+        let o = oxid(dir.path(), &["plan", "-detailed-exitcode"]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{out}");
         assert!(out.contains("oxid import resource time_static.a"), "{out}");
+        assert!(out.contains("Refusing to change time_static.a"), "{out}");
+        let config = std::fs::read_to_string(dir.path().join("main.tf")).unwrap();
+        let block = "import {\n  to = time_static.a\n  id = \"2020-02-12T06:36:13Z\"\n}\n";
+        std::fs::write(dir.path().join("main.tf"), format!("{config}{block}")).unwrap();
+        let out = fails(oxid(dir.path(), &["plan", "-json"]));
+        assert!(out.contains("\"quarantined\""), "{out}");
+        std::fs::write(dir.path().join("main.tf"), config).unwrap();
         let out = fails(oxid(dir.path(), &["apply", "--auto-approve", "-json"]));
         assert!(out.contains("\"quarantined\""), "{out}");
+        // The refusal itself, not only the plan warning before it.
+        let refusal = "its id never came back: if it exists, `oxid import resource time_static.a \
+                       <id>`; if not, `oxid state pending reconcile time_static.a -absent`.";
+        assert!(out.contains(refusal), "{out}");
         assert!(query(dir.path(), "SELECT address FROM resources").is_empty());
+        // Its run's errored file may hold the object: recovering it comes first.
+        let run = query(dir.path(), "SELECT run_id FROM pending_ops")[0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let errored = dir.path().join(format!(".oxid/errored-{run}.json"));
+        std::fs::write(&errored, "{}").unwrap();
+        let out = text(&oxid(dir.path(), &["state", "pending", "inspect"]));
+        assert!(out.contains("`oxid state recover .oxid/errored-"), "{out}");
+        let out = fails(oxid(dir.path(), &["apply", "--auto-approve"]));
+        assert!(
+            out.contains("which may hold the object: run `oxid state recover"),
+            "{out}"
+        );
+        std::fs::remove_file(&errored).unwrap();
 
         let human = [("OXID_AGENT_DETECT", "0")];
         match resolve {
@@ -978,7 +1018,7 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
             assert_eq!(pending[0]["action"], "create");
             let out = text(&oxid(dir.path(), &["state", "pending", "inspect"]));
             assert!(out.contains("time_sleep.slow"), "{out}");
-            let out = ok(oxid(dir.path(), &["plan"]));
+            let out = fails(oxid(dir.path(), &["plan"]));
             assert!(
                 out.contains("oxid import resource time_sleep.slow"),
                 "{out}"

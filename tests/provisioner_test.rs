@@ -453,16 +453,21 @@ resource "terraform_data" "a" {{
     assert!(!p.apply(&fault).status.success());
     wait_for_reaping();
     // Nothing leaks: the new object is tainted in state, the old object's op is open, and
-    // the next plan lists it with its id.
+    // the next plan lists it with its id, and is refused: the address is quarantined.
     assert_eq!(p.statuses(), ["terraform_data.a tainted"]);
     assert_ne!(id(&p), old);
     assert_eq!(
         p.query("SELECT action FROM pending_ops"),
         ["replace-destroy"]
     );
-    let plan = text(&p.run(&["plan"], &[LOCK_TTL]));
+    let o = p.run(&["plan"], &[LOCK_TTL]);
+    let plan = text(&o);
     assert!(
         plan.contains("(replace-destroy") && plan.contains(&old),
+        "{plan}"
+    );
+    assert!(
+        !o.status.success() && plan.contains("Refusing to change terraform_data.a"),
         "{plan}"
     );
 

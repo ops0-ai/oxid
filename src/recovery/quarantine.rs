@@ -42,9 +42,11 @@ pub fn quarantined(pending: &[PendingOp], runs: &[RunRecord]) -> Vec<Quarantine>
 }
 
 /// Refuse (`quarantined`) a plan that changes any of `changing` while it is quarantined;
-/// `pending` is the workspace's journal rows other than deposed objects.
+/// `pending` is the workspace's journal rows other than deposed objects, `working_dir` where
+/// a run leaves its errored file.
 pub async fn refuse(
     backend: &dyn StateBackend,
+    working_dir: &str,
     workspace_id: &str,
     pending: &[PendingOp],
     changing: &[&str],
@@ -64,11 +66,33 @@ pub async fn refuse(
     if found.is_empty() {
         return Ok(());
     }
-    Err(error(&found))
+    Err(error(&found, working_dir))
+}
+
+/// What resolves a create (or replace-create) at `address` whose id never came back, which
+/// reconcile cannot read, as the plan's warning says; `errored` is its run's errored file, which
+/// may hold the object. `None` for any other action: reconcile reads it back.
+pub fn create_next_step(address: &str, action: &str, errored: Option<&str>) -> Option<String> {
+    let a = address;
+    let otherwise = format!(
+        "if it exists, `oxid import resource {a} <id>`; if not, `oxid state pending reconcile \
+         {a} -absent`"
+    );
+    match (action, errored) {
+        ("create" | "replace-create", Some(f)) => Some(format!(
+            "its run left {f}, which may hold the object: run `oxid state recover {f}` first"
+        )),
+        ("create", None) => Some(format!("its id never came back: {otherwise}")),
+        ("replace-create", None) => Some(format!(
+            "its replacement's id never came back: if the address is still in state \
+             (create_before_destroy), remove the extra object by hand; otherwise, {otherwise}"
+        )),
+        _ => None,
+    }
 }
 
 /// The `quarantined` refusal naming each of `found`.
-fn error(found: &[Quarantine]) -> anyhow::Error {
+fn error(found: &[Quarantine], working_dir: &str) -> anyhow::Error {
     let ops: Vec<String> = (found.iter())
         .map(|q| {
             let run = q.run_id.as_deref().unwrap_or("unknown");
@@ -78,9 +102,29 @@ fn error(found: &[Quarantine]) -> anyhow::Error {
     let mut addresses: Vec<&str> = found.iter().map(|q| q.address.as_str()).collect();
     addresses.sort();
     addresses.dedup();
-    let reconcile: Vec<String> = (addresses.iter())
-        .map(|a| format!("`oxid state pending reconcile {a}`"))
-        .collect();
+    let errored = |q: &Quarantine| {
+        let f = std::path::Path::new(working_dir)
+            .join(format!("errored-{}.json", q.run_id.as_deref()?));
+        f.exists().then(|| f.display().to_string())
+    };
+    // A create's id never came back: reconcile cannot read it, so name what resolves it.
+    let mut next: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for a in &addresses {
+        let step = (found.iter().filter(|q| q.address == *a))
+            .find_map(|q| create_next_step(a, &q.action, errored(q).as_deref()));
+        match step {
+            Some(step) => next.push(format!("{a}: {step}.")),
+            None => others.push(format!("`oxid state pending reconcile {a}`")),
+        }
+    }
+    if !others.is_empty() {
+        next.push(format!(
+            "Run {} to read it back and record what is true (`oxid state pending inspect` lists \
+             them).",
+            others.join(", ")
+        ));
+    }
     let details: Vec<serde_json::Value> = (found.iter())
         .map(|q| serde_json::json!({"address": q.address, "action": q.action, "run_id": q.run_id}))
         .collect();
@@ -89,11 +133,10 @@ fn error(found: &[Quarantine]) -> anyhow::Error {
         format!(
             "Refusing to change {}: an earlier run started a provider operation there and never \
              saved its outcome, so whether the object exists or what it holds is unknown: {}. \
-             Run {} to read it back and record what is true (`oxid state pending inspect` lists \
-             them). Nothing was changed.",
+             {} Nothing was changed.",
             addresses.join(", "),
             ops.join(", "),
-            reconcile.join(", ")
+            next.join(" ")
         ),
         serde_json::json!({ "quarantined": details }),
     )
