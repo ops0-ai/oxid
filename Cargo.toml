@@ -101,7 +101,7 @@ rcgen = "0.14.12"
 tokio-rustls = { version = "0.26", default-features = false }
 # go-plugin's AutoMTLS server keys are P-521, which ring does not verify; in Cargo.lock
 # through pgp.
-p521 = { version = "0.13.3", default-features = false, features = ["ecdsa"] }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdsa"] }
 
 # Provider SHA256SUMS signature verification (pure-Rust OpenPGP). 0.21.1 rather than the newest
 # 0.22.x, which was under two weeks old when adopted; bzip2 default feature not needed.
