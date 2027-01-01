@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.11.4)
+## v0.11.4-rc.3 (2026-12-31, pre-release)
 
 ### Fixed
 
