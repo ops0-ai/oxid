@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.11.4 (2027-01-01)
+
+Migration and trust, from 0.11.4-rc.1, rc.2 and rc.3 (below; read rc.1's "Changed" and
+[upgrading from 0.11.3](docs/migrating.md#upgrading-from-oxid-0113) first). No changes since rc.3.
+
 ## v0.11.4-rc.3 (2026-12-31, pre-release)
 
 ### Fixed

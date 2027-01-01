@@ -8,7 +8,7 @@ that workflow, at that release's tag, and GitHub's OIDC issuer.
 In the commands below, set the release first:
 
 ```bash
-VERSION=v0.11.3
+VERSION=v0.11.4
 IDENTITY="https://github.com/ops0-ai/oxid/.github/workflows/release.yml@refs/tags/$VERSION"
 ISSUER="https://token.actions.githubusercontent.com"
 ```

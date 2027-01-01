@@ -389,7 +389,7 @@ With GitLab CI:
 oxid-plan:
   image: debian:12
   variables:
-    OXID_VERSION: v0.11.3
+    OXID_VERSION: v0.11.4
     GIT_DEPTH: "0"                     # the full history
     OXID_STALE_GUARD: strict
   script:
