@@ -363,7 +363,7 @@ With the GitHub Action ([`integrations/github-actions`](../integrations/github-a
           fetch-depth: 0                   # oxid checks each resource's last writer
       - uses: ops0-ai/oxid/integrations/github-actions@<full commit SHA>
         with:
-          version: 0.11.3
+          version: 0.11.4
           working-directory: infra
         env:
           OXID_DATABASE_URL: ${{ secrets.OXID_DATABASE_URL }}
