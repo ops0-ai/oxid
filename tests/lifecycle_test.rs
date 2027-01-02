@@ -547,15 +547,9 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
     ok(oxid(dir.path(), &["apply", "--auto-approve"]));
 }
 
-/// A create interrupted while in flight whose provider answers with an error and no object (the
-/// Google provider's "context has been cancelled", after which the cloud may still finish it)
-/// keeps its journal row: inspect lists it, plans warn and name `oxid import`, applies refuse
-/// (`quarantined`, no second create) until `reconcile -absent` or an import resolves it. Before,
-/// the row was cleared and nothing said the object may exist. `apply-cancelled` answers so once
-/// the interrupt comes.
-#[cfg(unix)]
 /// An interrupt with `-parallelism=1`: only the instance that started is shown "Creating...",
 /// not those still waiting for their turn (they never start).
+#[cfg(unix)]
 #[test]
 fn an_interrupt_shows_only_what_started() {
     use std::io::{BufRead, BufReader};
@@ -589,6 +583,13 @@ fn an_interrupt_shows_only_what_started() {
     assert_eq!(query(dir.path(), "SELECT id FROM pending_ops").len(), 1);
 }
 
+/// A create interrupted while in flight whose provider answers with an error and no object (the
+/// Google provider's "context has been cancelled", after which the cloud may still finish it)
+/// keeps its journal row: inspect lists it, plans warn and name `oxid import`, applies refuse
+/// (`quarantined`, no second create) until `reconcile -absent` or an import resolves it. Before,
+/// the row was cleared and nothing said the object may exist. `apply-cancelled` answers so once
+/// the interrupt comes.
+#[cfg(unix)]
 #[test]
 fn an_interrupted_create_with_no_object_stays_pending() {
     use std::io::{BufRead, BufReader};
