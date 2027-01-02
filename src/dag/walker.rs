@@ -432,8 +432,10 @@ fn spawn_node(
     let statuses = Arc::clone(statuses);
     let tx = tx.clone();
 
+    let start_times = Arc::clone(start_times);
+    let running_info = Arc::clone(running_info);
+
     statuses.insert(idx, NodeStatus::Running);
-    start_times.insert(idx, Instant::now());
 
     // Only show progress for resources that have actual changes
     let show_progress = if let Some(ref changed) = changed_addresses {
@@ -443,11 +445,7 @@ fn spawn_node(
     };
 
     // Show progress for resources only (not outputs, not unchanged)
-    if !is_output
-        && show_progress
-        && mode != WalkMode::Plan
-        && !crate::state::lock::stop_requested()
-    {
+    let progress = if !is_output && show_progress && mode != WalkMode::Plan {
         // Use the planned action to determine the verb
         let action = changed_addresses
             .as_ref()
@@ -466,36 +464,36 @@ fn spawn_node(
             },
         };
 
-        println!("{}: {}...", address, verb_progress.cyan());
+        Some(RunningNode {
+            address: address.clone(),
+            verb_progress,
+            verb_past,
+        })
+    } else {
+        None
+    };
 
-        running_info.insert(
-            idx,
-            RunningNode {
-                address: address.clone(),
-                verb_progress,
-                verb_past,
-            },
-        );
-    }
-
-    let reported = running_info.contains_key(&idx);
     // Made here: `tokio::spawn` drops the span context. Its time includes the permit wait.
     let span = node_span(mode, is_output, &address, changed_addresses);
     let task_span = span.clone();
     let task = async move {
         let _permit = semaphore.acquire().await.unwrap();
-        // Once it runs, as OpenTofu reports the start inside the node.
-        if reported && !crate::state::lock::stop_requested() {
-            crate::output::json_ui::apply_start(&address, is_data);
-        }
-
-        // A panicking node fails like an error; otherwise its result never arrives and the
-        // walk waits forever.
+        start_times.insert(idx, Instant::now());
         // After an interrupt (or lost locks, or a failed state write) nothing new starts;
         // running nodes finish.
         // It only orders: it completes, so what waits for it stops as it would after the
         // instances themselves (unreported, its own dependents skipped).
         let stopped = !fan && crate::state::lock::stop_requested();
+        // Once it runs (not while it waits for a permit), as OpenTofu reports the start
+        // inside the node: what never started is never shown starting.
+        if let Some(info) = progress.filter(|_| !stopped) {
+            println!("{}: {}...", address, info.verb_progress.cyan());
+            running_info.insert(idx, info);
+            crate::output::json_ui::apply_start(&address, is_data);
+        }
+
+        // A panicking node fails like an error; otherwise its result never arrives and the
+        // walk waits forever.
         let result = if stopped {
             Ok(None)
         } else {

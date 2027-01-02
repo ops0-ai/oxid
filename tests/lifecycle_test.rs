@@ -554,6 +554,41 @@ resource "time_sleep" "slow" {{ create_duration = "4s" }}
 /// the row was cleared and nothing said the object may exist. `apply-cancelled` answers so once
 /// the interrupt comes.
 #[cfg(unix)]
+/// An interrupt with `-parallelism=1`: only the instance that started is shown "Creating...",
+/// not those still waiting for their turn (they never start).
+#[test]
+fn an_interrupt_shows_only_what_started() {
+    use std::io::{BufRead, BufReader};
+    let dir = project(&format!(
+        "{PROVIDERS}\nresource \"time_static\" \"a\" {{\n  count = 3\n}}\n"
+    ));
+    ok(oxid(dir.path(), &["init"]));
+    let fault = [("OXID_TEST_FAULT", "apply-cancelled:time_static")];
+    let args = ["apply", "--auto-approve", "-parallelism=1"];
+    let mut child = oxid_cmd(dir.path(), &args, &fault)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while query(dir.path(), "SELECT id FROM pending_ops").is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the create never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // SAFETY: signals the oxid process this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out: Vec<String> = lines.map_while(Result::ok).collect();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(130), "{out:?}");
+    let started: Vec<&String> = out.iter().filter(|l| l.contains("Creating...")).collect();
+    assert_eq!(started.len(), 1, "{out:?}");
+    assert_eq!(query(dir.path(), "SELECT id FROM pending_ops").len(), 1);
+}
+
 #[test]
 fn an_interrupted_create_with_no_object_stays_pending() {
     use std::io::{BufRead, BufReader};
