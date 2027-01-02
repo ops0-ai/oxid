@@ -520,7 +520,7 @@ fn test_failure_skips_only_the_dependents() {
         assert_eq!(in_state(dir.path()), want, "{n}: {out}");
         assert!(
             out.contains(&format!(
-                "{} added, 0 changed, 0 destroyed, 1 failed",
+                "Apply failed. Resources: {} added, 0 changed, 0 destroyed, 1 failed.",
                 n + 1
             )),
             "{n}: {out}"
