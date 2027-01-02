@@ -35,8 +35,12 @@ does not depend on its name or tags.
   (a person may override with `-allow-shared-objects`); rows that already share one still only warn.
 - Point 3: 0.11.5 ships the provider's list resources only. Cloud inventory APIs wait for a
   verified gap: the AWS provider lists every type of the first verified set.
-- Point 4: absence also needs the same block key (provider configuration, filter, limit) in
-  start order and a witness from the same account and region (design 0011, 8.4).
+- Point 4: absence also needs scope attributes for the type, the same block key (provider
+  configuration, filter, limit, instance key) in the same workspace ordered by its scan sequence,
+  and a witness from the same scope (design 0011, 8.4); types without scope attributes never
+  become absent.
+- Point 2 (digest): the identity digest covers the type and the canonical identity, not the
+  provider source, whose stored forms differ (design 0011, 6.2).
 
 ## Consequences
 
