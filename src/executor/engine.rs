@@ -462,10 +462,12 @@ impl std::fmt::Display for ApplySummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let action = if self.is_destroy { "Destroy" } else { "Apply" };
         let time = format_elapsed(self.elapsed_secs);
-        // An interrupt (Ctrl-C) or lost locks stopped the run: it did not complete.
-        let action = match crate::state::lock::stop_sent() {
-            true => format!("{action} interrupted."),
-            false => format!("{action} complete!"),
+        // An interrupt (Ctrl-C) or lost locks stopped the run, or a resource failed: it did
+        // not complete.
+        let action = match (crate::state::lock::stop_sent(), self.failed > 0) {
+            (true, _) => format!("{action} interrupted."),
+            (false, true) => format!("{action} failed."),
+            (false, false) => format!("{action} complete!"),
         };
         if self.is_destroy {
             write!(f, "{action} Resources: {} destroyed", self.destroyed)?;
@@ -516,6 +518,8 @@ pub struct ResourceEngine {
     provider_manager: Arc<ProviderManager>,
     parallelism: usize,
     mask_unchanged: bool,
+    /// Where a run leaves its errored file, which a `quarantined` refusal names (`-w`).
+    working_dir: String,
     /// The ephemeral resource instances open (design 0008, 3.6).
     ephemerals: Arc<super::ephemeral::EphemeralHandles>,
 }
@@ -539,6 +543,7 @@ impl ResourceEngine {
             provider_manager,
             parallelism,
             mask_unchanged: true,
+            working_dir: ".oxid".into(),
             ephemerals,
         }
     }
@@ -562,6 +567,12 @@ impl ResourceEngine {
     /// Turn off when only the changes are shown: masking is the costly part of a large plan.
     pub fn mask_unchanged(mut self, yes: bool) -> Self {
         self.mask_unchanged = yes;
+        self
+    }
+
+    /// The working directory (`-w`), where a run leaves its errored file.
+    pub fn working_dir(mut self, dir: &str) -> Self {
+        self.working_dir = dir.into();
         self
     }
 
@@ -800,6 +811,31 @@ impl ResourceEngine {
         }
         if !destroy && !targets.is_empty() {
             refuse_untargeted_moves(&moves, targets)?;
+        }
+        // A quarantined `import` target is refused (as its apply is) before its import read,
+        // whose own error (an id that does not exist) would hide the refusal. After the moves:
+        // a target with a row (moved there or not) is not read.
+        let reading: Vec<&str> = (imports.keys())
+            .filter(|a| !destroy && !rows.iter().any(|r| &r.address == *a))
+            .filter(|a| {
+                target_indices
+                    .as_ref()
+                    .is_none_or(|t| node_map.get(a.as_str()).is_some_and(|i| t.contains(i)))
+            })
+            .map(String::as_str)
+            .collect();
+        if !reading.is_empty() {
+            let pending = (backend
+                .list_pending_ops(workspace_id, crate::state::lock::process_holder()))
+            .await?;
+            crate::recovery::quarantine::refuse(
+                backend,
+                &self.working_dir,
+                workspace_id,
+                &pending,
+                &reading,
+            )
+            .await?;
         }
         // A resource planned to expand from another prior object than the whole graph's
         // moves give it (design 0005) is planned again, with what depends on it; checked

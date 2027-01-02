@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased (0.11.5)
+
+### Fixed
+
+- A run with more ready instances than `-parallelism` printed "Creating..." (or "Updating...",
+  "Destroying...") for every one at once, also those still waiting for a slot, then "Still
+  creating..." for them while they waited, and their "complete after Xs" counted the wait. An
+  interrupted apply (Ctrl-C) showed instances starting that never did. The line, and its time,
+  now start when the instance really starts.
+- A failed apply (or destroy) said "Apply complete! Resources: ..., 1 failed." before its
+  error. It now says "Apply failed. Resources: ..." ("Destroy failed." for a destroy), with the
+  same counts, and the error after it says "Error: 1 resource(s) failed" (not "Apply failed: 1
+  resource(s) failed").
+- An `import` block at a quarantined address ran the provider's import read before the
+  `quarantined` refusal, so an id the provider could not read failed with the provider's error
+  instead. The refusal now comes first, before the plan is shown (so `plan` no longer prints the
+  plan it refuses in that case), and `blast-radius` in plan mode refuses it too.
+
 ## v0.11.4 (2027-01-01)
 
 Migration and trust, from 0.11.4-rc.1, rc.2 and rc.3 (below; read rc.1's "Changed" and

@@ -6393,8 +6393,9 @@ async fn cmd_plan(
     let progress_to_stderr = json.then(StdoutToStderr::new).transpose()?;
     let pm = Arc::new(provider_manager(&cli.working_dir));
     warn_dev_overrides(&pm, false)?;
-    let engine =
-        ResourceEngine::new(pm, cli.parallelism).mask_unchanged(json || out_file.is_some());
+    let engine = ResourceEngine::new(pm, cli.parallelism)
+        .mask_unchanged(json || out_file.is_some())
+        .working_dir(&cli.working_dir);
 
     // A refusal of the plan (a lazy `unsupported`, design 0007 3, 6.6) is a refused run.
     // Only a refusal: a plan wrote no run row for any other error (a busy database included).
@@ -6825,7 +6826,9 @@ async fn cmd_apply(
 
     let pm = Arc::new(provider_manager(&cli.working_dir));
     warn_dev_overrides(&pm, false)?;
-    let engine = ResourceEngine::new(pm, cli.parallelism).mask_unchanged(false);
+    let engine = ResourceEngine::new(pm, cli.parallelism)
+        .mask_unchanged(false)
+        .working_dir(&cli.working_dir);
 
     // Plan first, or the saved plan
     let (plan, plan_opts, origin) = match (plan_file, here) {
@@ -7400,7 +7403,7 @@ async fn cmd_apply(
             output::json_ui::failures(&summary.results);
             return Err(output::json_ui::Reported.into());
         }
-        anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
+        anyhow::bail!("{} resource(s) failed", summary.failed);
     }
     if plan_opts.refresh_only {
         emit_refreshed(&plan);
@@ -9643,7 +9646,7 @@ async fn cmd_destroy(
             output::json_ui::failures(&summary.results);
             return Err(output::json_ui::Reported.into());
         }
-        anyhow::bail!("Destroy failed: {} resource(s) failed", summary.failed);
+        anyhow::bail!("{} resource(s) failed", summary.failed);
     }
     output::json_ui::apply_summary(Some(&summary));
     if summary.forgotten_by_lifecycle > 0 && !suppress_forget_errors {
@@ -13294,7 +13297,7 @@ async fn cmd_blast_radius(
         let b = backend.as_ref().unwrap();
         let ws = selected_workspace(cli, &**b).await?;
         let pm = Arc::new(provider_manager(&cli.working_dir));
-        let engine = ResourceEngine::new(pm, cli.parallelism);
+        let engine = ResourceEngine::new(pm, cli.parallelism).working_dir(&cli.working_dir);
         let plan = engine
             .plan(&workspace, &**b, &ws.id, &PlanOptions::default())
             .await?;
