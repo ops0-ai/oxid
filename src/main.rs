@@ -7403,7 +7403,7 @@ async fn cmd_apply(
             output::json_ui::failures(&summary.results);
             return Err(output::json_ui::Reported.into());
         }
-        anyhow::bail!("Apply failed: {} resource(s) failed", summary.failed);
+        anyhow::bail!("{} resource(s) failed", summary.failed);
     }
     if plan_opts.refresh_only {
         emit_refreshed(&plan);
@@ -9646,7 +9646,7 @@ async fn cmd_destroy(
             output::json_ui::failures(&summary.results);
             return Err(output::json_ui::Reported.into());
         }
-        anyhow::bail!("Destroy failed: {} resource(s) failed", summary.failed);
+        anyhow::bail!("{} resource(s) failed", summary.failed);
     }
     output::json_ui::apply_summary(Some(&summary));
     if summary.forgotten_by_lifecycle > 0 && !suppress_forget_errors {

@@ -525,6 +525,9 @@ fn test_failure_skips_only_the_dependents() {
             )),
             "{n}: {out}"
         );
+        // The error after it does not repeat "Apply failed".
+        assert!(out.contains("1 resource(s) failed"), "{n}: {out}");
+        assert!(!out.contains("Apply failed:"), "{n}: {out}");
     }
 }
 
