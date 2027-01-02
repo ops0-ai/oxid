@@ -24,6 +24,24 @@ does not depend on its name or tags.
    from a complete scan of that type in that scope.
 5. Edges are `confirmed` (configuration or provider) or `inferred` (evidence), never mixed.
 
+## Amendment (2027-01-02, design 0011)
+
+- Point 1: observed identities are kept one row per object and workspace (`observations`), and
+  the append-only record is which object each list block of each scan listed (`scan_listings`),
+  with appear and absent transitions as drift events; retention keeps the newest 20 complete scans
+  per block and drift events resolved for under 180 days. Unowned objects' attributes are not
+  observed in 0.11.5.
+- Point 2: a new import of a strong identity another workspace holds is refused in the commit
+  (a person may override with `-allow-shared-objects`); rows that already share one still only warn.
+- Point 3: 0.11.5 ships the provider's list resources only. Cloud inventory APIs wait for a
+  verified gap: the AWS provider lists every type of the first verified set.
+- Point 4: absence also needs scope attributes for the type, the same block key (provider
+  configuration, filter, limit, instance key) in the same workspace ordered by its scan sequence,
+  and a witness from the same scope (design 0011, 8.4); types without scope attributes never
+  become absent.
+- Point 2 (digest): the identity digest covers the type and the canonical identity, not the
+  provider source, whose stored forms differ (design 0011, 6.2).
+
 ## Consequences
 
 Protocol 5.10/6.10 support is a prerequisite (I0). Observations need retention limits and
