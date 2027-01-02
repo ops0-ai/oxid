@@ -792,31 +792,6 @@ impl ResourceEngine {
                 Some(included)
             };
 
-        // A quarantined `import` target is refused (as its apply is) before its import read,
-        // whose own error (an id that does not exist) would hide the refusal.
-        let reading: Vec<&str> = (imports.keys())
-            .filter(|a| !destroy && !stored.contains_key(*a))
-            .filter(|a| {
-                target_indices
-                    .as_ref()
-                    .is_none_or(|t| node_map.get(a.as_str()).is_some_and(|i| t.contains(i)))
-            })
-            .map(String::as_str)
-            .collect();
-        if !reading.is_empty() {
-            let pending = (backend
-                .list_pending_ops(workspace_id, crate::state::lock::process_holder()))
-            .await?;
-            crate::recovery::quarantine::refuse(
-                backend,
-                &self.working_dir,
-                workspace_id,
-                &pending,
-                &reading,
-            )
-            .await?;
-        }
-
         // Pre-load existing resource states once: prior states for planning, and the shared
         // map so cross-resource references resolve.
         let mut prior_states = HashMap::new();
@@ -836,6 +811,31 @@ impl ResourceEngine {
         }
         if !destroy && !targets.is_empty() {
             refuse_untargeted_moves(&moves, targets)?;
+        }
+        // A quarantined `import` target is refused (as its apply is) before its import read,
+        // whose own error (an id that does not exist) would hide the refusal. After the moves:
+        // a target with a row (moved there or not) is not read.
+        let reading: Vec<&str> = (imports.keys())
+            .filter(|a| !destroy && !rows.iter().any(|r| &r.address == *a))
+            .filter(|a| {
+                target_indices
+                    .as_ref()
+                    .is_none_or(|t| node_map.get(a.as_str()).is_some_and(|i| t.contains(i)))
+            })
+            .map(String::as_str)
+            .collect();
+        if !reading.is_empty() {
+            let pending = (backend
+                .list_pending_ops(workspace_id, crate::state::lock::process_holder()))
+            .await?;
+            crate::recovery::quarantine::refuse(
+                backend,
+                &self.working_dir,
+                workspace_id,
+                &pending,
+                &reading,
+            )
+            .await?;
         }
         // A resource planned to expand from another prior object than the whole graph's
         // moves give it (design 0005) is planned again, with what depends on it; checked
