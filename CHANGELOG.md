@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased (0.11.5)
+
+### Fixed
+
+- An interrupted apply (Ctrl-C) printed "Creating..." (or "Updating...", "Destroying...") for
+  every ready instance at once, also those still waiting for a `-parallelism` slot, which then
+  never started. The line is now printed once the instance really starts.
+- A failed apply (or destroy) said "Apply complete! Resources: ..., 1 failed." before its
+  error. It now says "Apply failed. Resources: ..." ("Destroy failed." for a destroy), with the
+  same counts.
+- An `import` block at a quarantined address ran the provider's import read before the
+  `quarantined` refusal, so an id the provider could not read failed with the provider's error
+  instead. The refusal now comes first.
+
 ## v0.11.4 (2027-01-01)
 
 Migration and trust, from 0.11.4-rc.1, rc.2 and rc.3 (below; read rc.1's "Changed" and
