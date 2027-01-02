@@ -518,6 +518,8 @@ pub struct ResourceEngine {
     provider_manager: Arc<ProviderManager>,
     parallelism: usize,
     mask_unchanged: bool,
+    /// Where a run leaves its errored file, which a `quarantined` refusal names (`-w`).
+    working_dir: String,
     /// The ephemeral resource instances open (design 0008, 3.6).
     ephemerals: Arc<super::ephemeral::EphemeralHandles>,
 }
@@ -541,6 +543,7 @@ impl ResourceEngine {
             provider_manager,
             parallelism,
             mask_unchanged: true,
+            working_dir: ".oxid".into(),
             ephemerals,
         }
     }
@@ -564,6 +567,12 @@ impl ResourceEngine {
     /// Turn off when only the changes are shown: masking is the costly part of a large plan.
     pub fn mask_unchanged(mut self, yes: bool) -> Self {
         self.mask_unchanged = yes;
+        self
+    }
+
+    /// The working directory (`-w`), where a run leaves its errored file.
+    pub fn working_dir(mut self, dir: &str) -> Self {
+        self.working_dir = dir.into();
         self
     }
 
@@ -782,6 +791,31 @@ impl ResourceEngine {
                 }
                 Some(included)
             };
+
+        // A quarantined `import` target is refused (as its apply is) before its import read,
+        // whose own error (an id that does not exist) would hide the refusal.
+        let reading: Vec<&str> = (imports.keys())
+            .filter(|a| !destroy && !stored.contains_key(*a))
+            .filter(|a| {
+                target_indices
+                    .as_ref()
+                    .is_none_or(|t| node_map.get(a.as_str()).is_some_and(|i| t.contains(i)))
+            })
+            .map(String::as_str)
+            .collect();
+        if !reading.is_empty() {
+            let pending = (backend
+                .list_pending_ops(workspace_id, crate::state::lock::process_holder()))
+            .await?;
+            crate::recovery::quarantine::refuse(
+                backend,
+                &self.working_dir,
+                workspace_id,
+                &pending,
+                &reading,
+            )
+            .await?;
+        }
 
         // Pre-load existing resource states once: prior states for planning, and the shared
         // map so cross-resource references resolve.

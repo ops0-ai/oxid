@@ -651,6 +651,11 @@ fn an_interrupted_create_with_no_object_stays_pending() {
         assert!(out.contains("Refusing to change time_static.a"), "{out}");
         let config = std::fs::read_to_string(dir.path().join("main.tf")).unwrap();
         let block = "import {\n  to = time_static.a\n  id = \"2020-02-12T06:36:13Z\"\n}\n";
+        // Refused before the import read: an id the provider cannot read is not the error.
+        let bad = "import {\n  to = time_static.a\n  id = \"not-a-time\"\n}\n";
+        std::fs::write(dir.path().join("main.tf"), format!("{config}{bad}")).unwrap();
+        let out = fails(oxid(dir.path(), &["plan"]));
+        assert!(out.contains("Refusing to change time_static.a"), "{out}");
         std::fs::write(dir.path().join("main.tf"), format!("{config}{block}")).unwrap();
         let out = fails(oxid(dir.path(), &["plan", "-json"]));
         assert!(out.contains("\"quarantined\""), "{out}");
